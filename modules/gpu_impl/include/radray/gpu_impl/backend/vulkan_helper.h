@@ -53,6 +53,9 @@ struct DeviceFeaturesVulkan {
     VkPhysicalDeviceFeatures Core{};
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
+    VkBool32 RectangularLines{};
+
+    bool SupportsNarrowQuadrilateralLines(bool strictLines) const noexcept;
 };
 
 enum class FeatureRequirementVulkan {
@@ -81,6 +84,7 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan SamplerFilterMinmax{};
     FeatureRequirementVulkan ImagelessFramebuffer{};
     FeatureRequirementVulkan SeparateDepthStencilLayouts{};
+    FeatureRequirementVulkan RectangularLines{};
 };
 
 struct FeatureSelectionVulkan {
@@ -91,7 +95,7 @@ struct FeatureSelectionVulkan {
 
 class FeatureChainVulkan {
 public:
-    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}) noexcept;
+    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}, bool queryLineRasterization = false) noexcept;
     FeatureChainVulkan(const FeatureChainVulkan&) = delete;
     FeatureChainVulkan& operator=(const FeatureChainVulkan&) = delete;
 
@@ -102,6 +106,7 @@ public:
     VkPhysicalDeviceFeatures2 Core{};
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
+    VkPhysicalDeviceLineRasterizationFeaturesEXT LineRasterization{};
 };
 
 FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept;
@@ -116,7 +121,7 @@ VkImageUsageFlags MapImageViewUsageVulkan(TextureViewUsage usage) noexcept;
 
 uint32_t ResolveSwapChainImageCount(uint32_t requested, const VkSurfaceCapabilitiesKHR& capabilities) noexcept;
 std::optional<VkExtent2D> ResolveSwapChainExtent(VkExtent2D requested, const VkSurfaceCapabilitiesKHR& capabilities) noexcept;
-std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const GraphicsPipelineStateDescriptor& desc, const DeviceFeaturesVulkan& features, bool conservativeRasterization) noexcept;
+std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const GraphicsPipelineStateDescriptor& desc, const DeviceFeaturesVulkan& features, bool conservativeRasterization, bool strictLines) noexcept;
 uint32_t GetTextureCopyBytesPerPixelVulkan(TextureFormat format, TextureAspects aspects) noexcept;
 bool IsBufferImageTransferSupported(const TextureDescriptor& texture, const TextureRegion2D& image, uint64_t bufferOffset,
                                     VkQueueFlags flags, VkExtent3D granularity) noexcept;

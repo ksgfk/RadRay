@@ -20,6 +20,7 @@ DeviceFeaturesVulkan SupportEverything() {
     v12.timelineSemaphore = v12.samplerMirrorClampToEdge = v12.samplerFilterMinmax = VK_TRUE;
     v12.imagelessFramebuffer = v12.separateDepthStencilLayouts = VK_TRUE;
     v12.shaderOutputLayer = v12.descriptorIndexing = v12.bufferDeviceAddress = VK_TRUE;
+    features.RectangularLines = VK_TRUE;
     return features;
 }
 
@@ -30,10 +31,43 @@ TEST(VulkanColorWriteMask, PreservesAllSixteenChannelSubsets) {
     for (uint32_t bits = 0; bits <= uint32_t(ColorWrite::All); ++bits) {
         target.WriteMask = static_cast<ColorWrite>(bits);
         EXPECT_EQ(MapType(target.WriteMask), bits);
-        EXPECT_FALSE(GetUnsupportedGraphicsStateVulkan(desc, features, false));
+        EXPECT_FALSE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
     }
     target.WriteMask = static_cast<ColorWrite>(16);
-    EXPECT_TRUE(GetUnsupportedGraphicsStateVulkan(desc, features, false));
+    EXPECT_TRUE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
+}
+
+TEST(VulkanDeviceFeaturePolicy, RectangularLinesOnlyEnableTheAdvertisedExtensionFeature) {
+    auto requests = GetRhiFeatureRequestsVulkan();
+    ASSERT_EQ(requests.RectangularLines, FeatureRequirementVulkan::Optional);
+    for (bool advertised : {false, true}) {
+        FeatureChainVulkan query{{}, advertised};
+        query.Vulkan12.timelineSemaphore = VK_TRUE;
+        EXPECT_EQ(query.Vulkan12.pNext, advertised ? &query.LineRasterization : nullptr);
+        if (advertised) query.LineRasterization.rectangularLines = VK_TRUE;
+        const auto selection = SelectDeviceFeaturesVulkan(query.Snapshot(), requests);
+        EXPECT_TRUE(selection.MissingRequired.empty());
+        EXPECT_EQ(selection.Enabled.RectangularLines, advertised);
+        FeatureChainVulkan enable{selection.Enabled};
+        EXPECT_EQ(enable.Vulkan12.pNext, advertised ? &enable.LineRasterization : nullptr);
+        EXPECT_EQ(enable.LineRasterization.rectangularLines, advertised);
+    }
+    requests.RectangularLines = FeatureRequirementVulkan::Disabled;
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(SupportEverything(), requests).Enabled.RectangularLines);
+}
+
+TEST(VulkanDeviceFeaturePolicy, NarrowLinesRequireCoreStrictLinesOrEnabledRectangularLines) {
+    auto features = SupportEverything();
+    GraphicsPipelineStateDescriptor desc{};
+    for (bool strict : {false, true}) {
+        for (bool rectangular : {false, true}) {
+            features.RectangularLines = rectangular;
+            desc.Primitive.LineRasterization = LineRasterizationMode::Default;
+            EXPECT_FALSE(GetUnsupportedGraphicsStateVulkan(desc, features, false, strict));
+            desc.Primitive.LineRasterization = LineRasterizationMode::RectangularNarrow;
+            EXPECT_EQ(GetUnsupportedGraphicsStateVulkan(desc, features, false, strict).has_value(), !strict && !rectangular);
+        }
+    }
 }
 
 TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {

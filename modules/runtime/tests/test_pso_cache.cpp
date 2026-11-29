@@ -1,4 +1,5 @@
 #include "test_asset_fakes.h"
+#include "../../gpu_impl/src/rhi_validation.h"
 #include <gtest/gtest.h>
 
 #include <radray/runtime/gpu_pipeline_layout.h>
@@ -41,11 +42,13 @@ public:
     }
     Nullable<unique_ptr<gpu::GraphicsPipelineState>> CreateGraphicsPipelineState(const gpu::GraphicsPipelineStateDescriptor& desc) noexcept override {
         LastShader = desc.VS->Target;
+        LastLineMode = desc.Primitive.LineRasterization;
         EXPECT_EQ(desc.PipelineLayout, &ExpectedLayout.lock()->GetLayout());
         return make_unique<ObservedPso>(ExpectedLayout, Destroyed);
     }
     weak_ptr<GpuPipelineLayout> ExpectedLayout;
     gpu::Shader* LastShader{};
+    gpu::LineRasterizationMode LastLineMode{};
     uint32_t Destroyed{};
 };
 
@@ -98,6 +101,49 @@ TEST(PsoCacheTest, EqualHandleNumbersResolveAgainstEachCachesAssetManager) {
     ASSERT_TRUE(b.AcquireGraphics(key));
     EXPECT_EQ(device.LastShader, shader2.Get()->GetStage(0, gpu::ShaderStage::Vertex)->Target);
     EXPECT_FALSE(a.AcquireCompute({.Shader = shader1.GetHandle()}));
+}
+
+TEST(PsoCacheTest, GraphicsLineRasterizationModesCacheIndependently) {
+    PsoDevice device;
+    PipelineLayoutRegistry registry{device};
+    AssetManager assets;
+    auto shader = CreateTestShader(assets, device, MakeShaderDesc());
+    auto layout = registry.Acquire(shader.Get()->GetLayoutDesc()).Unwrap();
+    device.ExpectedLayout = layout;
+    PsoCache cache{device, assets, registry};
+    GraphicsPsoKey key{.Shader = shader.GetHandle()};
+    auto original = cache.AcquireGraphics(key);
+    ASSERT_TRUE(original);
+    EXPECT_EQ(device.LastLineMode, gpu::LineRasterizationMode::Default);
+    key.Primitive.LineRasterization = gpu::LineRasterizationMode::RectangularNarrow;
+    auto narrow = cache.AcquireGraphics(key);
+    ASSERT_TRUE(narrow);
+    EXPECT_EQ(device.LastLineMode, gpu::LineRasterizationMode::RectangularNarrow);
+    EXPECT_NE(narrow.Get(), original.Get());
+    EXPECT_EQ(cache.AcquireGraphics(key).Get(), narrow.Get());
+    key.Primitive.LineRasterization = gpu::LineRasterizationMode::Default;
+    EXPECT_EQ(cache.AcquireGraphics(key).Get(), original.Get());
+}
+
+TEST(GraphicsPipelineValidation, RejectsUnsupportedAndInvalidLineRasterization) {
+    auto native = make_shared<LayoutDevice>();
+    string diagnostic;
+    auto device = gpu::detail::CreateValidationDevice(native, {
+        .LogCallback = +[](LogLevel, std::string_view message, void* user) { static_cast<string*>(user)->assign(message); },
+        .LogUserData = &diagnostic}).Unwrap();
+    auto layout = device->CreatePipelineLayout({}).Unwrap();
+    const array source{byte{1}};
+    auto vs = device->CreateShader({source, gpu::ShaderBlobCategory::DXIL, gpu::ShaderStage::Vertex}).Unwrap();
+    gpu::GraphicsPipelineStateDescriptor desc{.PipelineLayout = layout.get(), .VS = gpu::ShaderEntry{vs.get(), "VS"},
+                                              .MultiSample = gpu::MultiSampleState::Default()};
+    desc.Primitive.LineRasterization = gpu::LineRasterizationMode::RectangularNarrow;
+    EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
+    EXPECT_NE(diagnostic.find("unsupported"), string::npos);
+    diagnostic.clear();
+    native->Capabilities.Features.NarrowQuadrilateralLines = true;
+    desc.Primitive.LineRasterization = static_cast<gpu::LineRasterizationMode>(-1);
+    EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
+    EXPECT_NE(diagnostic.find("invalid line rasterization"), string::npos);
 }
 
 TEST(PsoCacheTest, ComputeVariantsCacheIndependentlyOfExplicitLayout) {

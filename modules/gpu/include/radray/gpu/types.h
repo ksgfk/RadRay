@@ -278,6 +278,11 @@ enum class PolygonMode : int32_t {
     Point
 };
 
+enum class LineRasterizationMode : int32_t {
+    Default,
+    RectangularNarrow
+};
+
 enum class StencilOperation : int32_t {
     Keep,
     Zero,
@@ -1138,6 +1143,7 @@ struct PrimitiveState {
     FrontFace FaceClockwise{};
     CullMode Cull{};
     PolygonMode Poly{};
+    LineRasterizationMode LineRasterization{LineRasterizationMode::Default};
     std::optional<IndexFormat> StripIndexFormat{};
     bool UnclippedDepth{false};
     bool Conservative{false};
@@ -1341,6 +1347,7 @@ struct DeviceFeatures {
     bool SamplerAnisotropyPointMip{false};
     bool SamplerUnnormalizedCoordinates{false}, SamplerIntegerBorderColor{false};
     bool IsLayeredRenderingFromVertexShaderSupported{false};
+    bool NarrowQuadrilateralLines{false};
 };
 
 struct DeviceMemoryInfo {
@@ -1974,6 +1981,7 @@ std::string_view format_as(TextureAspect value) noexcept;
 std::string_view format_as(SampleCount value) noexcept;
 std::string_view format_as(QueueType v) noexcept;
 std::string_view format_as(PolygonMode v) noexcept;
+std::string_view format_as(LineRasterizationMode v) noexcept;
 std::string_view format_as(TextureDimension v) noexcept;
 std::string_view format_as(PipelineStage v) noexcept;
 std::string_view format_as(BufferState v) noexcept;
@@ -2005,13 +2013,14 @@ constexpr SubresourceRange SubresourceRange::AllSub() noexcept {
 
 constexpr PrimitiveState PrimitiveState::Default() noexcept {
     return {
-        PrimitiveTopology::TriangleList,
-        FrontFace::CW,
-        CullMode::Back,
-        PolygonMode::Fill,
-        std::nullopt,
-        true,
-        false};
+        .Topology = PrimitiveTopology::TriangleList,
+        .FaceClockwise = FrontFace::CW,
+        .Cull = CullMode::Back,
+        .Poly = PolygonMode::Fill,
+        .LineRasterization = LineRasterizationMode::Default,
+        .StripIndexFormat = std::nullopt,
+        .UnclippedDepth = true,
+        .Conservative = false};
 }
 
 constexpr StencilState StencilState::Default() noexcept {

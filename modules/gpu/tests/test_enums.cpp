@@ -9,6 +9,8 @@ TEST(GpuContract, BindingQueriesAndFormatting) {
     EXPECT_TRUE(CanBeRootDescriptor(BindingKind::CBuffer));
     EXPECT_FALSE(CanBeRootDescriptor(BindingKind::Texture));
     EXPECT_EQ(fmt::format("{}", VertexFormat::FLOAT32X3), "float3");
+    EXPECT_EQ(fmt::format("{}", PrimitiveState::Default().LineRasterization), "Default");
+    EXPECT_EQ(fmt::format("{}", LineRasterizationMode::RectangularNarrow), "RectangularNarrow");
     EXPECT_EQ(GetTextureFormatBytesPerPixel(TextureFormat::RGBA8_UNORM), 4u);
 }
 }  // namespace radray::gpu

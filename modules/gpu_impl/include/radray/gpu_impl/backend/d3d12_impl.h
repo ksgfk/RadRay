@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 #include <array>
+#include <directx/d3d12.h>
 #include <directx/d3d12sdklayers.h>
 
 #include <radray/nullable.h>

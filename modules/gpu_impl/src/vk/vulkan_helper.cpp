@@ -72,7 +72,11 @@ DeviceFeaturesVulkan::DeviceFeaturesVulkan() noexcept {
     Vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 }
 
-FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features) noexcept
+bool DeviceFeaturesVulkan::SupportsNarrowQuadrilateralLines(bool strictLines) const noexcept {
+    return strictLines || RectangularLines;
+}
+
+FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features, bool queryLineRasterization) noexcept
     : Vulkan11(features.Vulkan11), Vulkan12(features.Vulkan12) {
     Core.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     Core.features = features.Core;
@@ -80,7 +84,9 @@ FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features) noe
     Vulkan11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     Vulkan11.pNext = &Vulkan12;
     Vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    Vulkan12.pNext = nullptr;
+    Vulkan12.pNext = (queryLineRasterization || features.RectangularLines) ? &LineRasterization : nullptr;
+    LineRasterization.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT;
+    LineRasterization.rectangularLines = features.RectangularLines;
 }
 
 DeviceFeaturesVulkan FeatureChainVulkan::Snapshot() const noexcept {
@@ -90,6 +96,7 @@ DeviceFeaturesVulkan FeatureChainVulkan::Snapshot() const noexcept {
     result.Vulkan12 = Vulkan12;
     result.Vulkan11.pNext = nullptr;
     result.Vulkan12.pNext = nullptr;
+    result.RectangularLines = LineRasterization.rectangularLines;
     return result;
 }
 
@@ -119,7 +126,8 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .SamplerMirrorClampToEdge = Requirement::Optional,
         .SamplerFilterMinmax = Requirement::Optional,
         .ImagelessFramebuffer = Requirement::Optional,
-        .SeparateDepthStencilLayouts = Requirement::Optional};
+        .SeparateDepthStencilLayouts = Requirement::Optional,
+        .RectangularLines = Requirement::Optional};
 }
 
 FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& supported, const FeatureRequestsVulkan& requested) {
@@ -154,6 +162,7 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("samplerFilterMinmax", requested.SamplerFilterMinmax, supported.Vulkan12.samplerFilterMinmax, vulkan12.samplerFilterMinmax);
     select("imagelessFramebuffer", requested.ImagelessFramebuffer, supported.Vulkan12.imagelessFramebuffer, vulkan12.imagelessFramebuffer);
     select("separateDepthStencilLayouts", requested.SeparateDepthStencilLayouts, supported.Vulkan12.separateDepthStencilLayouts, vulkan12.separateDepthStencilLayouts);
+    select("rectangularLines", requested.RectangularLines, supported.RectangularLines, result.Enabled.RectangularLines);
     return result;
 }
 
@@ -188,7 +197,11 @@ std::optional<VkExtent2D> ResolveSwapChainExtent(VkExtent2D requested, const VkS
     return extent;
 }
 
-std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const GraphicsPipelineStateDescriptor& desc, const DeviceFeaturesVulkan& features, bool conservativeRasterization) noexcept {
+std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const GraphicsPipelineStateDescriptor& desc, const DeviceFeaturesVulkan& features, bool conservativeRasterization, bool strictLines) noexcept {
+    if (desc.Primitive.LineRasterization != LineRasterizationMode::Default) {
+        if (desc.Primitive.LineRasterization != LineRasterizationMode::RectangularNarrow) return "invalid line rasterization mode";
+        if (!features.SupportsNarrowQuadrilateralLines(strictLines)) return "narrow quadrilateral line rasterization is unsupported";
+    }
     if (desc.Primitive.UnclippedDepth && !features.Core.depthClamp) return "depth clamp is unsupported";
     if (desc.Primitive.Poly != PolygonMode::Fill && !features.Core.fillModeNonSolid) return "non-solid polygon mode is unsupported";
     if (desc.Primitive.Conservative && !conservativeRasterization) return "conservative rasterization is unsupported";

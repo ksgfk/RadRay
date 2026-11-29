@@ -20,7 +20,7 @@ inline constexpr GpuBackend AllBackends[]{GpuBackend::D3D12, GpuBackend::Vulkan}
 
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info);
 
-// Owns every device a test opens. Devices use native validation and RHI validation;
+// Owns every device a test opens. Devices use native validation and default to RHI validation;
 // a test fails when native validation reports an error or RHI validation reports a
 // diagnostic that the test did not take with TakeRhiValidationErrors().
 class GpuTest : public testing::Test {
@@ -30,7 +30,7 @@ protected:
     // Returns null after skipping when the backend is not built or has no usable adapter,
     // and after failing when the backend is listed in RADRAY_TEST_REQUIRED_BACKENDS or
     // initialization fails on an available adapter.
-    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1);
+    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true);
 
     uint32_t TakeRhiValidationErrors() noexcept { return _rhiErrors.exchange(0); }
 
@@ -40,8 +40,8 @@ private:
                             UnsupportedTopology,
                             Failed };
 
-    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount);
-    OpenStatus CreateVulkanDevice(string& reason, uint32_t directQueueCount);
+    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
+    OpenStatus CreateVulkanDevice(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
     OpenStatus AddDevice(Nullable<shared_ptr<Device>> device, string& reason);
 
     static void OnNativeMessage(LogLevel level, std::string_view message, void* userData);

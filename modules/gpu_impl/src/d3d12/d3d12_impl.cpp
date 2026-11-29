@@ -13,6 +13,7 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <directx/d3dx12_pipeline_state_stream.h>
 #include <dxgidebug.h>
 
 #include <radray/basic_math.h>
@@ -965,6 +966,12 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     caps.Features.SamplerAnisotropy = caps.Features.SamplerMirrorClampToEdge = true;
     caps.Features.SamplerAnisotropyPointMip = fs.AnisoFilterWithPointMipSupported();
     caps.Features.SamplerFilterMinmax = fs.TiledResourcesTier() >= D3D12_TILED_RESOURCES_TIER_2;
+    {
+        ComPtr<ID3D12Device2> device2;
+        caps.Features.NarrowQuadrilateralLines = fs.RasterizerDesc2Supported() && fs.NarrowQuadrilateralLinesSupported() &&
+                                                 SUCCEEDED(device.As(&device2));
+    }
+    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", caps.Features.NarrowQuadrilateralLines);
     caps.Limits.MaxSamplerAnisotropy = D3D12_REQ_MAXANISOTROPY;
     caps.Limits.MinSamplerLodBias = D3D12_MIP_LOD_BIAS_MIN;
     caps.Limits.MaxSamplerLodBias = D3D12_MIP_LOD_BIAS_MAX;
@@ -2255,7 +2262,7 @@ Nullable<unique_ptr<PipelineCache>> DeviceD3D12::CreatePipelineCache(std::span<c
 
 // Only content that affects the native PSO enters its library name. Never serialize
 // pointer values or struct padding: imported libraries must also hit in another process.
-static wstring GraphicsLibraryName(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso, const Hash128& layout) {
+static wstring GraphicsLibraryName(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso, const Hash128& layout, LineRasterizationMode lineMode) {
     vector<uint64_t> fields;
     const auto add = [&](auto... values) { (fields.push_back(static_cast<uint64_t>(values)), ...); };
     add(HashData64(layout.Bytes.data(), layout.Bytes.size()), HashData64(pso.VS.pShaderBytecode, pso.VS.BytecodeLength),
@@ -2277,11 +2284,17 @@ static wstring GraphicsLibraryName(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso
         const std::string_view semantic{e.SemanticName};
         add(HashData64(semantic.data(), semantic.size()), e.SemanticIndex, e.Format, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass, e.InstanceDataStepRate);
     }
+    add(lineMode);
     return *ToWideChar("g" + HashData128(fields.data(), fields.size() * sizeof(uint64_t)).ToHex());
 }
 
 Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
+    const auto lineMode = desc.Primitive.LineRasterization;
+    if (lineMode != LineRasterizationMode::Default &&
+        (lineMode != LineRasterizationMode::RectangularNarrow || !_capabilities.Features.NarrowQuadrilateralLines)) return nullptr;
+    const auto fillMode = MapType(desc.Primitive.Poly);
+    if (!fillMode) return nullptr;
     auto [topoClass, topo] = MapType(desc.Primitive.Topology);
     vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
     inputElements.reserve(desc.VertexInput.Attributes.size());
@@ -2315,7 +2328,7 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
         depBias = DepthBiasState{0, 0, 0};
     }
     D3D12_RASTERIZER_DESC rawRaster{};
-    rawRaster.FillMode = MapType(desc.Primitive.Poly).value();
+    rawRaster.FillMode = *fillMode;
     rawRaster.CullMode = MapType(desc.Primitive.Cull);
     rawRaster.FrontCounterClockwise = desc.Primitive.FaceClockwise == FrontFace::CCW;
     rawRaster.DepthBias = depBias.Constant;
@@ -2343,7 +2356,9 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
                 rtb.DestBlendAlpha = MapBlendAlpha(ctBlend.Alpha.Dst);
                 rtb.BlendOpAlpha = MapType(ctBlend.Alpha.Op);
             }
-            rtb.RenderTargetWriteMask = static_cast<UINT8>(MapColorWrites(ct.WriteMask).value());
+            const auto writeMask = MapColorWrites(ct.WriteMask);
+            if (!writeMask) return nullptr;
+            rtb.RenderTargetWriteMask = static_cast<UINT8>(*writeMask);
         } else {
             rtb.BlendEnable = false;
             rtb.LogicOpEnable = false;
@@ -2412,17 +2427,35 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
     rawPsoDesc.NodeMask = 0;
     rawPsoDesc.CachedPSO = D3D12_CACHED_PIPELINE_STATE{};
     rawPsoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    std::optional<CD3DX12_PIPELINE_STATE_STREAM5> stream;
+    D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{};
+    if (lineMode == LineRasterizationMode::RectangularNarrow) {
+        stream.emplace(rawPsoDesc);
+        static_cast<CD3DX12_RASTERIZER_DESC2&>(stream->RasterizerState).LineRasterizationMode = D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW;
+        streamDesc = {sizeof(*stream), &*stream};
+    }
     ComPtr<ID3D12PipelineState> pso;
     auto* cache = static_cast<PipelineCacheD3D12*>(desc.Cache.Get());
     wstring name;
     std::unique_lock<std::mutex> cacheLock;
     if (cache && cache->_library) {
-        name = GraphicsLibraryName(rawPsoDesc, CastD3D12Object(desc.PipelineLayout)->_serializedHash);
+        name = GraphicsLibraryName(rawPsoDesc, CastD3D12Object(desc.PipelineLayout)->_serializedHash, lineMode);
         cacheLock = std::unique_lock{cache->_mutex};
-        cache->_library->LoadGraphicsPipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        if (stream)
+            cache->_library->LoadPipeline(name.c_str(), &streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        else
+            cache->_library->LoadGraphicsPipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
     }
     if (!pso) {
-        if (HRESULT hr = _device->CreateGraphicsPipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf())); FAILED(hr)) {
+        HRESULT hr;
+        if (stream) {
+            ComPtr<ID3D12Device2> device2;
+            if (FAILED(_device.As(&device2))) return nullptr;
+            hr = device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        } else {
+            hr = _device->CreateGraphicsPipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        }
+        if (FAILED(hr)) {
             if (!MarkDeviceLost(hr, "CreateGraphicsPipelineState")) RADRAY_ERR_LOG("ID3D12Device::CreateGraphicsPipelineState failed: {} {}", GetErrorName(hr), hr);
             return nullptr;
         }

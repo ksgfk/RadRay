@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <magic_enum/magic_enum.hpp>
+
 namespace radray::gpu {
 namespace {
 
@@ -17,16 +19,19 @@ struct Target {
     unique_ptr<TextureView> View;
 };
 
+Target CreateRenderTarget(Device& device, uint32_t size, TextureFormat format, TextureUses usage, TextureViewUsage viewUsage) {
+    Target target;
+    target.Image = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = size, .Height = size, .DepthOrArraySize = 1, .MipLevels = 1,
+                                         .SampleCount = 1, .Format = format, .Usage = usage})
+                       .Unwrap();
+    target.View = device.CreateTextureView({target.Image.get(), TextureDimension::Dim2D, format, {0, 1, 0, 1}, viewUsage}).Unwrap();
+    return target;
+}
+
 class RenderPassTest : public test::BackendTest {
 protected:
     Target CreateTarget(TextureFormat format, TextureUses usage, TextureViewUsage viewUsage) {
-        auto& device = GetDevice();
-        Target target;
-        target.Image = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = Size, .Height = Size, .DepthOrArraySize = 1, .MipLevels = 1,
-                                             .SampleCount = 1, .Format = format, .Usage = usage})
-                           .Unwrap();
-        target.View = device.CreateTextureView({target.Image.get(), TextureDimension::Dim2D, format, {0, 1, 0, 1}, viewUsage}).Unwrap();
-        return target;
+        return CreateRenderTarget(GetDevice(), Size, format, usage, viewUsage);
     }
 
     Target CreateColorTarget() {
@@ -318,7 +323,149 @@ TEST_P(RenderPassTest, StencilReferenceIsDynamicAndResetsEachPass) {
     EXPECT_EQ(ReadColor(*target.Image), expected);
 }
 
+struct LineProgram {
+    explicit LineProgram(Device& device)
+        : VS(test::LoadShader(device, "lines", "LineVS", ShaderStage::Vertex).Unwrap()),
+          PS(test::LoadShader(device, "lines", "LinePS", ShaderStage::Pixel).Unwrap()),
+          Layout(device.CreatePipelineLayout({}).Unwrap()) {}
+
+    Nullable<unique_ptr<GraphicsPipelineState>> CreatePipeline(Device& device, PrimitiveTopology topology, LineRasterizationMode lineMode, Nullable<PipelineCache*> cache = nullptr) const {
+        auto primitive = PrimitiveState::Default();
+        primitive.Topology = topology;
+        primitive.Cull = CullMode::None;
+        primitive.UnclippedDepth = false;
+        primitive.Poly = topology == PrimitiveTopology::TriangleList ? PolygonMode::Line : PolygonMode::Fill;
+        primitive.LineRasterization = lineMode;
+        const auto color = ColorTargetState::Default(TextureFormat::RGBA8_UNORM);
+        return device.CreateGraphicsPipelineState({.PipelineLayout = Layout.get(), .VS = ShaderEntry{VS.get(), "LineVS"},
+                                                   .PS = ShaderEntry{PS.get(), "LinePS"}, .Primitive = primitive,
+                                                   .MultiSample = MultiSampleState::Default(), .ColorTargets = {&color, 1}, .Cache = cache});
+    }
+
+    unique_ptr<Shader> VS, PS;
+    unique_ptr<PipelineLayout> Layout;
+};
+
+TEST_P(RenderPassTest, ExplicitNarrowLineCreationMatchesDeviceCapability) {
+    auto native = OpenDevice(GetParam(), 1, false);
+    if (!native) return;
+    for (Device* device : {&GetDevice(), native.Get()}) {
+        LineProgram program{*device};
+        ASSERT_TRUE(program.CreatePipeline(*device, PrimitiveTopology::LineList, LineRasterizationMode::Default));
+        const bool supported = device->GetCapabilities().Features.NarrowQuadrilateralLines;
+        EXPECT_EQ(bool(program.CreatePipeline(*device, PrimitiveTopology::LineList, LineRasterizationMode::RectangularNarrow)), supported);
+        EXPECT_EQ(TakeRhiValidationErrors(), !supported && device == &GetDevice() ? 1u : 0u);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, RenderPassTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);
+
+using D3D12GraphicsPipelineTest = test::GpuTest;
+
+TEST_F(D3D12GraphicsPipelineTest, NativeCreationRejectsUnrepresentableState) {
+    auto device = OpenDevice(GpuBackend::D3D12, 1, false);
+    if (!device) return;
+    LineProgram program{*device};
+    auto color = ColorTargetState::Default(TextureFormat::RGBA8_UNORM);
+    GraphicsPipelineStateDescriptor desc{
+        .PipelineLayout = program.Layout.get(), .VS = ShaderEntry{program.VS.get(), "LineVS"}, .PS = ShaderEntry{program.PS.get(), "LinePS"},
+        .Primitive = PrimitiveState::Default(), .MultiSample = MultiSampleState::Default(), .ColorTargets = {&color, 1}};
+    ASSERT_TRUE(device->CreateGraphicsPipelineState(desc));
+    desc.Primitive.Poly = PolygonMode::Point;
+    EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
+    desc.Primitive.Poly = PolygonMode::Fill;
+    color.WriteMask = static_cast<ColorWrite>(16);
+    EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
+}
+
+class NarrowLineTest : public test::GpuTest {};
+
+TEST_F(NarrowLineTest, D3D12PipelineLibraryRoundTripsBothLineModes) {
+    auto device = OpenDevice(GpuBackend::D3D12);
+    if (!device) return;
+    if (!device->GetCapabilities().Features.NarrowQuadrilateralLines) GTEST_SKIP() << "narrow lines unavailable";
+    LineProgram program{*device};
+    auto cache = device->CreatePipelineCache().Unwrap();
+    if (cache->GetData().empty()) GTEST_SKIP() << "native pipeline library unavailable";
+    const auto create = [&](LineRasterizationMode mode) {
+        return program.CreatePipeline(*device, PrimitiveTopology::LineList, mode, cache.get());
+    };
+    ASSERT_TRUE(create(LineRasterizationMode::Default));
+    const auto defaultSize = cache->GetData().size();
+    ASSERT_TRUE(create(LineRasterizationMode::RectangularNarrow));
+    const auto bytes = cache->GetData();
+    ASSERT_GT(bytes.size(), defaultSize);
+    cache.reset();
+    cache = device->CreatePipelineCache(bytes).Unwrap();
+    ASSERT_EQ(cache->GetData().size(), bytes.size());
+    ASSERT_TRUE(create(LineRasterizationMode::RectangularNarrow));
+    ASSERT_TRUE(create(LineRasterizationMode::Default));
+    EXPECT_EQ(cache->GetData().size(), bytes.size());
+}
+
+vector<uint32_t> DrawLinePixels(Device& device, GraphicsPipelineState& pipeline, uint32_t count) {
+    constexpr uint32_t extent = 32;
+    auto target = CreateRenderTarget(device, extent, TextureFormat::RGBA8_UNORM, TextureUse::RenderTarget | TextureUse::CopySource, TextureViewUsage::RenderTarget);
+    auto recording = test::BeginRecording(device);
+    auto& commands = *recording.Commands;
+    test::Barrier(commands, {BarrierTextureDescriptor{.Target = target.Image.get(), .Before = TextureState::Undefined, .After = TextureState::RenderTarget}});
+    const RenderPassColorAttachment color{target.View.get(), LoadAction::Clear, StoreAction::Store, {{0, 0, 0, 0}}};
+    auto encoder = commands.BeginRenderPass({.Colors = {&color, 1}, .Width = extent, .Height = extent}).Unwrap();
+    encoder->BindGraphicsPipelineState(&pipeline);
+    const bool flipY = device.GetBackend() == GpuBackend::Vulkan;
+    encoder->SetViewport({0, flipY ? float(extent) : 0.f, float(extent), flipY ? -float(extent) : float(extent), 0, 1});
+    encoder->SetScissor({0, 0, extent, extent});
+    encoder->Draw(count, 1, 0, 0);
+    commands.EndRenderPass(std::move(encoder));
+    test::SubmitAndWait(device, recording);
+    return test::FromBytes<uint32_t>(test::ReadTexture(device, *target.Image, TextureState::RenderTarget));
+}
+
+class NarrowLinePixels : public test::GpuTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(NarrowLinePixels, BackendsMatchCoverageAndPerspectiveInterpolation) {
+    auto dx = OpenDevice(GpuBackend::D3D12, 1, GetParam());
+    if (!dx) return;
+    auto vk = OpenDevice(GpuBackend::Vulkan, 1, GetParam());
+    if (!vk) return;
+    for (auto device : {dx, vk}) {
+        if (!device->GetCapabilities().Features.NarrowQuadrilateralLines) GTEST_SKIP() << format_as(device->GetBackend()) << " lacks narrow lines";
+    }
+    LineProgram dxProgram{*dx}, vkProgram{*vk};
+    for (auto topology : {PrimitiveTopology::LineList, PrimitiveTopology::LineStrip, PrimitiveTopology::TriangleList}) {
+        SCOPED_TRACE(magic_enum::enum_name(topology));
+        auto dxPso = dxProgram.CreatePipeline(*dx, topology, LineRasterizationMode::RectangularNarrow);
+        auto vkPso = vkProgram.CreatePipeline(*vk, topology, LineRasterizationMode::RectangularNarrow);
+        ASSERT_TRUE(dxPso);
+        ASSERT_TRUE(vkPso);
+        const uint32_t count = topology == PrimitiveTopology::TriangleList ? 3 : 4;
+        const auto expected = DrawLinePixels(*dx, *dxPso, count);
+        const auto actual = DrawLinePixels(*vk, *vkPso, count);
+        ASSERT_EQ(expected.size(), 32u * 32u);
+        ASSERT_EQ(actual.size(), expected.size());
+        // Transparent clear and opaque fragments encode coverage independently of the red varying.
+        EXPECT_EQ(expected.front(), 0u);
+        // Sample centers inside the unit rectangle, beyond the aliased line's minor-axis width.
+        EXPECT_EQ(expected[6 * 32 + 8] >> 24, 255u);
+        if (topology == PrimitiveTopology::TriangleList)
+            EXPECT_EQ(expected[16 * 32 + 20] >> 24, 255u);
+        else
+            EXPECT_EQ(expected[20 * 32 + 12] >> 24, 255u);
+        const uint32_t middle = expected[8 * 32 + 14];
+        EXPECT_EQ(middle >> 24, 255u);
+        EXPECT_NEAR(middle & 255u, 84, 2);  // Halfway along the first edge, with W = 1 and 2.
+        size_t coverageDifferences = 0, interpolationDifferences = 0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if ((actual[i] >> 24) != (expected[i] >> 24)) ++coverageDifferences;
+            else if (actual[i] != expected[i]) ++interpolationDifferences;
+        }
+        EXPECT_EQ(coverageDifferences, 0u);
+        EXPECT_EQ(interpolationDifferences, 0u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Devices, NarrowLinePixels, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) { return info.param ? "RhiValidation" : "Native"; });
 
 }  // namespace
 }  // namespace radray::gpu

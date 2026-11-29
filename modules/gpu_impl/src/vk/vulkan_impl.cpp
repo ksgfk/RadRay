@@ -2074,7 +2074,7 @@ Nullable<unique_ptr<PipelineCache>> DeviceVulkan::CreatePipelineCache(std::span<
 
 Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
-    if (const auto unsupported = GetUnsupportedGraphicsStateVulkan(desc, _enabledFeatures, _extProperties.conservativeRasterization.has_value())) {
+    if (const auto unsupported = GetUnsupportedGraphicsStateVulkan(desc, _enabledFeatures, _extProperties.conservativeRasterization.has_value(), _properties.limits.strictLines)) {
         RADRAY_ERR_LOG("Cannot create Vulkan graphics pipeline: {}", *unsupported);
         return nullptr;
     }
@@ -2164,6 +2164,12 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
     rasterInfo.depthBiasClamp = 0.0f;
     rasterInfo.depthBiasSlopeFactor = 0.0f;
     rasterInfo.lineWidth = 1.0f;
+    VkPipelineRasterizationLineStateCreateInfoEXT lineInfo{};
+    if (desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && _enabledFeatures.RectangularLines) {
+        lineInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT;
+        lineInfo.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT;
+        AddToHeadVulkanStruct(rasterInfo, lineInfo);
+    }
     VkPipelineRasterizationConservativeStateCreateInfoEXT rasterConservativeInfo{};
     if (desc.Primitive.Conservative && _extProperties.conservativeRasterization.has_value()) {
         rasterConservativeInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT;
@@ -2874,19 +2880,14 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
 
     const bool memoryBudget = IsValidateExtensions(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, deviceExtsAvailable);
     if (memoryBudget) needExts.emplace(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-    vector<const char*> deviceExts{};
 #if defined(RADRAY_PLATFORM_WINDOWS)
     const bool externalMemoryWin32 = IsValidateExtensions(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, deviceExtsAvailable);
     const bool externalSemaphoreWin32 = IsValidateExtensions(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, deviceExtsAvailable);
     if (externalMemoryWin32) needExts.emplace(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     if (externalSemaphoreWin32) needExts.emplace(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 #endif
-    deviceExts.reserve(needExts.size());
-    for (const auto& ext : needExts) {
-        deviceExts.emplace_back(ext.c_str());
-    }
-
-    FeatureChainVulkan supportedChain;
+    const bool hasLineRasterization = IsValidateExtensions(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME, deviceExtsAvailable);
+    FeatureChainVulkan supportedChain{{}, hasLineRasterization};
     vkGetPhysicalDeviceFeatures2(selectPhyDevice.device, &supportedChain.Core);
     const auto supportedFeatures = supportedChain.Snapshot();
     const auto selection = SelectDeviceFeaturesVulkan(supportedFeatures, requestedFeatures);
@@ -2894,6 +2895,10 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         RADRAY_ERR_LOG("Vulkan required features are unsupported: {}", fmt::join(selection.MissingRequired, ", "));
         return nullptr;
     }
+    if (selection.Enabled.RectangularLines) needExts.emplace(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+    vector<const char*> deviceExts;
+    deviceExts.reserve(needExts.size());
+    for (const auto& ext : needExts) deviceExts.emplace_back(ext.c_str());
     FeatureChainVulkan enabledChain{selection.Enabled};
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -3055,6 +3060,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         caps.Features.SamplerMirrorClampToEdge = deviceR->_enabledFeatures.Vulkan12.samplerMirrorClampToEdge != 0;
         caps.Features.SamplerFilterMinmax = deviceR->_enabledFeatures.Vulkan12.samplerFilterMinmax != 0;
         caps.Features.SamplerUnnormalizedCoordinates = caps.Features.SamplerIntegerBorderColor = true;
+        caps.Features.NarrowQuadrilateralLines = deviceR->_enabledFeatures.SupportsNarrowQuadrilateralLines(limits.strictLines);
         caps.Limits.MaxSamplerAnisotropy = caps.Features.SamplerAnisotropy ? limits.maxSamplerAnisotropy : 1.0f;
         const float maxSamplerLodBias = needExts.contains("VK_KHR_portability_subset") ? 0.0f : limits.maxSamplerLodBias;
         caps.Limits.MinSamplerLodBias = -maxSamplerLodBias;
@@ -3101,6 +3107,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         RADRAY_INFO_LOG("Conformance Version: {}.{}.{}.{}", conformance.major, conformance.minor, conformance.subminor, conformance.patch);
     }
     RADRAY_INFO_LOG("Enabled Features (API baseline 1.2): {}", fmt::join(selection.EnabledNames, ", "));
+    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", deviceR->_capabilities.Features.NarrowQuadrilateralLines);
     RADRAY_INFO_LOG("Physical Device Type: {}", selectPhyDevice.properties.deviceType);
     RADRAY_INFO_LOG("Queue:");
     for (size_t i = 0; i < deviceR->_queues.size(); ++i) {

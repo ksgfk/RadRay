@@ -2149,6 +2149,14 @@ public:
             _context->Reject("CreateGraphicsPipelineState", "invalid vertex input, primitive, attachment count, or sample count");
             return nullptr;
         }
+        if (!ValidEnum(desc.Primitive.LineRasterization)) {
+            _context->Reject("CreateGraphicsPipelineState", "invalid line rasterization mode");
+            return nullptr;
+        }
+        if (desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !GetCapabilities().Features.NarrowQuadrilateralLines) {
+            _context->Reject("CreateGraphicsPipelineState", "narrow quadrilateral line rasterization is unsupported");
+            return nullptr;
+        }
         if (desc.Primitive.StripIndexFormat && !ValidEnum(*desc.Primitive.StripIndexFormat)) {
             _context->Reject("CreateGraphicsPipelineState", "invalid strip index format");
             return nullptr;
@@ -2211,7 +2219,7 @@ public:
         }
 #ifdef RADRAY_ENABLE_VULKAN
         if (auto* native = dynamic_cast<vulkan::DeviceVulkan*>(_context->NativeDevice.get())) {
-            if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->_enabledFeatures, native->_extProperties.conservativeRasterization.has_value())) {
+            if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->_enabledFeatures, native->_extProperties.conservativeRasterization.has_value(), native->_properties.limits.strictLines)) {
                 _context->Reject("CreateGraphicsPipelineState", *unsupported);
                 return nullptr;
             }

@@ -365,6 +365,7 @@ loader 或物理设备版本不足则初始化失败；设备支持更高版本�
 | Fence / timeline 同步 | `timelineSemaphore` | 必需 |
 | UINT32 索引、CubeArray view | `fullDrawIndexUint32`、`imageCubeArray` | 可选 |
 | 光栅与混合状态 | `depthClamp`、`depthBiasClamp`、`fillModeNonSolid`、`independentBlend`、`dualSrcBlend` | 可选 |
+| 1 像素矩形线 | `VK_EXT_line_rasterization` 的 `rectangularLines` | 可选，核心 `strictLines` 也能提供该规则 |
 | 间接绘制 | `multiDrawIndirect`、`drawIndirectFirstInstance` | 可选 |
 | 普通与 immutable sampler | `samplerAnisotropy`、`samplerMirrorClampToEdge`、`samplerFilterMinmax` | 可选 |
 | Vertex / Pixel UAV 写入 | `vertexPipelineStoresAndAtomics`、`fragmentStoresAndAtomics` | 可选 |
@@ -518,6 +519,21 @@ Vulkan 的 VB 绑定同样不保存去重缓存，每次合法调用都直接下
 两个后端的索引缓冲绑定也不保存去重缓存；每次合法的 `BindIndexBuffer` 调用都会下发原生绑定。
 图形编码器仍保留当前 PSO 与 layout 状态，相同 PSO 的重复绑定会跳过原生调用。
 
+### 线光栅化
+
+`PrimitiveState::LineRasterization` 默认取 `LineRasterizationMode::Default`，沿用后端原有的覆盖和插值规则。
+`RectangularNarrow` 请求按垂直于中心轴的 1 像素宽矩形光栅化，沿线段投影位置插值顶点属性。
+该模式适用于 `LineList`、`LineStrip` 和 `PolygonMode::Line` 的三角形边；线框仍须满足非实心填充的设备要求。
+调用方可先查询 `GetCapabilities().Features.NarrowQuadrilateralLines`。能力为假时，开启或关闭 RHI 校验的显式请求都返回空值，回退由调用方决定。
+能力位反映原生接口报告的支持情况。不同适配器上仍可能出现斜线边缘覆盖或插值量化差异；`NarrowLinePixels` 用离屏读回逐像素比较所选两个后端的实际输出。
+
+D3D12 通过 `ID3D12Device2` 和 Options19 的 `RasterizerDesc2Supported`、`NarrowQuadrilateralLinesSupported` 报告能力。
+显式模式使用带 `D3D12_RASTERIZER_DESC2` 的管线状态流。需要新建原生 PSO 时就地查询 `ID3D12Device2`，查询失败即返回空值。管线库命中时直接复用已加载的 PSO。
+默认模式使用原有的图形 PSO 描述符。见 [DirectX 线光栅化规则](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#line-rasterization-updates)。
+
+Vulkan 1.2 仅在设备公布 `VK_EXT_line_rasterization` 时查询其特性，选中 `rectangularLines` 后才启用扩展并链接设备特性结构。
+显式模式优先使用扩展的 `VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT`。只有核心 `strictLines` 可用时，使用核心规则和 `lineWidth = 1.0`。见 [Vulkan 线光栅化模式](https://docs.vulkan.org/refpages/latest/refpages/source/VkLineRasterizationMode.html)。
+
 ### 描述符分配
 
 D3D12 后端在 `d3d12_impl.cpp` 内为设备的 `D3D12MA::Allocator` 和每个
@@ -540,6 +556,7 @@ Vulkan 的 `DescriptorSetAllocatorVulkan` 继续按 `{layout, poolSizes}` 在 de
 
 `Device::CreatePipelineCache` 接受同一后端的 `PipelineCache::GetData()` 字节。图形与计算管线描述符的 `Cache` 在创建期间借用，可在 PSO 创建完成后销毁。
 D3D12 使用 pipeline library，以根签名、着色器和原生状态内容命名 PSO。序列化头记录适配器、驱动和数据校验值，library 持有期间保留输入字节副本。缺少 library 支持时仍能创建管线，导出为空。
+D3D12 图形条目名包含线光栅化模式，导入后按对应的描述符或状态流加载。Runtime 的 `GraphicsPsoKey` 同样按完整 `PrimitiveState` 区分这两种管线。
 Vulkan 复用 VkPipelineCache，导入前检查设备、厂商与 pipelineCacheUUID。两端遇到不匹配的缓存均从空缓存开始。
 
 ## 原生布局直接所有权与显式共享

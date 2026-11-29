@@ -502,6 +502,10 @@ std::string_view format_as(PolygonMode v) noexcept {
     Unreachable();
 }
 
+std::string_view format_as(LineRasterizationMode v) noexcept {
+    return EnumNameOr(v);
+}
+
 std::string_view format_as(TextureDimension v) noexcept {
     switch (v) {
         case TextureDimension::UNKNOWN: return "UNKNOWN";

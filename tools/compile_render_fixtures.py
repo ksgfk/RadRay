@@ -15,6 +15,8 @@ FIXTURES = (
     ("gpu_impl", "compute", "CombineGroups", "cs_6_0"),
     ("gpu_impl", "graphics", "FullscreenVS", "vs_6_0"),
     ("gpu_impl", "graphics", "SolidPS", "ps_6_0"),
+    ("gpu_impl", "lines", "LineVS", "vs_6_0"),
+    ("gpu_impl", "lines", "LinePS", "ps_6_0"),
     ("gpu_impl", "geometry", "VSMain", "vs_6_0"),
     ("runtime", "texture_upload", "LoadUploadedTexture", "cs_6_0"),
 )
