@@ -103,10 +103,8 @@ ExternalResult<unique_ptr<BufferVulkan>> MakeBuffer(DeviceVulkan* device, const 
         if (r != VK_SUCCESS) return NativeError(device, r, "vkCreateBuffer");
         VkMemoryRequirements requirements{};
         device->_ftb.vkGetBufferMemoryRequirements(device->_device, buffer, &requirements);
-        const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
-                                          next, buffer, VK_NULL_HANDLE, &allocation, &info);
-        if (error) {
-
+        if (const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
+                                              next, buffer, VK_NULL_HANDLE, &allocation, &info)) {
             device->DestroyBuffer(buffer, VK_NULL_HANDLE);
             return *error;
         }
@@ -152,10 +150,8 @@ ExternalResult<unique_ptr<ImageVulkan>> MakeImage(DeviceVulkan* device, const Te
         if (r != VK_SUCCESS) return NativeError(device, r, "vkCreateImage");
         VkMemoryRequirements requirements{};
         device->_ftb.vkGetImageMemoryRequirements(device->_device, image, &requirements);
-        const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
-                                          next, VK_NULL_HANDLE, image, &allocation, &info);
-        if (error) {
-
+        if (const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
+                                              next, VK_NULL_HANDLE, image, &allocation, &info)) {
             device->DestroyImage(image, VK_NULL_HANDLE);
             return *error;
         }

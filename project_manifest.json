@@ -25,7 +25,7 @@
             "Name": "magic_enum",
             "Type": "git",
             "Git": "https://github.com/Neargye/magic_enum.git",
-            "Tag": "v0.9.8"
+            "Tag": "v0.10.0"
         },
         {
             "Name": "spdlog",
@@ -61,13 +61,13 @@
             "Name": "stdexec",
             "Type": "git",
             "Git": "https://github.com/NVIDIA/stdexec.git",
-            "Tag": "nvhpc-26.05"
+            "Tag": "v0.11.0"
         },
         {
             "Name": "mimalloc",
             "Type": "git",
             "Git": "https://github.com/microsoft/mimalloc.git",
-            "Tag": "v3.6.1"
+            "Tag": "v3.7.1"
         },
         {
             "Name": "pugixml",
@@ -133,7 +133,7 @@
             "Name": "imgui",
             "Type": "git",
             "Git": "https://github.com/ocornut/imgui.git",
-            "Tag": "v1.93.0-docking"
+            "Tag": "v1.93.1-docking"
         },
         {
             "Name": "googletest",

@@ -38,7 +38,7 @@ struct MeshBatch {
     // 借用顶点输入；被任何 Batch 引用期间都必须保持地址稳定。
     Nullable<const radray::VertexInput*> VertexInput{nullptr};
     // 最多 32 项；掩码的第 i 位始终对应源索引，不因前面的空项改变。
-    InlineVector<MeshBatchElement, 8> Elements;
+    InlineVector<MeshBatchElement, 8> Elements{};
     gpu::PrimitiveTopology Topology{gpu::PrimitiveTopology::TriangleList};
 };
 

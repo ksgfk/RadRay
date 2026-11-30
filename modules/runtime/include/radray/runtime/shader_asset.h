@@ -58,9 +58,9 @@ struct ShaderCompileDesc {
     Uri SourceUri;
     std::span<const byte> Source;
     std::span<const std::filesystem::path> IncludePaths;
-    vector<shader::Define> Defines;
+    vector<shader::Define> Defines{};
     shader::CompilePolicy Policy{};
-    vector<ShaderVariantCompileDesc> Variants;
+    vector<ShaderVariantCompileDesc> Variants{};
     shader::ShaderReflectionPolicy ReflectionPolicy{};
 };
 

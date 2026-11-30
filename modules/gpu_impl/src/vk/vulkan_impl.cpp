@@ -2050,7 +2050,8 @@ vector<byte> PipelineCacheVulkan::GetData() const noexcept {
 
 Nullable<unique_ptr<PipelineCache>> DeviceVulkan::CreatePipelineCache(std::span<const byte> initialData) noexcept {
     if (IsDeviceLost()) return nullptr;
-    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCacheCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
     VkPipelineCacheHeaderVersionOne header{};
     if (initialData.size() >= sizeof(header)) {
         std::memcpy(&header, initialData.data(), sizeof(header));
@@ -4292,7 +4293,8 @@ FenceStatus FenceVulkan::WaitForStatus(uint64_t value, uint64_t timeoutNs) noexc
     };
     const auto initial = check();
     if (initial != FenceStatus::NotReady || !timeoutNs) return initial;
-    VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    VkSemaphoreWaitInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     info.semaphoreCount = 1;
     info.pSemaphores = &_fence->_semaphore;
     info.pValues = &value;

@@ -19,13 +19,13 @@ class ShaderAsset;
 struct GraphicsPsoKey {
     AssetHandle<ShaderAsset> Shader;
     uint32_t Variant{0};
-    shared_ptr<GpuPipelineLayout> ExplicitLayout;
-    vector<gpu::VertexBufferLayout> VertexLayouts;
-    vector<VertexInputAttribute> VertexAttributes;
+    shared_ptr<GpuPipelineLayout> ExplicitLayout{};
+    vector<gpu::VertexBufferLayout> VertexLayouts{};
+    vector<VertexInputAttribute> VertexAttributes{};
     gpu::PrimitiveState Primitive{gpu::PrimitiveState::Default()};
-    std::optional<gpu::DepthStencilState> DepthStencil;
+    std::optional<gpu::DepthStencilState> DepthStencil{};
     gpu::MultiSampleState MultiSample{gpu::MultiSampleState::Default()};
-    vector<gpu::ColorTargetState> ColorTargets;
+    vector<gpu::ColorTargetState> ColorTargets{};
     bool EnablePixelStage{true};
     friend bool operator==(const GraphicsPsoKey&, const GraphicsPsoKey&) = default;
 };
@@ -33,7 +33,7 @@ struct GraphicsPsoKey {
 struct ComputePsoKey {
     AssetHandle<ShaderAsset> Shader;
     uint32_t Variant{0};
-    shared_ptr<GpuPipelineLayout> ExplicitLayout;
+    shared_ptr<GpuPipelineLayout> ExplicitLayout{};
     friend bool operator==(const ComputePsoKey&, const ComputePsoKey&) = default;
 };
 

@@ -19,9 +19,9 @@ struct ShaderVariantArtifacts {
 
 struct ShaderBindingOverride {
     string Name;
-    std::optional<uint32_t> GroupSlot;
-    std::optional<uint32_t> BindingId;
-    std::optional<string> GroupName;
+    std::optional<uint32_t> GroupSlot{};
+    std::optional<uint32_t> BindingId{};
+    std::optional<string> GroupName{};
 };
 
 struct ShaderPushConstantOverride {
@@ -33,8 +33,8 @@ struct ShaderPushConstantOverride {
 
 struct ShaderReflectionPolicy {
     bool AllowTargetOnlyBindings{false};
-    vector<ShaderBindingOverride> Bindings;
-    vector<ShaderPushConstantOverride> PushConstants;
+    vector<ShaderBindingOverride> Bindings{};
+    vector<ShaderPushConstantOverride> PushConstants{};
 };
 
 // Artifacts are borrowed for the call. The result owns all strings and type records.

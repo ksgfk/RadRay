@@ -34,7 +34,7 @@ enum class ImageFormat {
 
 class PNGLoadSettings {
 public:
-    std::optional<uint32_t> AddAlphaIfRGB;
+    std::optional<uint32_t> AddAlphaIfRGB{};
     bool IsFlipY{false};
 };
 
@@ -46,7 +46,7 @@ public:
 
 class JPEGLoadSettings {
 public:
-    std::optional<uint32_t> AddAlphaIfRGB;
+    std::optional<uint32_t> AddAlphaIfRGB{};
     bool IsFlipY{false};
 };
 

@@ -15,7 +15,7 @@ namespace radray::shader {
 
 struct ShaderTypeRecord {
     string Name;
-    std::optional<uint32_t> ParentIndex;
+    std::optional<uint32_t> ParentIndex{};
     ShaderTypeKind Kind{ShaderTypeKind::Struct};
     ShaderTypeKind ElementKind{ShaderTypeKind::Struct};
     uint32_t ElementCount{1};
@@ -24,7 +24,7 @@ struct ShaderTypeRecord {
     uint32_t ElementSize{0};
     uint32_t Stride{0};
     uint32_t MatrixStride{0};
-    std::optional<uint32_t> TypeIndex;
+    std::optional<uint32_t> TypeIndex{};
     ShaderScalarKind ScalarKind{ShaderScalarKind::None};
     uint32_t RowCount{0};
     uint32_t ColumnCount{0};
@@ -46,7 +46,7 @@ public:
     uint32_t RowCount{0};
     uint32_t ColumnCount{0};
     bool RowMajor{false};
-    std::optional<uint32_t> TypeIndex;
+    std::optional<uint32_t> TypeIndex{};
 
     uint32_t VectorPayloadSize() const noexcept;
     bool HasInternalPadding() const noexcept;
@@ -59,7 +59,7 @@ private:
 struct ShaderBindingDesc {
     string Name;
     gpu::BindingDescriptor Binding;
-    std::optional<uint32_t> TypeIndex;
+    std::optional<uint32_t> TypeIndex{};
     uint32_t BufferByteSize{0};
     friend bool operator==(const ShaderBindingDesc&, const ShaderBindingDesc&) noexcept = default;
 };
@@ -67,14 +67,14 @@ struct ShaderBindingDesc {
 struct ShaderBindingGroupDesc {
     string Name;
     uint32_t GroupSlot{0};
-    vector<ShaderBindingDesc> Bindings;
+    vector<ShaderBindingDesc> Bindings{};
     friend bool operator==(const ShaderBindingGroupDesc&, const ShaderBindingGroupDesc&) noexcept = default;
 };
 
 struct ShaderPushConstantDesc {
     string Name;
     gpu::PushConstantDescriptor Push;
-    std::optional<uint32_t> TypeIndex;
+    std::optional<uint32_t> TypeIndex{};
     friend bool operator==(const ShaderPushConstantDesc&, const ShaderPushConstantDesc&) noexcept = default;
 };
 
@@ -101,20 +101,20 @@ struct ShaderBindingReference {
 
 struct ShaderVariantTargetInterfaceDesc {
     gpu::ShaderStages Stages{gpu::ShaderStage::UNKNOWN};
-    vector<ShaderVertexAttributeSignatureDesc> VertexInputs;
-    vector<ShaderBindingReference> ActiveBindings;
-    vector<uint32_t> ActivePushConstants;
+    vector<ShaderVertexAttributeSignatureDesc> VertexInputs{};
+    vector<ShaderBindingReference> ActiveBindings{};
+    vector<uint32_t> ActivePushConstants{};
 };
 
 struct ShaderVariantInterfaceDesc {
     string Name;
-    std::optional<ShaderVariantTargetInterfaceDesc> DXIL;
-    std::optional<ShaderVariantTargetInterfaceDesc> SPIRV;
+    std::optional<ShaderVariantTargetInterfaceDesc> DXIL{};
+    std::optional<ShaderVariantTargetInterfaceDesc> SPIRV{};
 };
 
 struct ShaderFamilyLayoutDesc {
     ShaderPipelineLayoutDesc SharedLayout;
-    vector<ShaderVariantInterfaceDesc> Variants;
+    vector<ShaderVariantInterfaceDesc> Variants{};
 };
 
 // 空诊断指针表示不收集错误说明；所有索引、跨度及类型引用在这里验证。

@@ -1114,14 +1114,14 @@ struct PushConstantDescriptor {
     uint32_t PushId{0};
     uint32_t Size{0};
     ShaderStages Stages{ShaderStage::UNKNOWN};
-    std::optional<D3D12Location> D3D12;
-    std::optional<VulkanLocation> Vulkan;
+    std::optional<D3D12Location> D3D12{};
+    std::optional<VulkanLocation> Vulkan{};
     friend bool operator==(const PushConstantDescriptor&, const PushConstantDescriptor&) noexcept = default;
 };
 
 struct PipelineLayoutDescriptor {
     std::span<const PipelineLayoutGroupDescriptor> Groups;
-    std::span<const PushConstantDescriptor> PushConstants;
+    std::span<const PushConstantDescriptor> PushConstants{};
 };
 
 /// The group owner must outlive its parameter sets and all recorded GPU use.

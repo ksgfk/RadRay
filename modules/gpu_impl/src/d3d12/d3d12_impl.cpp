@@ -2637,7 +2637,6 @@ QueueType CmdQueueD3D12::GetQueueType() const noexcept {
             return QueueType::Copy;
         default:
             RADRAY_ABORT("invalid D3D12 command list type: {}", _type);
-            return QueueType::Direct;
     }
 }
 
