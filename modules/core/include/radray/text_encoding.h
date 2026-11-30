@@ -7,6 +7,8 @@
 
 namespace radray {
 
+bool IsValidUtf8(std::string_view str) noexcept;
+
 std::optional<wstring> ToWideChar(std::string_view str) noexcept;
 
 std::optional<string> ToMultiByte(std::wstring_view str) noexcept;

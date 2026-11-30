@@ -1,3 +1,5 @@
+#include "../../shader/tests/dxc_test_environment.h"
+
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <chrono>
@@ -241,6 +243,7 @@ protected:
     }
 };
 TEST_F(ShaderAssetFiles, CompileInMemoryWithDiskIncludesAndVariantIndices) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const auto uri = Uri::TryCreate("virtual://shaders/generated.hlsl");
     ASSERT_TRUE(uri);
     ASSERT_TRUE(WriteTextFile(Directory / "position.hlsli", "float4 position(float3 p) {return float4(p,1);}"));

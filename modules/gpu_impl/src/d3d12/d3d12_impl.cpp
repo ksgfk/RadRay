@@ -1,4 +1,6 @@
 #include <radray/gpu_impl/backend/d3d12_impl.h>
+
+#include <radray/platform.h>
 #include <radray/utility.h>
 #include <radray/gpu_impl/factory.h>
 #include <radray/gpu_impl/validation.h>
@@ -1169,6 +1171,10 @@ Nullable<unique_ptr<QueryPool>> DeviceD3D12::CreateQueryPool(const QueryPoolDesc
 }
 
 Nullable<unique_ptr<SwapChain>> DeviceD3D12::CreateSwapChain(const SwapChainDescriptor& desc) noexcept {
+    if (desc.Surface.Type != NativeSurfaceType::Win32 || !desc.Surface.IsValid()) {
+        RADRAY_ERR_LOG("D3D12 requires a valid Win32 surface");
+        return nullptr;
+    }
     if (IsDeviceLost()) return nullptr;
     detail::DiagnosticTopologyScope change{_diagnostics};
     // https://learn.microsoft.com/zh-cn/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_swap_chain_desc1
@@ -1188,7 +1194,7 @@ Nullable<unique_ptr<SwapChain>> DeviceD3D12::CreateSwapChain(const SwapChainDesc
     scDesc.Flags |= _isAllowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     scDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     auto queue = CastD3D12Object(desc.PresentQueue);
-    HWND hwnd = std::bit_cast<HWND>(desc.NativeHandler);
+    HWND hwnd = std::bit_cast<HWND>(desc.Surface.Handle);
     ComPtr<IDXGISwapChain1> temp;
     if (HRESULT hr = _dxgiFactory->CreateSwapChainForHwnd(queue->_queue.Get(), hwnd, &scDesc, nullptr, nullptr, temp.GetAddressOf());
         FAILED(hr)) {
@@ -3702,7 +3708,7 @@ SwapChainD3D12::SwapChainD3D12(
     : _device(device),
       _presentQueue(CastD3D12Object(desc.PresentQueue)),
       _swapchain(std::move(swapchain)),
-      _nativeHandler(desc.NativeHandler),
+      _nativeSurface(desc.Surface),
       _mode(desc.PresentMode),
       _reqFormat(desc.Format) {}
 
@@ -3737,7 +3743,7 @@ SwapChainAcquireResult SwapChainD3D12::AcquireNext(uint64_t timeoutMs) noexcept 
     if (_frameLatencyEvent == nullptr) {
         return result;
     }
-    const HWND hwnd = std::bit_cast<HWND>(_nativeHandler);
+    const HWND hwnd = std::bit_cast<HWND>(_nativeSurface.Handle);
     if (!_IsPresentableHwnd(hwnd)) {
         result.Status = SwapChainStatus::RetryLater;
         result.NativeStatusCode = static_cast<int64_t>(DXGI_STATUS_OCCLUDED);
@@ -3785,7 +3791,7 @@ SwapChainPresentResult SwapChainD3D12::Present(SwapChainFrame frame) noexcept {
     SwapChainPresentResult result{};
     InvalidateFrame(frame);
     if (_device->IsDeviceLost()) return {.NativeStatusCode = _device->_device->GetDeviceRemovedReason(), .Status = SwapChainStatus::DeviceLost};
-    const HWND hwnd = std::bit_cast<HWND>(_nativeHandler);
+    const HWND hwnd = std::bit_cast<HWND>(_nativeSurface.Handle);
     if (!_IsPresentableHwnd(hwnd)) {
         RADRAY_WARN_LOG("IDXGISwapChain::Present skipped: hwnd is not presentable");
         result.NativeStatusCode = static_cast<int64_t>(DXGI_STATUS_OCCLUDED);
@@ -3864,7 +3870,7 @@ SwapChainDescriptor SwapChainD3D12::GetDesc() const noexcept {
     _swapchain->GetDesc1(&desc);
     SwapChainDescriptor result{};
     result.PresentQueue = _presentQueue;
-    result.NativeHandler = _nativeHandler;
+    result.Surface = _nativeSurface;
     result.Width = desc.Width;
     result.Height = desc.Height;
     result.BackBufferCount = desc.BufferCount;

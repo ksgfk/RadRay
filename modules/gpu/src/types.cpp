@@ -573,6 +573,22 @@ std::string_view format_as(GpuObjectTag v) noexcept {
     }
 }
 
+bool NativeSurfaceHandle::IsValid() const noexcept {
+    switch (Type) {
+        case NativeSurfaceType::Win32:
+        case NativeSurfaceType::Metal: return Handle != nullptr;
+        case NativeSurfaceType::X11:
+            return Display != nullptr && Handle != nullptr &&
+                   reinterpret_cast<uintptr_t>(Handle) <= std::numeric_limits<uint32_t>::max();
+        case NativeSurfaceType::Wayland: return Display != nullptr && Handle != nullptr;
+        default: return false;
+    }
+}
+
+std::string_view format_as(NativeSurfaceType v) noexcept {
+    return EnumNameOr(v);
+}
+
 std::string_view format_as(PresentMode v) noexcept {
     return EnumNameOr(v);
 }

@@ -172,7 +172,11 @@ void Run(benchmark::State& state, GpuBackend backend, uint32_t warmup, const str
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(RADRAY_ENABLE_D3D12)
     GpuBackend backend = GpuBackend::D3D12;
+#else
+    GpuBackend backend = GpuBackend::Vulkan;
+#endif
     uint32_t samples = 1000, warmup = 200;
     string rawPath;
     bool waitForCapture = false;

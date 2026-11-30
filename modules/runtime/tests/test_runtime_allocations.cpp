@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <radray/platform.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -13,7 +15,7 @@
 
 #include "test_fakes.h"
 
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
 #include <malloc.h>
 #endif
 
@@ -46,7 +48,7 @@ void* AllocateAligned(size_t size, size_t alignment) {
         AllocatedBytes += size;
     }
     size = std::max(size, size_t{1});
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     void* result = _aligned_malloc(size, alignment);
 #else
     void* result = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
@@ -57,7 +59,7 @@ void* AllocateAligned(size_t size, size_t alignment) {
 
 void DeallocateAligned(void* ptr) noexcept {
     if (ptr != nullptr && Enabled) ++Deallocations;
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     _aligned_free(ptr);
 #else
     std::free(ptr);

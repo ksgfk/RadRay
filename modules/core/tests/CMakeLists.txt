@@ -35,6 +35,15 @@ if (WIN32 AND RADRAY_ENABLE_MIMALLOC AND RADRAY_DEPENDENCY_TRIPLET MATCHES "-sta
 endif()
 
 add_executable(test_radray_core ${radray_core_test_sources})
+if (UNIX)
+    add_library(radray_dynamic_library_fixture SHARED dynamic_library_fixture.c)
+    radray_default_compile_flags(radray_dynamic_library_fixture)
+    radray_set_build_path(radray_dynamic_library_fixture)
+    add_dependencies(test_radray_core radray_dynamic_library_fixture)
+    target_sources(test_radray_core PRIVATE test_dynamic_library.cpp)
+    target_compile_definitions(test_radray_core PRIVATE
+        RADRAY_DYNAMIC_LIBRARY_FIXTURE_NAME="$<TARGET_FILE_NAME:radray_dynamic_library_fixture>")
+endif()
 target_link_libraries(test_radray_core PRIVATE radraycore GTest::gtest_main)
 radray_default_compile_flags(test_radray_core)
 radray_optimize_flags_binary(test_radray_core)

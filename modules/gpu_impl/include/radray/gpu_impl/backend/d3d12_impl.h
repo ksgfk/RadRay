@@ -693,7 +693,7 @@ public:
     ComPtr<IDXGISwapChain3> _swapchain;
     HANDLE _frameLatencyEvent{nullptr};
     vector<Frame> _frames;
-    const void* _nativeHandler{nullptr};
+    NativeSurfaceHandle _nativeSurface{};
     PresentMode _mode{PresentMode::FIFO};
     uint64_t _outstandingFrameToken{0};
     bool _requiresRecreateAfterDiscard{false};

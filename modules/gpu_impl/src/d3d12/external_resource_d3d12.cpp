@@ -19,7 +19,7 @@ ExternalResult<OwnedExternalHandle> Share(DeviceD3D12* device, ID3D12DeviceChild
     HANDLE handle = nullptr;
     const HRESULT hr = device->_device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
     if (FAILED(hr)) return NativeError(hr, "ID3D12Device::CreateSharedHandle");
-    return OwnedExternalHandle{reinterpret_cast<uintptr_t>(handle)};
+    return OwnedExternalHandle{BorrowedExternalHandle::Win32(handle)};
 }
 D3D12_RESOURCE_DESC BufferDesc(const BufferDescriptor& desc, uint64_t size) noexcept {
     D3D12_RESOURCE_DESC d{};
@@ -198,6 +198,8 @@ ExternalResult<ExternalFenceExport> ExternalResourceD3D12::ExportFence(Fence* f)
 ExternalResult<unique_ptr<Buffer>> ExternalResourceD3D12::ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept {
     const auto params = radray::format("handleType={} size={} nativeSize={} usage={}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Descriptor.Size, info.NativeSize, info.Descriptor.Usage);
     if (info.HandleType != ExternalMemoryHandleType::D3D12Resource) return Fail("ImportBuffer", {"D3D12 does not support the requested external handle type"}, params);
+    if (handle.Kind != ExternalSystemHandleKind::Win32Handle || !handle.IsValid())
+        return Fail("ImportBuffer", {"Invalid Win32 handle", ExternalNativeApi::Win32, ERROR_INVALID_HANDLE}, params);
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportBuffer", *error, params);
     if (info.Device != std::get<ExternalDeviceIdentity>(identity)) return Fail("ImportBuffer", {"Exported device LUID or node mask does not match the importing device"}, params);
@@ -222,6 +224,8 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::ImportTexture(Borrowe
     const auto& desc = info.Descriptor;
     const auto params = radray::format("handleType={} dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", radray::gpu::detail::ExternalHandleName(info.HandleType), desc.Dim, desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.SampleCount, desc.Format, desc.Usage, info.AllowFormatReinterpretation);
     if (info.HandleType != ExternalMemoryHandleType::D3D12Resource) return Fail("ImportTexture", {"D3D12 does not support the requested external handle type"}, params);
+    if (handle.Kind != ExternalSystemHandleKind::Win32Handle || !handle.IsValid())
+        return Fail("ImportTexture", {"Invalid Win32 handle", ExternalNativeApi::Win32, ERROR_INVALID_HANDLE}, params);
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportTexture", *error, params);
     if (info.Device != std::get<ExternalDeviceIdentity>(identity)) return Fail("ImportTexture", {"Exported device LUID or node mask does not match the importing device"}, params);
@@ -246,6 +250,8 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::ImportTexture(Borrowe
 ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept {
     const auto params = radray::format("handleType={} nodeMask={} handle={:#x}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Device.NodeMask, handle.Value);
     if (info.HandleType != ExternalFenceHandleType::D3D12Fence) return Fail("ImportFence", {"D3D12 does not support the requested external handle type"}, params);
+    if (handle.Kind != ExternalSystemHandleKind::Win32Handle || !handle.IsValid())
+        return Fail("ImportFence", {"Invalid Win32 handle", ExternalNativeApi::Win32, ERROR_INVALID_HANDLE}, params);
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportFence", *error, params);
     if (info.Device != std::get<ExternalDeviceIdentity>(identity)) return Fail("ImportFence", {"Exported device LUID or node mask does not match the importing device"}, params);

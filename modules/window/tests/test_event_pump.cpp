@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <radray/platform.h>
+
 #include <chrono>
 
 #include <radray/logger.h>
-#include <radray/window/win32/win32_window.h>
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include "../src/win32/win32_window.h"
 
 namespace radray {
 namespace {
@@ -17,7 +20,7 @@ protected:
         Window = NativeWindow::Create(Win32WindowCreateDescriptor{.Title = "RadRay event pump test", .Width = 160, .Height = 120, .StartVisible = false}).Release();
         ASSERT_TRUE(Window);
         ASSERT_TRUE(Pump->Register(Window.get()));
-        Hwnd = static_cast<HWND>(Window->GetNativeHandler());
+        Hwnd = static_cast<HWND>(Window->GetNativeHandler().Handle);
         // Drop creation-time events so each test starts from an empty queue.
         Pump->PumpNativeEvents();
         Pump->DispatchPendingEvents();
@@ -166,3 +169,119 @@ TEST_F(NativeEventPumpTest, ImmediatePumpDeliversDuringNativeDispatch) {
 
 }  // namespace
 }  // namespace radray
+#elif defined(RADRAY_PLATFORM_LINUX)
+#ifdef RADRAY_ENABLE_X11
+#include <cstring>
+#include <xcb/xcb.h>
+#endif
+#include <initializer_list>
+#include <ostream>
+#include <string>
+#include <cstdlib>
+#include <thread>
+#include <radray/window/native_window.h>
+
+namespace radray {
+
+void PrintTo(NativeWindowType type, std::ostream* out) { *out << format_as(type); }
+
+}  // namespace radray
+
+namespace radray {
+namespace {
+#ifdef RADRAY_ENABLE_X11
+TEST(LinuxEventPumpNativeTest, DeliversNativeCloseOnceOnX11) {
+    if (!std::getenv("DISPLAY")) GTEST_SKIP() << "X11 display unavailable";
+    auto window = NativeWindow::Create(X11WindowCreateDescriptor{.Title = "RadRay close", .Width = 96, .Height = 64})
+                      .Release();
+    ASSERT_TRUE(window);
+    auto pump = NativeEventPump::Create(window->GetType()).Release();
+    ASSERT_TRUE(pump && pump->Register(window.get()));
+    int closes = 0;
+    window->EventCloseRequested().connect([&] { ++closes; });
+    const auto native = window->GetNativeHandler();
+    ASSERT_TRUE(native.IsValid());
+    auto* connection = static_cast<xcb_connection_t*>(native.Display);
+    auto id = static_cast<xcb_window_t>(reinterpret_cast<uintptr_t>(native.Handle));
+    const auto getAtom = [&](const char* name) {
+        auto* reply = xcb_intern_atom_reply(connection, xcb_intern_atom(connection, 1, std::strlen(name), name), nullptr);
+        xcb_atom_t atom = reply ? reply->atom : static_cast<xcb_atom_t>(XCB_ATOM_NONE);
+        std::free(reply);
+        return atom;
+    };
+    xcb_client_message_event_t message{};
+    message.response_type = XCB_CLIENT_MESSAGE;
+    message.format = 32;
+    message.window = id;
+    message.type = getAtom("WM_PROTOCOLS");
+    message.data.data32[0] = getAtom("WM_DELETE_WINDOW");
+    ASSERT_NE(message.type, XCB_ATOM_NONE);
+    ASSERT_NE(message.data.data32[0], XCB_ATOM_NONE);
+    xcb_send_event(connection, 0, id, 0, reinterpret_cast<const char*>(&message));
+    xcb_flush(connection);
+    for (int i = 0; i < 40 && !window->ShouldClose(); ++i) {
+        pump->WaitEvents(25);
+        pump->PumpNativeEvents();
+    }
+    EXPECT_TRUE(window->ShouldClose());
+    EXPECT_EQ(closes, 1);
+    pump->DispatchCloseRequest(window.get());
+    EXPECT_EQ(closes, 1);
+}
+
+#endif
+
+class LinuxEventPumpTest : public testing::TestWithParam<NativeWindowType> {};
+
+TEST_P(LinuxEventPumpTest, DispatchesOnlyRegisteredLiveWindows) {
+    const bool x11 = GetParam() == NativeWindowType::X11;
+    if (!std::getenv(x11 ? "DISPLAY" : "WAYLAND_DISPLAY")) GTEST_SKIP() << "Display unavailable";
+    const NativeWindowCreateDescriptor desc = x11
+        ? NativeWindowCreateDescriptor{X11WindowCreateDescriptor{.Title = "RadRay event pump", .Width = 128, .Height = 96, .Resizable = true}}
+        : NativeWindowCreateDescriptor{WaylandWindowCreateDescriptor{.Title = "RadRay event pump", .Width = 128, .Height = 96, .Resizable = true}};
+    auto first = NativeWindow::Create(desc).Release();
+    auto second = NativeWindow::Create(desc).Release();
+    ASSERT_TRUE(first && second);
+    auto pump = NativeEventPump::Create(first->GetType(), NativeEventDelivery::Deferred).Release();
+    ASSERT_TRUE(pump);
+    ASSERT_TRUE(pump->Register(first.get()));
+    ASSERT_TRUE(pump->Register(second.get()));
+    auto settle = [&] {
+        for (int i = 0; i < 20; ++i) {
+            pump->PumpNativeEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    settle();
+    pump->DispatchPendingEvents();
+    int firstEvents = 0, secondEvents = 0;
+    first->EventResized().connect([&](int, int) { ++firstEvents; });
+    second->EventResized().connect([&](int, int) { ++secondEvents; });
+    first->SetSize(144, 112);
+    second->SetSize(148, 116);
+    settle();
+    EXPECT_EQ(firstEvents, 0);
+    EXPECT_EQ(secondEvents, 0);
+    second.reset();
+    pump->DispatchPendingEvents();
+    EXPECT_GT(firstEvents, 0);
+    EXPECT_EQ(secondEvents, 0);
+    pump->Unregister(first.get());
+    pump->Wake();
+    const auto start = std::chrono::steady_clock::now();
+    pump->WaitEvents(500);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(400));
+}
+INSTANTIATE_TEST_SUITE_P(Protocols, LinuxEventPumpTest,
+                         testing::ValuesIn(std::initializer_list<NativeWindowType>{
+#ifdef RADRAY_ENABLE_X11
+                             NativeWindowType::X11,
+#endif
+#ifdef RADRAY_ENABLE_WAYLAND
+                             NativeWindowType::Wayland,
+#endif
+                         }),
+                         [](const testing::TestParamInfo<NativeWindowType>& param) { return std::string(format_as(param.param)); });
+}  // namespace
+}  // namespace radray
+#endif

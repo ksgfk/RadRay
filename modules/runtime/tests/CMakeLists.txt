@@ -20,6 +20,7 @@ add_executable(test_radray_runtime
     test_geometry_upload_gpu.cpp
     test_mdi_gpu.cpp
     ../../gpu_impl/tests/gpu_test_fixture.cpp
+    ../../shader/tests/dxc_test_environment.cpp
     test_rdg.cpp
     test_readback_queue.cpp
     test_gpu_device.cpp)

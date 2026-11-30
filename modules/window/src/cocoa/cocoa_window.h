@@ -1,5 +1,7 @@
 #pragma once
 
+#include <radray/platform.h>
+
 #ifdef RADRAY_PLATFORM_MACOS
 
 #include <string_view>
@@ -44,7 +46,7 @@ public:
     void Focus() noexcept override;
 
     bool ShouldClose() const noexcept override;
-    void* GetNativeHandler() const noexcept override;
+    NativeWindowHandle GetNativeHandler() const noexcept override;
     void* GetContentView() const noexcept;
     Eigen::Vector2i GetSize() const noexcept override;
     Eigen::Vector2i GetPosition() const noexcept override;

@@ -1,4 +1,5 @@
 add_executable(test_radray_shader
+    dxc_test_environment.cpp
     test_diagnostic_result.cpp
     test_shader_compiler_contract.cpp
     test_shader_metadata_wire.cpp

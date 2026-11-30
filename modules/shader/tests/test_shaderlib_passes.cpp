@@ -3,6 +3,7 @@
 #include <radray/gpu/types.h>
 
 #include "compiler_test_utils.h"
+#include "dxc_test_environment.h"
 
 #include <gtest/gtest.h>
 
@@ -22,7 +23,9 @@ DiscoveryResult DiscoverPass(const Client& client, std::string_view pass) {
 }
 
 TEST(RadRayShaderLibPass, DepthPassIsVertexOnlyGraphics) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = DiscoverPass(client, kDepthPass);
 
@@ -35,7 +38,9 @@ TEST(RadRayShaderLibPass, DepthPassIsVertexOnlyGraphics) {
 }
 
 TEST(RadRayShaderLibPass, DepthPassCompilesWithoutResourcesOnBothTargets) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, {.SourceName = kDepthPass, .Source = ReadProjectFile(kDepthPass), .Assignments = {{"DEPTH_MODE", "regular"}}});
 
@@ -50,7 +55,9 @@ TEST(RadRayShaderLibPass, DepthPassCompilesWithoutResourcesOnBothTargets) {
 }
 
 TEST(RadRayShaderLibPass, ComputePassHasOneComputeEntry) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = DiscoverPass(client, kComputePass);
 
@@ -63,7 +70,9 @@ TEST(RadRayShaderLibPass, ComputePassHasOneComputeEntry) {
 }
 
 TEST(RadRayShaderLibPass, ComputePassPublishesStorageBufferPerTarget) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, {.SourceName = kComputePass, .Source = ReadProjectFile(kComputePass), .Assignments = {{"COMPUTE_MODE", "clear"}}});
 

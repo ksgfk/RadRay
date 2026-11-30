@@ -12,19 +12,22 @@ namespace radray::gpu {
 
 enum class ExternalMemoryHandleType : uint32_t {
     D3D12Resource,
-    OpaqueWin32
+    OpaqueWin32,
+    OpaqueFd
 };
 
 enum class ExternalFenceHandleType : uint32_t {
     D3D12Fence,
-    OpaqueWin32
+    OpaqueWin32,
+    OpaqueFd
 };
 
 enum class ExternalNativeApi : uint32_t {
     None,
     Win32,
     D3D12,
-    Vulkan
+    Vulkan,
+    Posix
 };
 
 struct ExternalError {
@@ -36,14 +39,25 @@ struct ExternalError {
 template <class T>
 using ExternalResult = std::variant<T, ExternalError>;
 
+enum class ExternalSystemHandleKind : uint8_t {
+    None,
+    Win32Handle,
+    PosixFd
+};
+
 struct BorrowedExternalHandle {
+    ExternalSystemHandleKind Kind{ExternalSystemHandleKind::None};
     uintptr_t Value{0};
+
+    static BorrowedExternalHandle Win32(void* handle) noexcept;
+    static BorrowedExternalHandle Fd(int fd) noexcept;
+    bool IsValid() const noexcept;
 };
 
 class OwnedExternalHandle {
 public:
     OwnedExternalHandle() noexcept = default;
-    explicit OwnedExternalHandle(uintptr_t value) noexcept;
+    explicit OwnedExternalHandle(BorrowedExternalHandle handle) noexcept;
     ~OwnedExternalHandle() noexcept;
     OwnedExternalHandle(const OwnedExternalHandle&) = delete;
     OwnedExternalHandle& operator=(const OwnedExternalHandle&) = delete;
@@ -55,12 +69,13 @@ public:
     ExternalResult<OwnedExternalHandle> Duplicate() const noexcept;
 
 private:
-    uintptr_t _value{0};
+    BorrowedExternalHandle _handle;
 };
 
 struct ExternalDeviceIdentity {
     array<uint8_t, 8> Luid{};
     uint32_t NodeMask{0};
+    array<uint8_t, 16> DeviceUuid{};
     friend bool operator==(const ExternalDeviceIdentity&, const ExternalDeviceIdentity&) noexcept = default;
 };
 

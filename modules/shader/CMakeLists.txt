@@ -9,7 +9,6 @@ target_include_directories(radrayshader PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(radrayshader PUBLIC RadRay::gpu)
 target_link_libraries(radrayshader PRIVATE $<BUILD_INTERFACE:RadRayDXC::Headers>)
-target_compile_definitions(radrayshader PRIVATE RADRAY_SHADER_COMPILER_FORK)
 radray_default_compile_flags(radrayshader)
 radray_optimize_flags_library(radrayshader)
 radray_set_build_path(radrayshader)

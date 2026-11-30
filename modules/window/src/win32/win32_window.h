@@ -1,5 +1,7 @@
 #pragma once
 
+#include <radray/platform.h>
+
 #ifdef RADRAY_PLATFORM_WINDOWS
 
 #include <functional>
@@ -56,7 +58,7 @@ public:
     void DispatchPendingEvents(const std::function<bool()>& canDispatch = {}) noexcept override;
     void StopEventDelivery() noexcept override;
     void DispatchCloseRequest(NativeWindow* window) noexcept override;
-    void WaitEvents(uint32_t timeoutMs, std::span<void* const> threadHandles = {}) noexcept override;
+    void WaitEvents(uint32_t timeoutMs) noexcept override;
     void Wake() noexcept override;
     bool QuitRequested() const noexcept override;
     void Enqueue(Win32Window* window, Win32WindowEvent event) noexcept;
@@ -108,7 +110,7 @@ public:
     NativeWindowType GetType() const noexcept override;
 
     bool ShouldClose() const noexcept override;
-    void* GetNativeHandler() const noexcept override;
+    NativeWindowHandle GetNativeHandler() const noexcept override;
     Eigen::Vector2i GetSize() const noexcept override;
     Eigen::Vector2i GetPosition() const noexcept override;
     bool IsMinimized() const noexcept override;
@@ -137,7 +139,7 @@ public:
     bool SetDesktopMousePosition(Eigen::Vector2i position) noexcept override;
     Nullable<NativeWindow*> GetHoveredWindow() const noexcept override;
     vector<NativeMonitor> GetMonitors() const override;
-    std::optional<string> GetClipboardText() const override;
+    std::optional<string> GetClipboardText() override;
     bool SetClipboardText(std::string_view text) override;
     bool SetImePosition(Eigen::Vector2i position, int lineHeight, bool visible) noexcept override;
 

@@ -78,9 +78,13 @@ TEST_F(MaterialAssetTest, StagedBindingsUseFinalShaderRegardlessOfOrderOrInterve
         ASSERT_EQ(dep.size(), 1u);
         const auto target = Assets.AsHandle<MaterialAsset>(dep[0]);
         ASSERT_EQ(target, current.GetHandle());
-        if (scenario == 0) ASSERT_TRUE(stageShader(tx, true));
+        if (scenario == 0) {
+            ASSERT_TRUE(stageShader(tx, true));
+        }
         ASSERT_TRUE(StageMaterial(tx, target, Desc));
-        if (scenario == 1) ASSERT_TRUE(stageShader(tx, true));
+        if (scenario == 1) {
+            ASSERT_TRUE(stageShader(tx, true));
+        }
         if (scenario == 2) {
             AssetTransaction middle(Assets);
             ASSERT_TRUE(stageShader(middle, true));

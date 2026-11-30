@@ -1,5 +1,7 @@
 #include <radray/file.h>
 
+#include <radray/platform.h>
+
 #include <fstream>
 
 #if defined(RADRAY_PLATFORM_WINDOWS)
@@ -7,9 +9,7 @@
 #elif defined(RADRAY_PLATFORM_APPLE)
 #include <mach-o/dyld.h>
 #include <vector>
-#elif defined(RADRAY_PLATFORM_LINUX)
-#include <unistd.h>
-#include <climits>
+
 #endif
 
 namespace radray {
@@ -113,14 +113,8 @@ std::filesystem::path GetExecutableDirectory() noexcept {
     std::filesystem::path exePath{buf.data()};
     return exePath.parent_path();
 #elif defined(RADRAY_PLATFORM_LINUX)
-    char buf[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (len <= 0) {
-        return {};
-    }
-    buf[len] = '\0';
-    std::filesystem::path exePath{buf};
-    return exePath.parent_path();
+    std::error_code error;
+    return std::filesystem::read_symlink("/proc/self/exe", error).parent_path();
 #else
     return {};
 #endif

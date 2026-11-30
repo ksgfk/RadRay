@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--samples", type=int, default=1000)
     parser.add_argument("--warmup", type=int, default=200)
     parser.add_argument("--affinity", type=lambda text: int(text, 0), default=0xff)
-    parser.add_argument("--backends", nargs="+", choices=["d3d12", "vulkan"], default=["d3d12", "vulkan"])
+    parser.add_argument("--backends", nargs="+", choices=["d3d12", "vulkan"], default=["d3d12", "vulkan"] if os.name == "nt" else ["vulkan"])
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []

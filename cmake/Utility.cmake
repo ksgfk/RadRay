@@ -2,38 +2,54 @@ include_guard(GLOBAL)
 
 include(CheckCXXCompilerFlag)
 include(CheckIPOSupported)
-include(CMakeParseArguments)
-
-# 探测第一个可用的编译器标志并写入全局属性
-function(radray_detect_first_compiler_flag GLOBAL_PROPERTY)
-    set(_applied_flag "")
-    foreach(_flag IN LISTS ARGN)
-        string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _flag_key "${_flag}")
-        set(_var_name "RADRAY_HAVE_FLAG_${_flag_key}")
-        check_cxx_compiler_flag("${_flag}" ${_var_name})
-        if (${_var_name})
-            set(_applied_flag "${_flag}")
-            break()
-        endif()
-    endforeach()
-    if (NOT _applied_flag STREQUAL "")
-        set_property(GLOBAL PROPERTY ${GLOBAL_PROPERTY} "${_applied_flag}")
-    endif()
-endfunction()
 
 if (RADRAY_ENABLE_AUTO_OPTIMIZATION)
-    radray_detect_first_compiler_flag(RADRAY_DETECTED_SIMD_FLAG
-        "/arch:AVX2" "/arch:AVX" "/arch:SSE2" "/arch:SSE"
-        "-mcpu=native")
-    radray_detect_first_compiler_flag(RADRAY_DETECTED_FMA_FLAG "-mfma")
-    check_ipo_supported(RESULT _cmake_ipo_supported)
-    if (_cmake_ipo_supported)
-        set_property(GLOBAL PROPERTY RADRAY_IPO_SUPPORTED TRUE)
-        message(STATUS "Interprocedural optimization (IPO) is supported")
-    else()
-        set_property(GLOBAL PROPERTY RADRAY_IPO_SUPPORTED FALSE)
+    set(RADRAY_CPU_FLAGS "")
+    set(_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if (CMAKE_OSX_ARCHITECTURES)
+        set(_target_arch "${CMAKE_OSX_ARCHITECTURES}")
+    elseif (MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+        set(_target_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
     endif()
-    unset(_cmake_ipo_supported)
+    string(TOLOWER "${_target_arch}" _target_arch)
+    if (NOT CMAKE_CROSSCOMPILING AND _target_arch MATCHES "^(x86_64|amd64|x64|i[3-6]86|x86)$")
+        include(CheckCXXSourceRuns)
+        check_cxx_source_runs([=[
+            #if defined(_MSC_VER)
+            #include <intrin.h>
+            #include <windows.h>
+            int main() {
+                int info[4];
+                __cpuid(info, 1);
+                return !(IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) && (info[2] & (1 << 12)));
+            }
+            #else
+            int main() {
+                return !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+            }
+            #endif
+        ]=] RADRAY_HOST_HAS_AVX2_FMA)
+        if (RADRAY_HOST_HAS_AVX2_FMA)
+            if (MSVC)
+                set(_avx2_flags /arch:AVX2)
+            else()
+                set(_avx2_flags -mavx2 -mfma -mno-avx512f)
+            endif()
+            check_cxx_compiler_flag("${_avx2_flags}" RADRAY_HAVE_AVX2_FMA_FLAGS)
+            if (RADRAY_HAVE_AVX2_FMA_FLAGS)
+                set(RADRAY_CPU_FLAGS ${_avx2_flags})
+            endif()
+        endif()
+    elseif (NOT CMAKE_CROSSCOMPILING AND _target_arch MATCHES "^(arm64|aarch64)$" AND
+            CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT MSVC)
+        check_cxx_compiler_flag("-mcpu=native" RADRAY_HAVE_MCPU_NATIVE)
+        if (RADRAY_HAVE_MCPU_NATIVE)
+            set(RADRAY_CPU_FLAGS -mcpu=native)
+        endif()
+    endif()
+
+    check_ipo_supported(RESULT RADRAY_IPO_SUPPORTED)
+    message(STATUS "Release interprocedural optimization (IPO) supported: ${RADRAY_IPO_SUPPORTED}")
 endif()
 
 function(radray_set_build_path TARGET)
@@ -44,53 +60,22 @@ function(radray_set_build_path TARGET)
         PDB_OUTPUT_DIRECTORY "${RADRAY_BUILD_PATH}/$<CONFIG>")
 endfunction()
 
-# radray_compile_flag_auto_simd(<target>)
-# 直接按给定顺序探测并应用可用的 SIMD 编译标志，不做平台/编译器前端判断。
-function(radray_compile_flag_auto_simd target)
+function(radray_optimize_flags_library target)
     if (NOT RADRAY_ENABLE_AUTO_OPTIMIZATION)
         return()
     endif()
-    get_property(_simd_flag GLOBAL PROPERTY RADRAY_DETECTED_SIMD_FLAG)
-    if (_simd_flag)
-        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:${_simd_flag}>)
-    endif()
-    get_property(_fma_flag GLOBAL PROPERTY RADRAY_DETECTED_FMA_FLAG)
-    if (_fma_flag)
-        target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:${_fma_flag}>)
-    endif()
-endfunction()
-
-# radray_link_flag_lto(<target>)
-# 为 target 添加链接时优化（LTO）相关的链接器标志，仅在 Release 配置下生效
-function(radray_link_flag_lto target)
-    if (NOT RADRAY_ENABLE_AUTO_OPTIMIZATION)
-        return()
-    endif()
-    get_property(_ipo_flag GLOBAL PROPERTY RADRAY_IPO_SUPPORTED)
-    if (_ipo_flag)
-        if (MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-            target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/LTCG>)
-        endif()
-    endif()
-endfunction()
-
-# radray_compile_flag_lto(<target>)
-# 为 target 添加编译时优化（LTO）相关的编译器标志，仅在 Release 配置下生效
-function(radray_compile_flag_lto target)
-    if (NOT RADRAY_ENABLE_AUTO_OPTIMIZATION)
-        return()
-    endif()
-    get_property(_ipo_flag GLOBAL PROPERTY RADRAY_IPO_SUPPORTED)
-    if (_ipo_flag)
+    target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:${RADRAY_CPU_FLAGS}>")
+    if (RADRAY_IPO_SUPPORTED)
         set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-        if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:-flto>)
-        elseif(MSVC)
-            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/GL>)
-        else()
-            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:-flto>)
+        if (CMAKE_GENERATOR MATCHES "^Visual Studio" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            # VS 的 ClangCL 工具集需要显式选项才会生成 LLVM bitcode。
+            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:-flto=full>)
         endif()
     endif()
+endfunction()
+
+function(radray_optimize_flags_binary target)
+    radray_optimize_flags_library(${target})
 endfunction()
 
 function(radray_default_compile_flags target)
@@ -106,19 +91,8 @@ function(radray_default_compile_flags target)
             $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
             $<$<COMPILE_LANGUAGE:CXX>:/GR>)
     else()
-        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-frtti>)
+        target_compile_options(${target} PRIVATE -Wall -Wextra $<$<COMPILE_LANGUAGE:CXX>:-frtti>)
     endif()
-endfunction()
-
-function(radray_optimize_flags_library target)
-    radray_compile_flag_auto_simd(${target})
-    radray_compile_flag_lto(${target})
-endfunction()
-
-function(radray_optimize_flags_binary target)
-    radray_compile_flag_auto_simd(${target})
-    radray_compile_flag_lto(${target})
-    radray_link_flag_lto(${target})
 endfunction()
 
 # 默认把多个 .cpp 合成一批编译；显式指定时遵从 CMAKE_UNITY_BUILD。

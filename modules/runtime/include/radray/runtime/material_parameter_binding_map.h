@@ -12,6 +12,7 @@
 
 namespace radray {
 
+class MaterialAsset;
 struct MaterialParameter;
 class MaterialRenderProxy;
 class ShaderAsset;

@@ -1,10 +1,12 @@
 #include <radray/logger.h>
 
+#include <radray/platform.h>
+
 #include <cctype>
 #include <mutex>
 
 #include <spdlog/spdlog.h>
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 #include <spdlog/details/os.h>
 #endif
 #include <spdlog/sinks/base_sink.h>
@@ -87,7 +89,7 @@ void Log(std::source_location loc, LogLevel lvl, fmt::string_view msg) noexcept 
     }
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 void Log(std::source_location loc, LogLevel lvl, fmt::wstring_view msg) noexcept {
     g_logger.log(
         spdlog::source_loc{loc.file_name(), (int)loc.line(), loc.function_name()},

@@ -488,8 +488,12 @@ TEST_P(BufferUploadGpuTest, ConstantsUseNonzeroOffsetsAcrossPagesAndReuseParamet
                         return true; }, +[](Data& data, RDGPrepareContext& ctx) noexcept {
                         const auto constants = ctx.ResolveBuffer(data.Constants), output = ctx.ResolveBuffer(data.Output);
                         data.Set->ResetBindingsForReuse();
-                        if (data.Index == 0) EXPECT_EQ(constants.Offset, 256u);
-                        if (data.Index == 1) EXPECT_EQ(constants.Offset, 0u);
+                        if (data.Index == 0) {
+                            EXPECT_EQ(constants.Offset, 256u);
+                        }
+                        if (data.Index == 1) {
+                            EXPECT_EQ(constants.Offset, 0u);
+                        }
                         return data.Set->Set(2, 0, ShaderBufferBinding{constants.Buffer.Get(), {constants.Offset, constants.Size}, 0}) &&
                                data.Set->Set(0, 0, ShaderBufferBinding{output.Buffer.Get(), {output.Offset, output.Size}, 4}) && data.Set->FlushWrites(); }).ReadBuffer(constants, BufferState::CBuffer).WriteBuffer(output);
             }

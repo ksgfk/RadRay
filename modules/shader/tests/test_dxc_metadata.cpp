@@ -3,6 +3,7 @@
 #include <radray/gpu/types.h>
 
 #include "compiler_test_utils.h"
+#include "dxc_test_environment.h"
 
 #include <algorithm>
 #include <cstring>
@@ -30,7 +31,9 @@ string TargetName(ShaderTarget target) {
 // --- Envelope ---
 
 TEST(RadRayDxcMetadata, LaneMetadataIdentifiesContractAndBytecode) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const VariantInput input = Source("metadata/identity.hlsl", R"hlsl(
 [shader("vertex")]
 float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position, 1.0); }
@@ -54,7 +57,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
 }
 
 TEST(RadRayDxcMetadata, InternsRepeatedCompleteNamesAcrossTypeRecords) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto result = DiscoverAndCompile(client, Source("metadata/shared_names.hlsl", R"hlsl(
 struct First { float Value; };
 struct Second { float Value; };
@@ -77,7 +82,9 @@ struct Second { float Value; };
 }
 
 TEST(RadRayDxcMetadata, InterfaceIdentityIgnoresCpuTypeNamesShapeAndTableOrder) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto compile = [&](std::string_view declarations) {
         const auto source = radray::format(R"hlsl(
 {}
@@ -112,7 +119,9 @@ TEST(RadRayDxcMetadata, InterfaceIdentityIgnoresCpuTypeNamesShapeAndTableOrder) 
 }
 
 TEST(RadRayDxcMetadata, GpuIdentityTracksBindingAndBytecodeChanges) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto compile = [&](uint32_t binding, uint32_t increment) {
         const auto source = radray::format(R"hlsl(
 struct Data {{ float Value; }};
@@ -161,7 +170,9 @@ TEST(RadRayDxcMetadata, BindingsUseTargetSpecificCoordinates) {
     constexpr Expected expected[] = {
         {"Albedo", gpu::BindingKind::Texture, 1, 3, 2, 7},
         {"Linear", gpu::BindingKind::Sampler, 1, 3, 2, 8}};
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/texture_sampler.hlsl", kTextureSamplerSource));
 
@@ -186,7 +197,9 @@ TEST(RadRayDxcMetadata, BindingsUseTargetSpecificCoordinates) {
 }
 
 TEST(RadRayDxcMetadata, NoRootSignaturePolicyLeavesCarrierEmpty) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/texture_sampler.hlsl", kTextureSamplerSource)), ShaderTarget::DXIL);
 
@@ -195,7 +208,9 @@ TEST(RadRayDxcMetadata, NoRootSignaturePolicyLeavesCarrierEmpty) {
 }
 
 TEST(RadRayDxcMetadata, StageMaskFollowsActualUse) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto result = DiscoverAndCompile(client, Source("metadata/stage_use.hlsl", R"hlsl(
 #include <core/platform.hlsli>
 
@@ -226,7 +241,9 @@ float4 PSMain() : SV_Target0 { return PixelOnly.Value + Both.Value; }
 }
 
 TEST(RadRayDxcMetadata, UnusedDeclarationIsNotPublishedOrChecked) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     // The dead texture has neither register() nor VK_BINDING; binding checks run after dead-strip.
     const auto result = DiscoverAndCompile(client, Source("metadata/unused.hlsl", R"hlsl(
 Texture2D<float4> DeadTexture;
@@ -244,7 +261,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
 }
 
 TEST(RadRayDxcMetadata, ResourceArrayKeepsCount) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto result = DiscoverAndCompile(client, Source("metadata/resource_array.hlsl", R"hlsl(
 #include <core/platform.hlsli>
 
@@ -269,7 +288,9 @@ float4 PSMain() : SV_Target0 { return Textures[1].Load(int3(0, 0, 0)); }
 }
 
 TEST(RadRayDxcMetadata, DxilLaneRejectsMissingRegister) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/missing_register.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -286,7 +307,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return Implicit.Load(i
 }
 
 TEST(RadRayDxcMetadata, DxilLaneRejectsMissingRegisterOnArray) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/missing_array_register.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -303,7 +326,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return Implicit[1].Loa
 }
 
 TEST(RadRayDxcMetadata, SpirvLaneRejectsMissingVkBinding) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/missing_vk_binding.hlsl", R"hlsl(
 Texture2D<float4> Implicit : register(t4);
@@ -318,7 +343,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return Implicit.Load(i
 }
 
 TEST(RadRayDxcMetadata, SpirvLaneRejectsRegisterThatDiffersBetweenStages) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/register_drift.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -344,7 +371,9 @@ float4 PSMain() : SV_Target0 { return Shared.Load(int3(0, 0, 0)); }
 }
 
 TEST(RadRayDxcMetadata, ActiveDeclarationOutsideContractFails) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/texture_buffer.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -367,8 +396,8 @@ TEST(RadRayDxcMetadata, CBufferTypePayloadPinsScalarKindShapeAndOffsets) {
     using Scalar = shader::ShaderScalarKind;
     struct Field {
         std::string_view Name;
-        Kind Kind;
-        Scalar Scalar;
+        shader::ShaderTypeKind Kind;
+        shader::ShaderScalarKind Scalar;
         uint32_t Rows, Columns, ElementCount, Offset, Size, Stride;
         std::string_view Element;
     };
@@ -382,7 +411,9 @@ TEST(RadRayDxcMetadata, CBufferTypePayloadPinsScalarKindShapeAndOffsets) {
         {"Bias", Kind::Vector, Scalar::Float, 1, 3, 1, 84, 12, 0, ""},
         {"Corners", Kind::Array, Scalar::Float, 1, 4, 4, 96, 64, 16, ""},
         {"Leaves", Kind::Array, Scalar::None, 0, 0, 2, 160, 64, 32, "Leaf"}};
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/cbuffer_payload.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -473,7 +504,9 @@ TEST(RadRayDxcMetadata, CrossLaneTypePayloadDisagreementFailsClosed) {
         {"float3x4 Disputed;", "SharedData.Disputed[0][0]"},
         {"bool Disputed;", "SharedData.Disputed ? 1.0 : 0.0"},
         {"Pair Disputed[2];", "SharedData.Disputed[1].B"}};
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     for (const Disputed& disputed : cases) {
         SCOPED_TRACE(disputed.Declarations);
@@ -505,7 +538,9 @@ float4 VSMain() : SV_Position {{ return mul(SharedData.Transform, float4(1, 1, 1
 }
 
 TEST(RadRayDxcMetadata, CBuffersOfSameStructShareOnePayloadRoot) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto result = DiscoverAndCompile(client, Source("metadata/shared_root.hlsl", R"hlsl(
 #include <core/platform.hlsli>
 
@@ -533,7 +568,9 @@ float4 PSMain() : SV_Target0 { return First.Value + Second.Value; }
 }
 
 TEST(RadRayDxcMetadata, NestedStructMemberReferencesOwnedRoot) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto result = DiscoverAndCompile(client, Source("metadata/nested_roots.hlsl", R"hlsl(
 #include <core/platform.hlsli>
 
@@ -581,7 +618,9 @@ std::optional<shader::ShaderArtifactTypeRecord> DxilLightingMember(const Client&
 }
 
 TEST(RadRayDxcMetadata, DxilLeavesExcludeRegisterPadding) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto direction = DxilLightingMember(client, R"hlsl(
 cbuffer Lighting : register(b0) {
@@ -600,7 +639,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
 }
 
 TEST(RadRayDxcMetadata, DxilVectorExcludesSkippedRegister) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto direction = DxilLightingMember(client, R"hlsl(
 cbuffer Lighting : register(b0) {
@@ -618,7 +659,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
 }
 
 TEST(RadRayDxcMetadata, DxilScalarExcludesGapToNextField) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto brightness = DxilLightingMember(client, R"hlsl(
 cbuffer Lighting : register(b0) {
@@ -649,7 +692,9 @@ std::optional<shader::ShaderArtifactRootConstantRecord> FindRootConstant(const s
 }
 
 TEST(RadRayDxcMetadata, PolicyRootConstantsPublishOneRecordPerParameter) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/root_constants.hlsl", R"hlsl(
 #define RS \
@@ -689,7 +734,9 @@ float4 PSMain() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
 }
 
 TEST(RadRayDxcMetadata, RootConstantStageMaskFollowsAuthoredVisibility) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/vertex_root_constant.hlsl", R"hlsl(
 #define RS "RootConstants(num32BitConstants=4, b0, space=0, visibility=SHADER_VISIBILITY_VERTEX)"
@@ -716,7 +763,9 @@ float4 PSMain() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
 }
 
 TEST(RadRayDxcMetadata, SpirvPushBlockOwnsPayloadAndUsesActiveStages) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/push.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -744,7 +793,9 @@ float4 PSMain() : SV_Target0 { return PushConstants.Tint; }
 }
 
 TEST(RadRayDxcMetadata, MultipleActiveSpirvPushBlocksFail) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/two_push_blocks.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -767,7 +818,9 @@ float4 PSMain() : SV_Target0 { return Second.Value; }
 }
 
 TEST(RadRayDxcMetadata, PushDeclarationWithVkBindingFails) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/push_with_binding.hlsl", R"hlsl(
 #include <core/platform.hlsli>
@@ -804,7 +857,9 @@ float4 PSMain(float2 uv : TEXCOORD0) : SV_Target0 { return ColorTexture.SampleLe
 )hlsl";
 
 TEST(RadRayDxcMetadata, DxilStaticSamplerOwnsNoTableSlot) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/static_sampler.hlsl", kStaticSamplerSource)), ShaderTarget::DXIL);
 
@@ -818,7 +873,9 @@ TEST(RadRayDxcMetadata, DxilStaticSamplerOwnsNoTableSlot) {
 }
 
 TEST(RadRayDxcMetadata, SpirvStaticSamplerPublishesImmutableState) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto artifact = DecodeLane(DiscoverAndCompile(client, Source("metadata/static_sampler.hlsl", kStaticSamplerSource)), ShaderTarget::SPIRV);
 
@@ -838,7 +895,9 @@ TEST(RadRayDxcMetadata, SpirvStaticSamplerPublishesImmutableState) {
 }
 
 TEST(RadRayDxcMetadata, DxilBytecodeDoesNotEmbedRootSignature) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     constexpr std::string_view rts0 = "RTS0";
 
     const auto result = DiscoverAndCompile(client, Source("metadata/static_sampler.hlsl", kStaticSamplerSource, ShaderTargetMask::DXIL));
@@ -858,7 +917,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return ActiveTexture.L
 )hlsl";
 
 TEST(RadRayDxcMetadata, RootSignatureMayDeclareStableSuperset) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const string source = string{"#define RS \"DescriptorTable(SRV(t0), SRV(t1))\"\n"} + string{kSingleTextureWithPolicy};
 
     const auto result = DiscoverAndCompile(client, Source("metadata/superset.hlsl", source, ShaderTargetMask::DXIL), {});
@@ -867,7 +928,9 @@ TEST(RadRayDxcMetadata, RootSignatureMayDeclareStableSuperset) {
 }
 
 TEST(RadRayDxcMetadata, RootSignatureMustCoverActiveResource) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const string source = string{"#define RS \"DescriptorTable(SRV(t1))\"\n"} + string{kSingleTextureWithPolicy};
 
     const auto result = DiscoverAndCompile(client, Source("metadata/uncovered.hlsl", source, ShaderTargetMask::DXIL), {});
@@ -877,7 +940,9 @@ TEST(RadRayDxcMetadata, RootSignatureMustCoverActiveResource) {
 }
 
 TEST(RadRayDxcMetadata, ActiveSamplerOutsidePolicyFails) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/uncovered_sampler.hlsl", R"hlsl(
 Texture2D<float4> ActiveTexture : register(t0);
@@ -901,7 +966,9 @@ float4 PSMain() : SV_Target0 { return ActiveTexture.SampleLevel(ActiveSampler, f
 }
 
 TEST(RadRayDxcMetadata, UnserializableRootSignatureFailsDiscovery) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = client.DiscoverSourceContract("metadata/duplicate_static_sampler.hlsl", ToBytes(R"hlsl(
 #define RS \
@@ -919,7 +986,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
 }
 
 TEST(RadRayDxcMetadata, EntriesWithDifferentRootSignaturesFailDiscovery) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const vector<byte> source = ToBytes(R"hlsl(
 [RootSignature("CBV(b0)")]
 [shader("vertex")]
@@ -939,7 +1008,9 @@ float4 PSMain() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
 }
 
 TEST(RadRayDxcMetadata, RootSignatureOnOnlySomeEntriesFails) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/partial_policy.hlsl", R"hlsl(
 #define RS "RootConstants(num32BitConstants=4, b0)"
@@ -976,7 +1047,9 @@ TEST(RadRayDxcMetadata, StructVertexInputsAgreeAcrossTargets) {
         uint32_t ComponentCount;
     };
     constexpr Expected expected[] = {{"POSITION", 0, 3}, {"NORMAL", 1, 3}, {"TEXCOORD", 2, 2}};
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/struct_vertex_input.hlsl", R"hlsl(
 struct VertexInput {
@@ -1005,7 +1078,9 @@ float4 VSMain(VertexInput input) : SV_Position { return float4(input.Position + 
 }
 
 TEST(RadRayDxcMetadata, MatrixVertexInputExpandsToLocationRows) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Source("metadata/matrix_vertex_input.hlsl", R"hlsl(
 struct VertexInput {
@@ -1036,7 +1111,9 @@ float4 VSMain(VertexInput input) : SV_Position { return float4(mul(input.Positio
 TEST(RadRayDxcMetadata, SpirvBytecodeDeclaresNoGoogleExtensions) {
     constexpr uint32_t kSpirvMagic = 0x07230203u;
     constexpr uint32_t kOpExtension = 10;
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     for (const uint8_t debugInfo : {uint8_t{0}, uint8_t{1}}) {
         SCOPED_TRACE(radray::format("debugInfo={}", debugInfo));
         VariantInput input = Source("metadata/texture_sampler.hlsl", kTextureSamplerSource, ShaderTargetMask::SPIRV);

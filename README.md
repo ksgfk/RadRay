@@ -1,6 +1,6 @@
 # RadRay
 
-C++20 实时渲染器。D3D12 + Vulkan 后端，Windows 为主平台，macOS 走 Vulkan-on-Metal。
+C++20 实时渲染器。D3D12 + Vulkan 后端，Windows 提供两个后端，Linux 使用 Vulkan，可独立启用 X11 与 Wayland，也支持无头构建，macOS 走 Vulkan-on-Metal。
 
 ## 文档
 
@@ -20,6 +20,8 @@ C++20 实时渲染器。D3D12 + Vulkan 后端，Windows 为主平台，macOS 走
 当前主线提供 core、window、gpu 契约与 gpu_impl 双后端、[runtime 环境、场景与网格绘制接口](docs/architecture/runtime.md)，以及统一的 shader 编译、反射与布局库。
 
 ## 快速开始
+
+Ubuntu x86_64 的 GCC、Clang、系统依赖和无头构建见 [Linux 构建](docs/guide/build-test.md#linux-x86_64)。
 
 ```powershell
 python tools/fetch_third_party.py restore

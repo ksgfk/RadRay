@@ -16,6 +16,16 @@ if (RADRAY_DEPENDENCY_TRIPLET MATCHES "^windows-x64-(msvc|clangcl)(-staticcrt)?$
         (RADRAY_DEPENDENCY_TRIPLET MATCHES "^windows-x64-clangcl" AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
         message(FATAL_ERROR "The selected compiler does not match ${RADRAY_DEPENDENCY_TRIPLET}; use an x64 toolchain")
     endif()
+elseif(RADRAY_DEPENDENCY_TRIPLET STREQUAL "linux-x64-gcc")
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$"
+        OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "linux-x64-gcc requires GCC targeting x86_64 Linux")
+    endif()
+elseif(RADRAY_DEPENDENCY_TRIPLET STREQUAL "linux-x64-clang")
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$"
+        OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "linux-x64-clang requires Clang targeting x86_64 Linux")
+    endif()
 elseif(RADRAY_DEPENDENCY_TRIPLET STREQUAL "macos-arm64-appleclang")
     if (NOT APPLE OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
         message(FATAL_ERROR "macos-arm64-appleclang requires AppleClang targeting arm64")
@@ -53,6 +63,9 @@ else()
         include_directories(${includes})
     endif()
     add_subdirectory("${RADRAY_DEPENDENCY_SOURCE}" upstream)
+    if (RADRAY_DEPENDENCY_NAME STREQUAL "zlib" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(zlibstatic PROPERTIES DEBUG_POSTFIX d)
+    endif()
     if (RADRAY_DEPENDENCY_NAME STREQUAL "zlib" AND WIN32)
         # FindZLIB supports this spelling without a package-specific static hint.
         set_target_properties(zlibstatic PROPERTIES

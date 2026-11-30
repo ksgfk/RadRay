@@ -288,7 +288,7 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
 }
 
 int SampleMain(int argc, char** argv) {
-#if defined(_WIN32)
+#if defined(RADRAY_ENABLE_D3D12)
     auto backend = gpu::GpuBackend::D3D12;
 #else
     auto backend = gpu::GpuBackend::Vulkan;

@@ -11,6 +11,7 @@
 #include <radray/shader/client.h>
 
 #include "compiler_test_utils.h"
+#include "dxc_test_environment.h"
 
 namespace radray::shader {
 namespace {
@@ -103,6 +104,7 @@ TEST_F(ShaderReflectCli, OutputFailureInvalidatesPreviousSuccessIndex) {
 }
 
 TEST_F(ShaderReflectCli, SupportsPromoteDxilCBufferAndAllowDxilOnlyInManifestPolicy) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     Client client;
     ASSERT_TRUE(client.IsAvailable());
     constexpr std::string_view kSource = R"hlsl(

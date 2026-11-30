@@ -1,29 +1,18 @@
+#include "vulkan_macos_surface.h"
+
 #include <radray/gpu_impl/backend/vulkan_helper.h>
 
-#ifdef RADRAY_ENABLE_VULKAN
-
 #import <QuartzCore/CAMetalLayer.h>
+#include <vulkan/vulkan_metal.h>
 
-namespace radray {
+namespace radray::gpu::vulkan {
 
-VkSurfaceKHR CreateMacOSMetalSurface(VkInstance instance, void* nativeHandler, const VkAllocationCallbacks* allocator) noexcept {
-    CAMetalLayer* metalLayer = (__bridge CAMetalLayer*)nativeHandler;
-    if (!metalLayer) {
-        return VK_NULL_HANDLE;
-    }
-    VkMetalSurfaceCreateInfoEXT createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
-    createInfo.pNext = nullptr;
-    createInfo.flags = 0;
-    createInfo.pLayer = metalLayer;
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkResult vr = vkCreateMetalSurfaceEXT(instance, &createInfo, allocator, &surface);
-    if (vr != VK_SUCCESS) {
-        return VK_NULL_HANDLE;
-    }
-    return surface;
+VkResult CreateMacOSMetalSurface(VkInstance instance, const void* layer,
+                                 const VkAllocationCallbacks* allocator, VkSurfaceKHR* surface) noexcept {
+    auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(vkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT"));
+    if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkMetalSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT, nullptr, 0, (__bridge CAMetalLayer*)layer};
+    return create(instance, &info, allocator, surface);
 }
 
-}  // namespace radray
-
-#endif
+}  // namespace radray::gpu::vulkan

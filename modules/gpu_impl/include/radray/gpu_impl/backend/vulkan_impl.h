@@ -405,8 +405,8 @@ public:
     VkPhysicalDeviceProperties _properties;
     ExtPropertiesVulkan _extProperties;
     GpuDeviceCapabilities _capabilities;
-    bool _externalMemoryWin32{false};
-    bool _externalSemaphoreWin32{false};
+    bool _externalMemory{false};
+    bool _externalSemaphore{false};
 
 private:
     void EnsureLostDeviceDrained() noexcept;
@@ -876,7 +876,7 @@ public:
     QueueVulkan* _queue;
     unique_ptr<SurfaceVulkan> _surface;
     VkSwapchainKHR _swapchain;
-    const void* _nativeHandler;
+    NativeSurfaceHandle _nativeSurface;
     vector<Frame> _frames;
     vector<unique_ptr<SwapChainSyncObjectVulkan>> _recycledSyncObjects;
     vector<unique_ptr<LegacyFenceVulkan>> _recycledAcquireFences;

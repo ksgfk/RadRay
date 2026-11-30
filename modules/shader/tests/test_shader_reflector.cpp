@@ -3,6 +3,7 @@
 #include <radray/shader/client.h>
 
 #include "compiler_test_utils.h"
+#include "dxc_test_environment.h"
 
 #include <algorithm>
 #include <cstring>
@@ -316,6 +317,7 @@ std::optional<CompiledDualVariant> CompileDual(const Client& client, std::string
 }
 
 TEST(ShaderReflector, PromotesDxilCBufferToRootConstantsWithExactRootTypeSizeAndFixedArrays) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     Client client;
     ASSERT_TRUE(client.IsAvailable());
     constexpr std::string_view kTwoDwordsSource = R"hlsl(
@@ -392,6 +394,7 @@ void CSMain() {
 }
 
 TEST(ShaderReflector, AllowDxilOnlyCoversDxilOnlySpirvOnlyAndDualLaneAndRejectsDuplicates) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     Client client;
     ASSERT_TRUE(client.IsAvailable());
     constexpr std::string_view kSource = R"hlsl(
@@ -455,6 +458,7 @@ void CSMain() {
 }
 
 TEST(ShaderReflector, AllowDxilOnlyMergesVulkanMappingAcrossVariantsAndDropsItWhenAbsent) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     Client client;
     ASSERT_TRUE(client.IsAvailable());
     constexpr std::string_view kSource = R"hlsl(

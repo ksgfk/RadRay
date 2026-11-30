@@ -1926,8 +1926,12 @@ public:
         if (!Ready("CreateSwapChain")) return nullptr;
         const auto queue = Lookup(*_context, desc.PresentQueue, "CreateSwapChain");
         if (!queue) return nullptr;
-        if (!desc.NativeHandler || !desc.Width || !desc.Height || !desc.BackBufferCount || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Format) || IsDepthStencilFormat(desc.Format) || !ValidEnum(desc.PresentMode) || desc.PresentQueue->GetQueueType() != QueueType::Direct) {
+        if (!ValidEnum(desc.Surface.Type) || !desc.Surface.IsValid() || !desc.Width || !desc.Height || !desc.BackBufferCount || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Format) || IsDepthStencilFormat(desc.Format) || !ValidEnum(desc.PresentMode) || desc.PresentQueue->GetQueueType() != QueueType::Direct) {
             _context->Reject("CreateSwapChain", "invalid swapchain dimensions, format, mode, surface, or queue");
+            return nullptr;
+        }
+        if (GetBackend() == GpuBackend::D3D12 && desc.Surface.Type != NativeSurfaceType::Win32) {
+            _context->Reject("CreateSwapChain", "D3D12 requires a Win32 surface");
             return nullptr;
         }
         if (GetBackend() == GpuBackend::D3D12 && (desc.BackBufferCount < 2 || desc.BackBufferCount > 16 || (desc.Format != TextureFormat::RGBA8_UNORM && desc.Format != TextureFormat::RGBA8_UNORM_SRGB && desc.Format != TextureFormat::BGRA8_UNORM && desc.Format != TextureFormat::BGRA8_UNORM_SRGB && desc.Format != TextureFormat::RGB10A2_UNORM && desc.Format != TextureFormat::RGBA16_FLOAT))) {

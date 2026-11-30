@@ -1,3 +1,5 @@
+#include "../../shader/tests/dxc_test_environment.h"
+
 #include <radray/runtime/material.h>
 #include <radray/runtime/mesh_draw_command.h>
 #include <radray/runtime/pipeline_layout_registry.h>
@@ -224,6 +226,7 @@ TEST_P(ShaderLayoutGpuTest, ResolvedVertexLocationsDrawKnownColor) {
 }
 
 TEST_P(ShaderLayoutGpuTest, MaterialInstanceMatrixRowAndColumnMajorParityAndAllValueTypes) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     using namespace gpu;
     auto& device = GetDevice();
     shader::Client compiler;
@@ -413,6 +416,7 @@ PSOut PSMain() {{
 }
 
 TEST_P(ShaderLayoutGpuTest, SameLayoutPipelineSwitchPreservesParameterSetAndPushConstants) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     using namespace gpu;
     auto& device = GetDevice();
     shader::Client compiler;

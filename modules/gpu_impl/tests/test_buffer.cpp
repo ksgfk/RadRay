@@ -111,7 +111,9 @@ TEST_P(BufferTest, UploadPlacementMatchesPhysicalSegmentAndCopiesToHost) {
             EXPECT_TRUE(properties.IsHostCoherent);
             EXPECT_EQ(properties.IsHostCached, memory.Architecture == MemoryArchitecture::CacheCoherentUMA);
         }
-        if (memory.Architecture == MemoryArchitecture::CacheCoherentUMA) EXPECT_TRUE(properties.IsHostCached);
+        if (memory.Architecture == MemoryArchitecture::CacheCoherentUMA) {
+            EXPECT_TRUE(properties.IsHostCached);
+        }
         auto expected = Pattern();
         std::memcpy(upload->GetMappedData().Unwrap(), expected.data(), expected.size());
         ASSERT_TRUE(upload->FlushMappedRange({0, BufferSize}));

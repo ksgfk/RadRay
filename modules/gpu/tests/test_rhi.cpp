@@ -1,4 +1,6 @@
 #include <radray/gpu/types.h>
+
+#include <radray/platform.h>
 #include <radray/gpu/external_resource.h>
 
 #include <gtest/gtest.h>

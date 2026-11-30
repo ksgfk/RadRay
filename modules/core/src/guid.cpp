@@ -1,15 +1,17 @@
 #include <radray/guid.h>
 
+#include <radray/platform.h>
+
 #include <stdexcept>
 
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 #include <radray/platform/win32_headers.h>
 #include <objbase.h>
-#elif defined(__linux__)
+#elif defined(RADRAY_PLATFORM_LINUX)
 #include <cerrno>
 #include <sys/types.h>
 #include <sys/random.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#elif defined(RADRAY_PLATFORM_APPLE) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #include <cstdlib>
 #else
 #include <random>
@@ -121,9 +123,9 @@ void AppendD(string& output, const Guid::ByteArray& bytes) {
     }
 }
 
-#if !defined(_WIN32) && !defined(_WIN64)
+#if !defined(RADRAY_PLATFORM_WINDOWS)
 void FillRandomBytes(Guid::ByteArray& bytes) {
-#if defined(__linux__)
+#if defined(RADRAY_PLATFORM_LINUX)
     size_t offset = 0;
     while (offset < bytes.size()) {
         const ssize_t count = ::getrandom(bytes.data() + offset, bytes.size() - offset, 0);
@@ -135,7 +137,7 @@ void FillRandomBytes(Guid::ByteArray& bytes) {
         }
         offset += static_cast<size_t>(count);
     }
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#elif defined(RADRAY_PLATFORM_APPLE) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
     ::arc4random_buf(bytes.data(), bytes.size());
 #else
     std::random_device randomDevice;
@@ -149,7 +151,7 @@ void FillRandomBytes(Guid::ByteArray& bytes) {
 }  // namespace
 
 Guid Guid::NewGuid() {
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     Guid result;
     do {
         ::GUID value{};

@@ -1,8 +1,11 @@
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+
+#include <radray/platform.h>
 #include <radray/utility.h>
 #include <radray/gpu_impl/validation.h>
 #include "external_resource_vulkan.h"
 #include <radray/profiler.h>
+#include "vulkan_wsi.h"
 
 #if RADRAY_ENABLE_MIMALLOC
 #include <mimalloc.h>
@@ -27,7 +30,7 @@
 #include <tracy/TracyVulkan.hpp>
 #endif
 
-#if defined(_WIN32)
+#if defined(RADRAY_COMPILER_MSVC_SEH)
 #include <excpt.h>
 #endif
 
@@ -238,7 +241,7 @@ static bool _TryCreateVkInstance(
     VkInstance* instance,
     VkResult& result,
     uint32_t& exceptionCode) noexcept {
-#if defined(_WIN32)
+#if defined(RADRAY_COMPILER_MSVC_SEH)
     exceptionCode = 0;
     __try {
         result = vkCreateInstance(createInfo, allocator, instance);
@@ -263,7 +266,7 @@ static bool _TryCreateVkDebugUtilsMessenger(
     VkDebugUtilsMessengerEXT* messenger,
     VkResult& result,
     uint32_t& exceptionCode) noexcept {
-#if defined(_WIN32)
+#if defined(RADRAY_COMPILER_MSVC_SEH)
     exceptionCode = 0;
     __try {
         result = vkCreateDebugUtilsMessengerEXT(instance, createInfo, allocator, messenger);
@@ -285,7 +288,7 @@ static VkResult _EnumeratePhysicalDevicesSafe(
     VkInstance instance,
     uint32_t* count,
     VkPhysicalDevice* physicalDevices) noexcept {
-#if defined(_WIN32)
+#if defined(RADRAY_COMPILER_MSVC_SEH)
     __try {
         return vkEnumeratePhysicalDevices(instance, count, physicalDevices);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -401,7 +404,7 @@ static bool _TryCreateVkDevice(
     VkDevice* device,
     VkResult& result,
     uint32_t& exceptionCode) noexcept {
-#if defined(_WIN32)
+#if defined(RADRAY_COMPILER_MSVC_SEH)
     exceptionCode = 0;
     __try {
         result = vkCreateDevice(physicalDevice, createInfo, allocator, device);
@@ -1297,7 +1300,7 @@ Nullable<unique_ptr<CommandBuffer>> DeviceVulkan::CreateCommandBuffer(CommandAll
 
 Nullable<unique_ptr<ExternalResourceExtension>> DeviceVulkan::CreateExternalResourceExtension() noexcept {
     if (IsDeviceLost()) return nullptr;
-#if defined(RADRAY_PLATFORM_WINDOWS)
+#if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
     return make_unique<ExternalResourceVulkan>(this);
 #else
     return nullptr;
@@ -1342,53 +1345,25 @@ Nullable<unique_ptr<QueryPool>> DeviceVulkan::CreateQueryPool(const QueryPoolDes
     return result;
 }
 
-static unique_ptr<SurfaceVulkan> CreatePresentationSurface(DeviceVulkan& device, const void* nativeHandler) noexcept {
-    unique_ptr<SurfaceVulkan> surface;
-#if defined(VK_USE_PLATFORM_WIN32_KHR)
-    {
-        LPCWSTR instanceAddr = std::bit_cast<LPCWSTR>(&ShutdownVulkanEnvImpl);
-        HMODULE hInstance;
-        if (::GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                instanceAddr,
-                &hInstance) == 0) {
-            RADRAY_ERR_LOG("GetModuleHandleExW failed: {}", GetLastError());
-            return nullptr;
-        }
-        HWND hwnd = std::bit_cast<HWND>(nativeHandler);
-        VkWin32SurfaceCreateInfoKHR win32SurfaceInfo{};
-        win32SurfaceInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-        win32SurfaceInfo.pNext = nullptr;
-        win32SurfaceInfo.flags = 0;
-        win32SurfaceInfo.hinstance = hInstance;
-        win32SurfaceInfo.hwnd = hwnd;
-        VkSurfaceKHR vkSurface;
-        if (auto vr = vkCreateWin32SurfaceKHR(device._instance->_instance, &win32SurfaceInfo, device.GetAllocationCallbacks(), &vkSurface);
-            vr != VK_SUCCESS) {
-            if (!device.MarkDeviceLost(vr, "CreateSwapChain")) RADRAY_ERR_LOG("vkCreateWin32SurfaceKHR failed: {}", vr);
-            return nullptr;
-        }
-        surface = make_unique<SurfaceVulkan>(&device, vkSurface);
+static unique_ptr<SurfaceVulkan> CreatePresentationSurface(DeviceVulkan& device, const NativeSurfaceHandle& native) noexcept {
+    if (!native.IsValid() || !device._ftb.vkCreateSwapchainKHR) {
+        RADRAY_ERR_LOG("Invalid surface or unavailable Vulkan swapchain support for {}", native.Type);
+        return nullptr;
     }
-#elif defined(VK_USE_PLATFORM_METAL_EXT)
-    {
-        VkSurfaceKHR vkSurface = ::radray::CreateMacOSMetalSurface(device._instance->_instance, std::bit_cast<void*>(nativeHandler), device.GetAllocationCallbacks());
-        if (vkSurface == VK_NULL_HANDLE) {
-            RADRAY_ERR_LOG("vkCreateMetalSurfaceEXT failed");
-            return nullptr;
-        }
-        surface = make_unique<SurfaceVulkan>(&device, vkSurface);
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    const auto status = CreateVulkanSurface(device._instance->_instance, device._instance->_exts, native, device.GetAllocationCallbacks(), &surface);
+    if (status != VK_SUCCESS) {
+        if (!device.MarkDeviceLost(status, "CreateSwapChain"))
+            RADRAY_ERR_LOG("Creating Vulkan surface for {} failed: {}", native.Type, status);
+        return nullptr;
     }
-#else
-// TODO: other platform surface creation
-#endif
-    return surface;
+    return make_unique<SurfaceVulkan>(&device, surface);
 }
 
 Nullable<unique_ptr<SwapChain>> DeviceVulkan::CreateSwapChain(const SwapChainDescriptor& desc_) noexcept {
     if (IsDeviceLost()) return nullptr;
     SwapChainDescriptor desc = desc_;
-    auto surface = CreatePresentationSurface(*this, desc.NativeHandler);
+    auto surface = CreatePresentationSurface(*this, desc.Surface);
     if (!surface) return nullptr;
     auto presentQueue = CastVkObject(desc.PresentQueue);
     VkExtent2D swapchainSize{};
@@ -2508,16 +2483,11 @@ Nullable<InstanceVulkanImpl*> InitVulkanEnvImpl(const VulkanInstanceDescriptor& 
     unordered_set<string> needExts;
     unordered_set<string> needLayers;
     bool isValidFeatureExtEnable = false;
-    needExts.emplace(VK_KHR_SURFACE_EXTENSION_NAME);
-#if defined(VK_USE_PLATFORM_WIN32_KHR)
-    needExts.emplace(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
-#elif defined(VK_USE_PLATFORM_XLIB_KHR)
-    needExts.emplace(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
-#elif defined(VK_USE_PLATFORM_METAL_EXT)
-    needExts.emplace(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
-    needExts.emplace(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
-    needExts.emplace(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    for (const char* extension : GetSupportedVulkanSurfaceExtensions(extProps))
+        needExts.emplace(extension);
+#ifdef RADRAY_PLATFORM_MACOS
+    if (IsValidateExtensions(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, extProps))
+        needExts.emplace(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #endif
     if (desc.IsEnableDebugLayer) {
         const auto requireExt = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
@@ -2651,9 +2621,8 @@ Nullable<InstanceVulkanImpl*> InitVulkanEnvImpl(const VulkanInstanceDescriptor& 
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pNext = nullptr;
     createInfo.flags = 0;
-#if defined(VK_USE_PLATFORM_METAL_EXT)
-    createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-#endif
+    if (needExts.contains(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+        createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     createInfo.pApplicationInfo = &appInfo;
     createInfo.enabledExtensionCount = static_cast<uint32_t>(needExtsCStr.size());
     createInfo.ppEnabledExtensionNames = needExtsCStr.empty() ? nullptr : needExtsCStr.data();
@@ -2842,13 +2811,15 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
 
     auto extProperties = make_unique<ExtPropertiesVulkan>();
     unordered_set<string> needExts;
-    needExts.emplace(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     vector<VkExtensionProperties> deviceExtsAvailable;
     if (auto vr = EnumerateVectorFromVkFunc(deviceExtsAvailable, vkEnumerateDeviceExtensionProperties, selectPhyDevice.device, nullptr);
         vr != VK_SUCCESS) {
         RADRAY_ERR_LOG("vkEnumerateDeviceExtensionProperties failed: {}", vr);
         return nullptr;
     }
+    if (std::ranges::find(g_vkInstance.Get()->_exts, VK_KHR_SURFACE_EXTENSION_NAME) != g_vkInstance.Get()->_exts.end() &&
+        IsValidateExtensions(VK_KHR_SWAPCHAIN_EXTENSION_NAME, deviceExtsAvailable))
+        needExts.emplace(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (IsValidateExtensions("VK_KHR_portability_subset", deviceExtsAvailable)) {
         needExts.emplace("VK_KHR_portability_subset");
     }
@@ -2881,12 +2852,8 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
 
     const bool memoryBudget = IsValidateExtensions(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, deviceExtsAvailable);
     if (memoryBudget) needExts.emplace(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-#if defined(RADRAY_PLATFORM_WINDOWS)
-    const bool externalMemoryWin32 = IsValidateExtensions(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, deviceExtsAvailable);
-    const bool externalSemaphoreWin32 = IsValidateExtensions(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, deviceExtsAvailable);
-    if (externalMemoryWin32) needExts.emplace(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
-    if (externalSemaphoreWin32) needExts.emplace(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
-#endif
+    const auto externalExtensions = GetVulkanExternalExtensions(deviceExtsAvailable);
+    for (const char* extension : externalExtensions) needExts.emplace(extension);
     const bool hasLineRasterization = IsValidateExtensions(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME, deviceExtsAvailable);
     FeatureChainVulkan supportedChain{{}, hasLineRasterization};
     vkGetPhysicalDeviceFeatures2(selectPhyDevice.device, &supportedChain.Core);
@@ -2934,10 +2901,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         selectPhyDevice.device,
         device);
     volkLoadDeviceTable(&deviceR->_ftb, deviceR->_device);
-#if defined(RADRAY_PLATFORM_WINDOWS)
-    deviceR->_externalMemoryWin32 = externalMemoryWin32 && deviceR->_ftb.vkGetMemoryWin32HandleKHR && deviceR->_ftb.vkGetMemoryWin32HandlePropertiesKHR;
-    deviceR->_externalSemaphoreWin32 = externalSemaphoreWin32 && deviceR->_ftb.vkGetSemaphoreWin32HandleKHR && deviceR->_ftb.vkImportSemaphoreWin32HandleKHR;
-#endif
+    InitializeVulkanExternalFunctions(deviceR.get(), externalExtensions);
     if (const auto missing = GetMissingDeviceFunctionVulkan(deviceR->_ftb); !missing.empty()) {
         RADRAY_ERR_LOG("Vulkan required core device entry point is missing: {}", missing);
         return nullptr;
@@ -4449,7 +4413,7 @@ SwapChainVulkan::SwapChainVulkan(
       _queue(queue),
       _surface(std::move(surface)),
       _swapchain(swapchain),
-      _nativeHandler(desc.NativeHandler),
+      _nativeSurface(desc.Surface),
       _retirement(make_unique<SwapChainRetirementVulkan>()),
       _width(desc.Width),
       _height(desc.Height),
@@ -4576,7 +4540,7 @@ void SwapChainVulkan::DrainAndClear() noexcept {
 void SwapChainVulkan::DestroyImpl() noexcept {
     this->DrainAndClear();
     _surface.reset();
-    _nativeHandler = nullptr;
+    _nativeSurface = {};
 }
 
 static SwapChainStatus PresentationStatus(VkResult result) noexcept {
@@ -4739,12 +4703,12 @@ SwapChainPresentResult SwapChainVulkan::DiscardAcquiredFrame(SwapChainFrame fram
 
 bool SwapChainVulkan::Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept {
     this->CollectRetired();
-    if (_device->IsDeviceLost() || !_nativeHandler) return false;
+    if (_device->IsDeviceLost() || !_nativeSurface.IsValid()) return false;
     if (_terminalResult == VK_ERROR_SURFACE_LOST_KHR || !_surface) {
         DrainAndClear();
         if (_device->IsDeviceLost()) return false;
         _surface.reset();
-        _surface = CreatePresentationSurface(*_device, _nativeHandler);
+        _surface = CreatePresentationSurface(*_device, _nativeSurface);
         if (!_surface) return false;
         _terminalResult = VK_SUCCESS;
     }
@@ -4806,7 +4770,7 @@ uint32_t SwapChainVulkan::GetBackBufferCount() const noexcept {
 SwapChainDescriptor SwapChainVulkan::GetDesc() const noexcept {
     SwapChainDescriptor desc{};
     desc.PresentQueue = _queue;
-    desc.NativeHandler = _nativeHandler;
+    desc.Surface = _nativeSurface;
     desc.Width = _width;
     desc.Height = _height;
     desc.BackBufferCount = static_cast<uint32_t>(_frames.size());

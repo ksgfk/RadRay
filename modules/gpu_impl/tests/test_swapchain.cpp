@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <radray/platform.h>
+
 #if defined(RADRAY_PLATFORM_WINDOWS)
 #include <radray/platform/win32_headers.h>
 
@@ -21,7 +23,7 @@ TEST(D3D12SwapChainRecovery, ResizeAndBackBufferRefreshFailuresLeaveARetriableCh
     ASSERT_NE(window, nullptr);
     auto closeWindow = MakeScopeGuard([&] { ::DestroyWindow(window); });
     ::ShowWindow(window, SW_SHOWNOACTIVATE);
-    auto chain = device->CreateSwapChain({.PresentQueue = &test::DirectQueue(*device), .NativeHandler = window,
+    auto chain = device->CreateSwapChain({.PresentQueue = &test::DirectQueue(*device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = window},
         .Width = 64, .Height = 64, .BackBufferCount = 3, .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Unwrap();
     auto& native = *static_cast<d3d12::SwapChainD3D12*>(chain.get());
     auto resize = [&] { return chain->Recreate(64, 64, TextureFormat::BGRA8_UNORM, PresentMode::FIFO); };
@@ -135,7 +137,7 @@ TEST_P(SwapChainBackBufferTest, FrameViewsSurviveSubmissionAndRecreate) {
     EXPECT_NE(device.GetCapabilities().Detail.VendorId, 0u);
     EXPECT_FALSE(device.GetCapabilities().Detail.DriverVersion.empty());
     const auto bounds = ClientRect();
-    _swapchain = device.CreateSwapChain({.PresentQueue = &test::DirectQueue(device), .NativeHandler = _window,
+    _swapchain = device.CreateSwapChain({.PresentQueue = &test::DirectQueue(device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                         .Width = uint32_t(bounds.right), .Height = uint32_t(bounds.bottom), .BackBufferCount = 3,
                                         .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Unwrap();
     ASSERT_FALSE(HasFatalFailure());
@@ -153,7 +155,7 @@ TEST_P(SwapChainBackBufferTest, CopyWaitOrdersFirstLayoutTransitionInMixedBarrie
     auto& device = GetDevice();
     auto& queue = test::DirectQueue(device);
     const auto bounds = ClientRect();
-    _swapchain = device.CreateSwapChain({.PresentQueue = &queue, .NativeHandler = _window,
+    _swapchain = device.CreateSwapChain({.PresentQueue = &queue, .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                         .Width = uint32_t(bounds.right), .Height = uint32_t(bounds.bottom), .BackBufferCount = 3,
                                         .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Unwrap();
     auto acquired = _swapchain->AcquireNext(1000);
@@ -186,6 +188,86 @@ TEST_P(SwapChainBackBufferTest, CopyWaitOrdersFirstLayoutTransitionInMixedBarrie
 
 INSTANTIATE_TEST_SUITE_P(Backends, SwapChainBackBufferTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);
 
+}  // namespace
+}  // namespace radray::gpu
+#endif
+
+#ifdef RADRAY_TEST_LINUX_WINDOW
+#include <radray/window/native_window.h>
+#include <initializer_list>
+#include <ostream>
+#include <string>
+#include <cstdlib>
+#include <thread>
+#include <chrono>
+
+namespace radray {
+
+void PrintTo(NativeWindowType type, std::ostream* out) { *out << format_as(type); }
+
+}  // namespace radray
+
+namespace radray::gpu {
+namespace {
+class LinuxPresentationTest : public test::GpuTest, public testing::WithParamInterface<NativeWindowType> {};
+
+TEST_P(LinuxPresentationTest, PresentsAndRecreatesOnSelectedProtocol) {
+    const bool x11 = GetParam() == NativeWindowType::X11;
+    if (!std::getenv(x11 ? "DISPLAY" : "WAYLAND_DISPLAY")) GTEST_SKIP() << "Display unavailable";
+    auto* device = OpenDevice(GpuBackend::Vulkan).Get();
+    if (!device) return;
+    const NativeWindowCreateDescriptor desc = x11
+        ? NativeWindowCreateDescriptor{X11WindowCreateDescriptor{.Title = "RadRay WSI", .Width = 160, .Height = 120, .Resizable = true}}
+        : NativeWindowCreateDescriptor{WaylandWindowCreateDescriptor{.Title = "RadRay WSI", .Width = 160, .Height = 120, .Resizable = true}};
+    auto window = NativeWindow::Create(desc).Release();
+    ASSERT_TRUE(window);
+    ASSERT_EQ(window->GetType(), GetParam());
+    auto pump = NativeEventPump::Create(window->GetType()).Release();
+    ASSERT_TRUE(pump && pump->Register(window.get()));
+    auto& queue = test::DirectQueue(*device);
+    const auto native = window->GetNativeHandler();
+    ASSERT_TRUE(native.IsValid());
+    const NativeSurfaceHandle surface{x11 ? NativeSurfaceType::X11 : NativeSurfaceType::Wayland, native.Display, native.Handle};
+    auto chain = device->CreateSwapChain({.PresentQueue = &queue, .Surface = surface, .Width = 160, .Height = 120, .BackBufferCount = 3, .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Release();
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->GetDesc().Surface, surface);
+    auto present = [&] {
+        pump->DispatchEvents();
+        auto acquired = chain->AcquireNext(1000);
+        ASSERT_TRUE(acquired.Frame);
+        auto frame = std::move(*acquired.Frame);
+        auto recording = test::BeginRecording(*device);
+        test::Barrier(*recording.Commands, {BarrierTextureDescriptor{.Target = frame.GetBackBuffer(), .Before = TextureState::Undefined, .After = TextureState::Present}});
+        recording.Commands->End();
+        CommandBuffer* commands[]{recording.Commands.get()};
+        SwapChainWaitDescriptor waits[]{{frame.GetWaitToDraw(), PipelineStage::BottomOfPipe}};
+        SwapChainSyncObject* signals[]{frame.GetReadyToPresent()};
+        queue.Submit({.CmdBuffers = commands, .WaitToExecute = waits, .ReadyToPresent = signals});
+        auto status = chain->Present(std::move(frame)).Status;
+        queue.Wait();
+        EXPECT_TRUE(status == SwapChainStatus::Success || status == SwapChainStatus::Suboptimal);
+    };
+    ASSERT_NO_FATAL_FAILURE(present());
+    window->SetSize(224, 176);
+    for (int i = 0; i < 100 && window->GetSize() != Eigen::Vector2i{224, 176}; ++i) {
+        pump->DispatchEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(window->GetSize(), (Eigen::Vector2i{224, 176}));
+    ASSERT_TRUE(chain->Recreate(224, 176, TextureFormat::BGRA8_UNORM, PresentMode::FIFO));
+    EXPECT_EQ(chain->GetDesc().Surface, surface);
+    ASSERT_NO_FATAL_FAILURE(present());
+}
+INSTANTIATE_TEST_SUITE_P(Protocols, LinuxPresentationTest,
+                         testing::ValuesIn(std::initializer_list<NativeWindowType>{
+#ifdef RADRAY_ENABLE_X11
+                             NativeWindowType::X11,
+#endif
+#ifdef RADRAY_ENABLE_WAYLAND
+                             NativeWindowType::Wayland,
+#endif
+                         }),
+                         [](const testing::TestParamInfo<NativeWindowType>& param) { return std::string(format_as(param.param)); });
 }  // namespace
 }  // namespace radray::gpu
 #endif

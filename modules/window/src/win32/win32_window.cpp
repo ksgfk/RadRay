@@ -1,4 +1,4 @@
-#include <radray/window/win32/win32_window.h>
+#include "win32_window.h"
 
 #include <radray/basic_math.h>
 #include <radray/platform/win32_headers.h>
@@ -151,7 +151,7 @@ static HWND ExtractOwnerHwnd(Nullable<NativeWindow*> owner) noexcept {
         RADRAY_ERR_LOG("Win32Window owner must be a Win32HWND window");
         return nullptr;
     }
-    return static_cast<HWND>(ownerWindow->GetNativeHandler());
+    return static_cast<HWND>(ownerWindow->GetNativeHandler().Handle);
 }
 
 static bool EnableProcessDpiAwarenessContext(HANDLE context) noexcept {
@@ -399,13 +399,8 @@ void Win32EventPump::DispatchCloseRequest(NativeWindow* window) noexcept {
         static_cast<Win32Window*>(window)->DeliverEvent({.Type = Win32WindowEvent::Kind::Close});
 }
 
-void Win32EventPump::WaitEvents(uint32_t timeoutMs, std::span<void* const> threadHandles) noexcept {
-    if (threadHandles.size() + 1 >= MAXIMUM_WAIT_OBJECTS) RADRAY_ABORT("Too many event wait handles");
-    array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles{};
-    handles[0] = _wake;
-    std::copy(threadHandles.begin(), threadHandles.end(), handles.begin() + 1);
-    if (::MsgWaitForMultipleObjectsEx(static_cast<DWORD>(threadHandles.size() + 1), handles.data(), timeoutMs,
-                                      QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+void Win32EventPump::WaitEvents(uint32_t timeoutMs) noexcept {
+    if (::MsgWaitForMultipleObjectsEx(1, &_wake, timeoutMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
         RADRAY_ABORT("Event pump wait failed");
 }
 
@@ -963,8 +958,8 @@ bool Win32Window::ShouldClose() const noexcept {
     return _closeRequested;
 }
 
-void* Win32Window::GetNativeHandler() const noexcept {
-    return _hwnd;
+NativeWindowHandle Win32Window::GetNativeHandler() const noexcept {
+    return {.Type = NativeWindowType::Win32HWND, .Handle = _hwnd};
 }
 
 Eigen::Vector2i Win32Window::GetSize() const noexcept {
@@ -1479,7 +1474,7 @@ vector<NativeMonitor> Win32Window::GetMonitors() const {
         return TRUE; }, reinterpret_cast<LPARAM>(&result));
     return result;
 }
-std::optional<string> Win32Window::GetClipboardText() const {
+std::optional<string> Win32Window::GetClipboardText() {
     if (!::OpenClipboard(_hwnd)) return {};
     std::optional<string> result;
     if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT)) {
@@ -1535,7 +1530,7 @@ NativeWindowType Win32Window::GetType() const noexcept {
 }
 
 NativeDesktopCapabilities Win32Window::GetDesktopCapabilities() const noexcept {
-    return {true, true, true, true, true, true};
+    return {true, true, true, true, true, true, true};
 }
 
 }  // namespace radray

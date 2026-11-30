@@ -11,8 +11,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <ostream>
 
 #include <radray/file.h>
+
+namespace radray::gpu {
+
+void PrintTo(GpuBackend backend, std::ostream* out) { *out << format_as(backend); }
+
+}  // namespace radray::gpu
 
 namespace radray::gpu::test {
 namespace {
@@ -106,7 +113,7 @@ Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCo
     return nullptr;
 }
 
-GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation) {
+GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation) {
 #if defined(RADRAY_ENABLE_D3D12)
     if (!_dxgiFactory) {
         auto context = CreateDXGIDiagnosticContext();
@@ -149,7 +156,7 @@ GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, uint32_t directQu
 #endif
 }
 
-GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, uint32_t directQueueCount, bool enableRhiValidation) {
+GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation) {
 #if defined(RADRAY_ENABLE_VULKAN)
     if (!_vulkanInstance) {
         _vulkanInstance = InitVulkanEnv({.AppName = "radray_render_test",

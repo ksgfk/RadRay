@@ -533,6 +533,14 @@ enum class ExternalOwnershipTransfer : uint32_t {
     Release
 };
 
+enum class NativeSurfaceType : int32_t {
+    Unknown,
+    Win32,
+    Metal,
+    X11,
+    Wayland
+};
+
 enum class GpuObjectTag : uint32_t {
     UNKNOWN = 0x0,
     Device = 0x1,
@@ -1239,7 +1247,7 @@ struct ShaderEntry {
 };
 
 struct GraphicsPipelineStateDescriptor {
-    PipelineLayout* PipelineLayout{nullptr};
+    gpu::PipelineLayout* PipelineLayout{nullptr};
     std::optional<ShaderEntry> VS{};
     std::optional<ShaderEntry> PS{};
     VertexInputState VertexInput{};
@@ -1251,7 +1259,7 @@ struct GraphicsPipelineStateDescriptor {
 };
 
 struct ComputePipelineStateDescriptor {
-    PipelineLayout* PipelineLayout{nullptr};
+    gpu::PipelineLayout* PipelineLayout{nullptr};
     ShaderEntry CS{};
     Nullable<PipelineCache*> Cache{nullptr};
 };
@@ -1468,15 +1476,25 @@ public:
 
 using DeviceDescriptor = std::variant<D3D12DeviceDescriptor, VulkanDeviceDescriptor>;
 
+struct NativeSurfaceHandle {
+    NativeSurfaceType Type{NativeSurfaceType::Unknown};
+    const void* Display{nullptr};
+    const void* Handle{nullptr};
+
+    bool IsValid() const noexcept;
+    friend bool operator==(const NativeSurfaceHandle&, const NativeSurfaceHandle&) noexcept = default;
+};
+
 class SwapChainDescriptor {
 public:
     CommandQueue* PresentQueue{nullptr};
-    const void* NativeHandler{nullptr};
+    // The underlying native objects must outlive the swapchain.
+    NativeSurfaceHandle Surface{};
     uint32_t Width{0};
     uint32_t Height{0};
     uint32_t BackBufferCount{0};
     TextureFormat Format{TextureFormat::UNKNOWN};
-    PresentMode PresentMode{PresentMode::FIFO};
+    gpu::PresentMode PresentMode{gpu::PresentMode::FIFO};
 };
 
 class GpuObject {
@@ -1990,6 +2008,7 @@ std::string_view format_as(TextureState v) noexcept;
 std::string_view format_as(TextureViewUsage v) noexcept;
 std::string_view format_as(GpuObjectTag v) noexcept;
 std::string_view format_as(PresentMode v) noexcept;
+std::string_view format_as(NativeSurfaceType v) noexcept;
 std::string_view format_as(FenceStatus v) noexcept;
 std::string_view format_as(SwapChainStatus v) noexcept;
 

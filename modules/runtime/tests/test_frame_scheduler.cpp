@@ -176,7 +176,9 @@ TEST_F(FrameSchedulerTest, PmrContainersAreDestroyedAfterWaitAndCommandReset) {
         for (uint32_t frame = 0; frame < slots * 3; ++frame) {
             auto& slot = scheduler->BeginFrame();
             auto& resource = slot.GetMemoryResource();
-            if (resources[slot.GetIndex()]) EXPECT_EQ(resources[slot.GetIndex()].Get(), &resource);
+            if (resources[slot.GetIndex()]) {
+                EXPECT_EQ(resources[slot.GetIndex()].Get(), &resource);
+            }
             resources[slot.GetIndex()] = &resource;
             auto* values = slot.Emplace<std::pmr::vector<shared_ptr<uint32_t>>>(&resource);
             auto owner = shared_ptr<uint32_t>{new uint32_t{frame}, [&](uint32_t* value) {

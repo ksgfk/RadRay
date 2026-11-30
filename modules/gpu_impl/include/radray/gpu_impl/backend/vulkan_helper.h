@@ -14,14 +14,6 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
-#ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
-#define VK_USE_PLATFORM_WIN32_KHR
-#elif RADRAY_PLATFORM_APPLE
-#define VK_USE_PLATFORM_METAL_EXT
-#else
-#error "unknown platform"
-#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <volk.h>

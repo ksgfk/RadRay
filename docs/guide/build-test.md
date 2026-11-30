@@ -8,6 +8,69 @@
 Python >= 3.10 和 Git。现有构建目录的 generator 以其 `CMakeCache.txt` 为准，不直接用另一 generator
 覆盖；需要切换时用 `-B` 指定独立构建目录。
 
+## Linux x86_64
+
+Ubuntu 26.04 使用 GCC 15 或 Clang 21、Ninja 和 CMake 3.31 或更高版本。GCC 预设为
+`linux-x64-debug` 和 `linux-x64-release`，Clang 预设为 `linux-x64-debug-clang` 和
+`linux-x64-release-clang`。两种工具链分别生成依赖包，主工程和依赖使用同一三元组与配置。
+
+Linux 默认启用 `RADRAY_ENABLE_X11` 与 `RADRAY_ENABLE_WAYLAND`。构建 window 需要 xkbcommon。
+X11 窗口另需 XCB 与 xkbcommon-x11，Wayland 窗口另需 Wayland 客户端、xdg-shell 协议文件与
+`wayland-scanner`。Vulkan 只在构建时使用已启用协议的系统头，运行需要 loader 和驱动，
+测试可启用验证层。以下命令准备两种协议的依赖，并用 GCC 构建 Debug 和 Release。
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential clang git cmake ninja-build python3 pkg-config \
+  libxcb1-dev libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+  libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers
+python3 tools/fetch_third_party.py restore
+python3 tools/fetch_sdks.py restore
+export LD_LIBRARY_PATH="$PWD/SDKs/radray_dxc/extracted/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+for config in Debug Release; do
+  preset="linux-x64-${config,,}"
+  dir="build/linux-x64-gcc/$config"
+  python3 tools/build_third_party.py build --triplet linux-x64-gcc --config "$config" --parallel 6 || exit 1
+  cmake --preset "$preset" -DRADRAY_INSTALL=ON || exit 1
+  python3 tools/compile_test_shaders.py --build-dir "$dir" --config "$config" || exit 1
+  python3 tools/compile_test_shaders.py --build-dir "$dir" --config "$config" --check || exit 1
+  cmake --build --preset "$preset" --parallel 6 || exit 1
+  RADRAY_TEST_REQUIRED_BACKENDS=vulkan ctest --preset "$preset" --output-on-failure || exit 1
+done
+```
+
+切换到 Clang 时，依赖准备使用 `--triplet linux-x64-clang`，fixture 构建目录使用
+`build/linux-x64-clang/<Debug|Release>`，且 configure、build 和 test 均使用带 `-clang` 的预设。
+
+可以在独立目录中使用相同的依赖包验证单协议与无头配置。
+
+```bash
+cmake --preset linux-x64-debug -B build/linux-x11 -DRADRAY_ENABLE_WAYLAND=OFF
+cmake --preset linux-x64-debug -B build/linux-wayland -DRADRAY_ENABLE_X11=OFF
+cmake --preset linux-x64-debug -B build/linux-headless \
+  -DRADRAY_BUILD_WINDOW=OFF -DRADRAY_ENABLE_X11=OFF -DRADRAY_ENABLE_WAYLAND=OFF
+cmake --build build/linux-headless --parallel 6
+env -u DISPLAY -u WAYLAND_DISPLAY RADRAY_TEST_REQUIRED_BACKENDS=vulkan \
+  ctest --test-dir build/linux-headless --output-on-failure
+```
+
+无头配置可省略全部桌面开发包。若保持 `RADRAY_BUILD_WINDOW=ON` 并关闭两个协议，CMake 配置会报错。
+单协议配置只发现对应的窗口和呈现测试。
+
+X11 测试连接 `DISPLAY`，Wayland 测试连接 `WAYLAND_DISPLAY`。WSLg 会提供这两个端点。下列命令分别选择两个协议，然后在移除显示变量的进程中运行离屏样例。热重载的双槽三帧模式同时校验材质更新前后的像素。
+
+```bash
+export RADRAY_TEST_REQUIRED_BACKENDS=vulkan
+ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation)Test.*X11'
+ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation)Test.*Wayland'
+python3 examples/mesh_drawing_pipeline/compile_shaders.py
+sample=build/linux-x64-gcc/Debug/_build/Debug/radray_mesh_drawing_sample
+env -u DISPLAY -u WAYLAND_DISPLAY "$sample" --backend vulkan --output build/mesh.png
+env -u DISPLAY -u WAYLAND_DISPLAY "$sample" --backend vulkan --slots 2 --frames 3 --hot-reload --output build/mesh-hot.png
+```
+
+安装到独立前缀使用 `cmake --install build/linux-x64-gcc/Release --prefix "$PWD/build/install"`。消费者将移动后的前缀与所需第三方的 `SDKs/<库>/linux-x64-gcc/Release` 放入 `CMAKE_PREFIX_PATH`。Linux 的 window 组件通过 pkg-config 发现已构建协议的系统链接库。消费 gpu_impl 组件无需查找桌面协议包。见[安装与包消费](#安装与包消费)。使用 GCC 15 和 Ninja 的消费者若将 C++ 头文件安装在含空格的路径，GCC 的 C++ module mapper 可能无法解析 include 路径。只使用 RadRay 头文件的消费者可在自己的配置命令中加入 `-DCMAKE_CXX_SCAN_FOR_MODULES=OFF`。
+
 ## 恢复与构建
 
 ```powershell
@@ -23,14 +86,13 @@ ctest --preset win-x64-debug
 恢复脚本读取 `project_manifest.json`。第三方源码进入 `third_party/`，RadRay DXC package
 进入 `SDKs/radray_dxc/extracted`；不手改这些目录。用户随后手动运行依赖准备脚本，
 按固定平台库集合编译、安装 CMake 包。RadRay 主工程仅通过 `find_package` 消费包，
-配置、构建和安装均不自动恢复或构建依赖。shader 开启时需要匹配的 fork
-package，stock DXC 不能替代。包的 ABI 与部署边界见 [Shader pipeline](../architecture/shader-pipeline.md)。
+配置、构建和安装均不自动恢复或构建依赖。shader 开启时需要匹配的 fork 头文件包。在线编译需要匹配的 fork 运行库。包的 ABI 与部署边界见 [Shader pipeline](../architecture/shader-pipeline.md)。
 
 SDK restore 只有在归档、完成标记及 `.radray-sdk.json` 中的版本、来源、平台和 hash 均匹配时才复用解包目录；
-升级 manifest 或缺失安装身份时会重新恢复，不能仅凭旧 `.done` 标记沿用旧 SDK。
+升级 manifest 或缺失安装身份时会重新恢复。缺少清单列出的运行库或 Linux `bin/dxc` 执行位时，restore 会从校验过的归档重新解包；下载与解包先在临时目录验证，再发布安装。
 
-仓库交付 `project_manifest.lock.json`，以完整提交号固定 Git 依赖；`project_manifest.json` 以版本和 EnforceHash 固定 DXC SDK 归档。
-锁文件与 manifest 一起保存和分发。`fetch_third_party.py restore` 优先恢复已有 `project_manifest.lock.json` 中的提交；没有 lockfile
+`project_manifest.lock.json` 可用完整提交号固定 Git 依赖，`project_manifest.json` 以版本和 EnforceHash 固定 DXC SDK 归档。
+`fetch_third_party.py restore` 优先恢复已有 `project_manifest.lock.json` 中的提交；没有 lockfile
 时按 manifest 恢复，已安装的默认分支或显式 `Branch` 不会自动检查远端更新。需要更新这些可变引用时运行：
 
 ```powershell
@@ -45,9 +107,9 @@ python tools/fetch_third_party.py restore --apply
 显式重新解析 manifest 的固定版本记录使用 `python tools/fetch_third_party.py lock`；更新依赖时检查并一同提交锁文件。
 恢复、依赖包准备和主工程构建仍是三个独立的手动步骤；生成或消费锁文件不改变这一边界。
 
-十个 configure/build/test preset 使用相同名称；构建目录统一为 `build/<三元组>/<Debug|Release>/`。
+各组 configure/build/test preset 使用相同名称；构建目录统一为 `build/<三元组>/<Debug|Release>/`。
 Windows MSVC 使用 `windows-x64-msvc` 与 Ninja，ClangCL 使用 `windows-x64-clangcl` 与
-Visual Studio 18 2026；macOS 使用 `macos-arm64-appleclang` 与 Ninja。每个目录只对应一种配置，
+Visual Studio 18 2026。Linux 使用 `linux-x64-gcc` 或 `linux-x64-clang` 与 Ninja，macOS 使用 `macos-arm64-appleclang` 与 Ninja。每个目录只对应一种配置，
 ClangCL 预设也将 `CMAKE_CONFIGURATION_TYPES` 限定为 Debug 或 Release。旧构建目录不自动迁移或删除。
 Windows 另外提供四组 `-staticcrt` 预设与两种独立三元组，见下文[静态 CRT 与 mimalloc](#静态-crt-与-mimalloc)。
 
@@ -60,15 +122,13 @@ ctest --preset win-x64-debug-clangcl
 ```
 
 二进制经 `radray_set_build_path` 放在 `<RadRay-binary-dir>/_build/<Config>/`，可由
-`RADRAY_BUILD_PATH` 改写基础路径。当前 DXC manifest 只有 Windows 包，compiler client 的非 Windows
-实现返回不可用；使用仓库现有依赖在 macOS 构建时须关闭 shader（runtime 和 shader tools 随之关闭）。
-本次模块重组不扩展 compiler 的平台支持，不能将 Windows 验收结果当作 macOS 验证。
+`RADRAY_BUILD_PATH` 改写基础路径。DXC manifest 提供 Linux x64 和 Windows x64 包。macOS 上可通过 `RADRAY_DXC_ROOT` 指定匹配的头文件包。缺少该包时可关闭 shader，runtime 和 shader tools 随之关闭。
 
 ### 开发时加载运行库
 
-仓库可执行文件在启动时需要两类 SDK 中的 DLL：DXC fork（`SDKs/radray_dxc/extracted/bin`）和
-`/MD[d]` 三元组的 mimalloc（`SDKs/mimalloc/<三元组>/<配置>/bin`，Debug 为 `mimalloc-debug.dll`）。
-构建不复制这些 DLL，程序从启动环境的 `PATH` 查找它们。
+Windows `/MD[d]` 构建的可执行文件启动时加载 mimalloc DLL（`SDKs/mimalloc/<三元组>/<配置>/bin`，
+Debug 为 `mimalloc-debug.dll`）。在线 shader 编译在构造 client 时加载 DXC fork DLL
+（`SDKs/radray_dxc/extracted/bin`）。构建不复制 DLL，程序从启动环境的 `PATH` 查找它们。
 
 Windows configure preset 把这两个目录加到子进程 `PATH` 前端，三元组与配置由 preset 环境变量
 `RADRAY_PRESET_TRIPLET`、`RADRAY_PRESET_CONFIG` 决定。关联的 build/test preset 默认继承该环境，
@@ -95,11 +155,11 @@ python tools/build_third_party.py build --triplet windows-x64-msvc --config Rele
 python tools/build_third_party.py build --triplet windows-x64-msvc --config Debug --clean
 ```
 
-脚本接受上述三种三元组、两个 Windows `-staticcrt` 三元组和 Debug/Release，不读取 preset，不接受工程 `-D` 或任意 toolchain。
+脚本接受上述四种三元组、两个 Windows `-staticcrt` 三元组和 Debug/Release，不读取 preset，不接受工程 `-D` 或任意 toolchain。
 Windows MSVC 需要 x64 开发终端；ClangCL 使用 VS 2026 的 ClangCL toolset；macOS 使用系统
 AppleClang 并指定 arm64。原 Windows 三元组使用动态 CRT（`/MD`、`/MDd`）；`-staticcrt` 三元组在两种配置中均使用 `/MT`。C++ 最低要求为 C++20。
 
-默认准备依赖目录表中该平台的全部库，包含 GTest、Benchmark 和 Tracy；macOS 排除两个 DirectX 库。
+默认准备依赖目录表中该平台的全部库，包含 GTest、Benchmark 和 Tracy；macOS 与 Linux 排除两个 DirectX 库。
 工程 tests、profiler、backend 等开关只影响主工程消费，不影响准备列表与路径。manifest 中目前未使用的
 freetype、imgui 不构建。`--only` 可重复或使用逗号，自动包含前置依赖；只检查所选源码是否存在。
 缺源码会提示 `fetch_third_party.py restore --only <name>`，不自动恢复。恢复记录、lockfile 与 Git
@@ -236,9 +296,15 @@ Debug 保留工具链的编译检查；CRT 与 STL 调试行为取决于所选�
 
 core 公开传递 C++20 最低要求、`RADRAY_PLATFORM_*` 和 `RADRAY_IS_DEBUG`；后者保持
 非 Release 配置定义的既有语义。消费者可使用 C++23，不需要调用内部编译选项函数。
-`RADRAY_ENABLE_AUTO_OPTIMIZATION` 控制自有目标的 Release SIMD/FMA/IPO/LTO。独立非安装
-构建默认 ON，`RADRAY_INSTALL=ON` 和子工程默认 OFF；显式设置优先。关闭时继承工具链的
-架构、IPO、CRT 和 PIC 设置，不附加自动优化。此默认值在首次配置时确定。
+`RADRAY_ENABLE_AUTO_OPTIMIZATION` 控制自有目标的 Release CPU 优化。首次配置时，独立非安装构建默认 ON，
+安装构建和子工程默认 OFF。显式设置优先。关闭时使用工具链或宿主提供的优化设置。
+
+- 原生 x86 构建在配置时检查本机能否执行 AVX2 和 FMA。两者可用时，MSVC 和 ClangCL 使用 `/arch:AVX2`，
+  GCC 和 GNU 前端 Clang 使用 `-mavx2 -mfma -mno-avx512f`。自动选择上限为 AVX2。生成的程序也要求运行机器支持这两项特性。
+  探测未通过或交叉编译时沿用目标工具链的指令集。原生 ARM64 的 GNU 风格前端在支持时使用 `-mcpu=native`。
+- 所有自有目标沿用工具链的浮点模式。启用 AVX2/FMA 允许使用相应指令，乘加融合仍遵循该模式的规则。
+- 工具链支持时通过 `INTERPROCEDURAL_OPTIMIZATION_RELEASE` 开启链接时优化（LTO）。
+  Visual Studio 生成器的 ClangCL 工具集在编译阶段显式使用 `-flto=full`，由 `lld-link` 执行完整 LTO。
 
 ### 预编译头与 Unity Build
 
@@ -266,10 +332,16 @@ cmake --preset win-x64-debug -B build_clangd -DCMAKE_UNITY_BUILD=OFF
 | `RADRAY_BUILD_RUNTIME` | ON；要求 gpu_impl 和 shader，缺失依赖时自动 OFF |
 | `RADRAY_ENABLE_D3D12` | Windows 且 gpu_impl 开启时默认 ON |
 | `RADRAY_ENABLE_VULKAN` | gpu_impl 开启时默认 ON |
-| `RADRAY_BUILD_SHADER` | ON；编译、解码、类型树、布局和反射；构建需要 DXC SDK |
+| `RADRAY_ENABLE_X11`、`RADRAY_ENABLE_WAYLAND` | Linux 上独立控制对应窗口实现与 Vulkan WSI，默认均为 ON |
+| `RADRAY_BUILD_SHADER` | ON；编译、解码、类型树、布局和反射；构建需要 DXC fork 头文件包 |
 | `RADRAY_BUILD_SHADER_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
 | `RADRAY_BUILD_SHADER_REFLECTOR_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
 | `RADRAY_ENABLE_PROFILER` | 所有配置默认 ON；链接 Tracy client，见[性能采样](performance.md#性能采样tracy) |
+
+保留 shader 模块并验证缺少 DXC 运行库的环境时，将 `RADRAY_DXC_ROOT` 指向只含
+`include/` 和 `lib/cmake/RadRayDXC/` 的匹配包，先从进程的动态库搜索路径移除 DXC。
+测试时设置 `RADRAY_TEST_NO_DXC=1`，在线编译用例跳过，client 加载测试断言运行库不可用，
+离线用例继续执行。默认测试环境要求真实 DXC。
 
 验证不带编译器的基础模块时使用独立目录。先按[本地测试 shader](#本地测试-shader)在 shader 开启的配置中生成夹具；以下配置共享默认夹具目录，不查找或加载 DXC：
 
@@ -464,9 +536,8 @@ ctest --preset win-x64-debug-clangcl --output-on-failure
 ```
 
 需要 Python >= 3.10、CMake、该 build 目录对应的 C++ 工具链和匹配的 **RadRay DXC fork** 包。
-默认 DXC 是 `SDKs/radray_dxc/extracted/bin/dxc.exe`，也可传 `--dxc <fork-package>/bin/dxc.exe`；
-该目录须有匹配的 `dxcompiler.dll`、`dxil.dll`。stock DXC 不能生成 RadRay metadata。
-脚本只为子进程设置 DLL 搜索路径，不下载 SDK 或第三方依赖；缺包、shader 关闭、配置不匹配或 DXC 编译失败都会停止并显示原因。
+默认从 `SDKs/radray_dxc/extracted/bin/` 选择 Linux 的 `dxc` 或 Windows 的 `dxc.exe`。`--dxc` 可指定同版本 fork 包的可执行文件。Linux 使用同包 `lib/` 中的 `libdxcompiler.so`、`libdxil.so`，Windows 使用 `bin/` 中的 `dxcompiler.dll`、`dxil.dll`。stock DXC 不能生成 RadRay metadata。
+脚本只为子进程设置运行库搜索路径，不下载 SDK 或第三方依赖；缺包、shader 关闭、配置不匹配或 DXC 编译失败都会停止并显示原因。
 
 默认输出为仓库的 `build/test_shaders/`，含两个夹具目录和 `fixtures.sha256`，属于被忽略的本地构建产物。
 Debug/Release、单/双后端与 shader 关闭的 gpu_impl 配置可共享同一目录，不并发运行生成脚本。
@@ -482,8 +553,7 @@ python tools/compile_test_shaders.py --build-dir build/windows-x64-clangcl/Debug
 需要核对源指纹、清单和文件 SHA-256 时，手动运行上面的 `--check` 命令。
 
 关闭 shader 的 gpu_impl 配置不查找 DXC；首次准备夹具须使用另一个 shader 与 tests 都开启的配置。
-纯库构建（`RADRAY_BUILD_TESTS=OFF`）不要求夹具或 Python 检查器。目前只在 Windows 生成夹具；
-其他平台可复制同版本源码在 Windows 生成的完整目录并运行 `--check`，Windows 的测试结果不能当作其他平台验证。
+纯库构建（`RADRAY_BUILD_TESTS=OFF`）不要求夹具或 Python 检查器。Linux x64 和 Windows x64 均可原生生成夹具。使用预生成夹具的配置可复制同版本源码生成的完整目录，再运行 `--check`。
 自定义目录需让生成脚本与所有消费配置一致：
 
 ```powershell
@@ -727,7 +797,7 @@ cmake --build --preset win-x64-release-clangcl --target radray_mesh_drawing_samp
 ```
 
 [预编译脚本](../../examples/mesh_drawing_pipeline/compile_shaders.py) 默认使用
-`build/windows-x64-msvc/Debug/_build/Debug/` 的两个 CLI，可通过 `--tools-dir` 改写。
+当前宿主默认三元组 Debug 构建目录内的两个 CLI，可用 `--triplet` 选择其他宿主三元组，或用 `--tools-dir` 指定目录。
 先加载开发环境以提供 DXC/mimalloc 运行库；脚本显式完成编译、反射和完整产物替换，CMake 不自动执行。
 样例默认从 `cube.index.json` 加载 `cube.layout.bin` 与当前后端的独立 stage 字节码，不加载 DXC，按后端签名解析顶点 Location。
 使用 `--hot-reload --frames 3` 可运行内存编译路径。样例从 cube HLSL 生成两个版本，在第三帧开始时发布交换红蓝通道的像素 Shader，并按版本重建各材质的 PSO。最后一帧所有材质须追平已提交版本。使用双槽三帧时还会读回替换前后的图像，校验像素红蓝通道互换。该模式需要 DXC 运行库和源码树中的 shaderlib。
@@ -750,7 +820,7 @@ cmake --build --preset win-x64-release-clangcl --target radray_mesh_drawing_samp
 参数为 `--backend d3d12|vulkan`、`--shader-dir <目录>`、`--output <文件>`、`--slots <槽数>`、`--frames <帧数>`，`--help` 显示用法。
 默认 `--slots 2 --frames 6`；槽数须为正整数，帧数至少为 2，以保留帧间材质更新演示。可以用 `--slots 1`、`--slots 3` 比较轮转；
 也可用 `--slots 3 --frames 2` 检查存在未使用槽时的结束清理。
-Windows 默认 D3D12，其他平台默认 Vulkan；未指定目录时从编译时仓库根的
+编译了 D3D12 时默认选择 D3D12，其余配置默认选择 Vulkan。未指定目录时从编译时仓库根的
 `build/mesh_drawing_pipeline/shaders/` 读取 shader，图片写到该仓库根的
 `build/mesh_drawing_pipeline/<backend>.png`。显式传入的相对路径以运行时工作目录为准。
 所有默认产物都在 Git 忽略的 `build/` 内；样例不进入安装导出。

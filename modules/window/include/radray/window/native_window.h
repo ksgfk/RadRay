@@ -4,7 +4,7 @@
 #include <string_view>
 #include <optional>
 #include <functional>
-#include <span>
+#include <cstdint>
 
 #include <Eigen/Core>
 #include <sigslot/signal.hpp>
@@ -20,7 +20,9 @@ class NativeWindow;
 enum class NativeWindowType {
     UNKNOWN,
     Win32HWND,
-    CocoaNSWindow
+    CocoaNSWindow,
+    X11,
+    Wayland
 };
 
 enum class NativeWindowShowMode {
@@ -51,6 +53,7 @@ struct NativeMonitor {
 
 struct NativeDesktopCapabilities {
     bool MouseCursors{false}, MousePosition{false}, Clipboard{false}, Ime{false}, Monitors{false}, HoveredWindow{false};
+    bool WindowPosition{false};
 };
 
 struct Win32WindowCreateDescriptor {
@@ -91,7 +94,40 @@ struct CocoaWindowCreateDescriptor {
     bool InputPassthrough{false};
 };
 
-using NativeWindowCreateDescriptor = std::variant<Win32WindowCreateDescriptor, CocoaWindowCreateDescriptor>;
+struct X11WindowCreateDescriptor {
+    std::string_view Title{};
+    int32_t Width{0};
+    int32_t Height{0};
+    int32_t X{0};
+    int32_t Y{0};
+    bool Resizable{false};
+    bool StartMaximized{false};
+    bool Fullscreen{false};
+    bool StartVisible{true};
+    bool Decorated{true};
+};
+
+struct WaylandWindowCreateDescriptor {
+    std::string_view Title{};
+    std::string_view AppId{};
+    int32_t Width{0};
+    int32_t Height{0};
+    bool Resizable{false};
+    bool StartMaximized{false};
+    bool Fullscreen{false};
+    bool StartVisible{true};
+    bool Decorated{true};
+};
+
+using NativeWindowCreateDescriptor = std::variant<Win32WindowCreateDescriptor, CocoaWindowCreateDescriptor, X11WindowCreateDescriptor, WaylandWindowCreateDescriptor>;
+
+struct NativeWindowHandle {
+    NativeWindowType Type{NativeWindowType::UNKNOWN};
+    void* Display{nullptr};
+    void* Handle{nullptr};
+
+    bool IsValid() const noexcept;
+};
 
 class NativeWindow {
 public:
@@ -106,7 +142,8 @@ public:
     virtual void Focus() noexcept = 0;
 
     virtual bool ShouldClose() const noexcept = 0;
-    virtual void* GetNativeHandler() const noexcept = 0;
+    // The underlying objects are borrowed for the lifetime of the native window.
+    virtual NativeWindowHandle GetNativeHandler() const noexcept = 0;
     virtual Eigen::Vector2i GetSize() const noexcept = 0;
     virtual Eigen::Vector2i GetPosition() const noexcept = 0;
     virtual float GetDpiScale() const noexcept = 0;
@@ -133,7 +170,7 @@ public:
     virtual bool SetDesktopMousePosition(Eigen::Vector2i) noexcept;
     virtual Nullable<NativeWindow*> GetHoveredWindow() const noexcept;
     virtual vector<NativeMonitor> GetMonitors() const;
-    virtual std::optional<string> GetClipboardText() const;
+    virtual std::optional<string> GetClipboardText();
     virtual bool SetClipboardText(std::string_view);
     virtual bool SetImePosition(Eigen::Vector2i, int, bool) noexcept;
     sigslot::signal<float, float>& EventScroll() noexcept;
@@ -183,8 +220,8 @@ public:
     virtual void StopEventDelivery() noexcept;
     /// Terminal safe point only; deliver a real close request at most once.
     virtual void DispatchCloseRequest(NativeWindow* window) noexcept;
-    /// Wake is a hint, not a completion count. Handles are borrowed until the wait returns.
-    virtual void WaitEvents(uint32_t timeoutMs, std::span<void* const> threadHandles = {}) noexcept;
+    /// Wake is a hint, not a completion count.
+    virtual void WaitEvents(uint32_t timeoutMs) noexcept;
     virtual void Wake() noexcept;
     virtual bool QuitRequested() const noexcept;
 

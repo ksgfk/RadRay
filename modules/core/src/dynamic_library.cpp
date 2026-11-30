@@ -1,5 +1,7 @@
 #include <radray/dynamic_library.h>
 
+#include <radray/platform.h>
+
 #include <radray/file.h>
 #include <radray/logger.h>
 #include <radray/types.h>
@@ -32,40 +34,42 @@ namespace radray {
 static_assert(sizeof(HMODULE) == sizeof(void*), "size of HMODULE not equal ptr?");
 static_assert(sizeof(FARPROC) == sizeof(void*), "size of FARPROC not equal ptr?");
 
-static auto _Win32LastErrMessage() {
-    void* buffer = nullptr;
-    auto errCode = ::GetLastError();
-    ::FormatMessage(
+static auto Win32LastErrorMessage() {
+    wchar_t* buffer = nullptr;
+    const auto errCode = ::GetLastError();
+    const auto size = ::FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         nullptr,
         errCode,
         MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-        (LPTSTR)&buffer,
+        reinterpret_cast<LPWSTR>(&buffer),
         0, nullptr);
-    auto msg = radray::format("{} (code = 0x{:x}).", static_cast<char*>(buffer), errCode);
+    if (!size) return radray::format("code = 0x{:x}", errCode);
+    auto message = ToMultiByte({buffer, size});
     ::LocalFree(buffer);
-    return msg;
+    if (!message) return radray::format("code = 0x{:x}", errCode);
+    return radray::format("{} (code = 0x{:x})", *message, errCode);
 }
 
 DynamicLibrary::DynamicLibrary(std::string_view name_) noexcept {
-    string name;
-    if (name_.ends_with(".dll")) {
-        name = string{name_};
-    } else {
-        name = string{name_} + ".dll";
+    if (name_.empty() || name_.find('\0') != std::string_view::npos) return;
+    const bool bareName = name_.find_first_of("\\/:") == std::string_view::npos;
+    string name{name_};
+    if (bareName && !name_.ends_with(".dll")) {
+        name += ".dll";
     }
     auto nameW = ToWideChar(name);
     if (!nameW.has_value()) return;
     HMODULE m = nullptr;
-    if (name.find('\\') == string::npos && name.find('/') == string::npos) {
+    if (bareName) {
         const auto exeDir = GetExecutableDirectory();
         if (!exeDir.empty()) {
-            m = ::LoadLibraryExW((exeDir / name).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            m = ::LoadLibraryExW((exeDir / *nameW).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         }
     }
     if (m == nullptr) m = ::LoadLibraryW(nameW->c_str());
     if (m == nullptr) {
-        RADRAY_ERR_LOG("LoadLibraryW failed: {}", _Win32LastErrMessage());
+        RADRAY_ERR_LOG("LoadLibraryW failed: {}", Win32LastErrorMessage());
     } else {
         _handle = m;
     }
@@ -79,7 +83,7 @@ void* DynamicLibrary::GetSymbol(std::string_view name_) const noexcept {
     string name{name_};
     auto symbol = ::GetProcAddress(std::bit_cast<HMODULE>(_handle), name.c_str());
     if (symbol == nullptr) {
-        RADRAY_ERR_LOG("GetProcAddress failed: {}", _Win32LastErrMessage());
+        RADRAY_ERR_LOG("GetProcAddress failed: {}", Win32LastErrorMessage());
     }
     return std::bit_cast<void*>(symbol);
 }
@@ -95,63 +99,29 @@ void DynamicLibrary::Destroy() noexcept {
 #else
 #include <dlfcn.h>
 
-#include <cstdlib>
-#include <climits>
-#include <string>
-
-#if defined(RADRAY_PLATFORM_APPLE)
-#include <mach-o/dyld.h>
-#elif defined(RADRAY_PLATFORM_LINUX)
-#include <unistd.h>
-#endif
-
 namespace radray {
 
-static string _GetExecutableDir() {
-    char buf[PATH_MAX];
+DynamicLibrary::DynamicLibrary(std::string_view requested) noexcept {
+    if (requested.empty() || requested.find('\0') != std::string_view::npos) return;
+    const std::filesystem::path path{requested};
+    string name{requested};
+    if (!path.has_parent_path()) {
 #if defined(RADRAY_PLATFORM_APPLE)
-    uint32_t size = PATH_MAX;
-    if (_NSGetExecutablePath(buf, &size) != 0) return {};
-#elif defined(RADRAY_PLATFORM_LINUX)
-    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (len == -1) return {};
-    buf[len] = '\0';
-#endif
-    string path(buf);
-    auto pos = path.rfind('/');
-    if (pos != string::npos) {
-        return path.substr(0, pos);
-    }
-    return {};
-}
-
-DynamicLibrary::DynamicLibrary(std::string_view name_) noexcept {
-    string name;
-#if defined(RADRAY_PLATFORM_APPLE)
-    if (name_.starts_with("lib") && name_.ends_with(".dylib")) {
-        name = string{name_};
-    } else {
-        name = "lib" + string{name_} + ".dylib";
-    }
-#elif defined(RADRAY_PLATFORM_LINUX)
-    if (name_.starts_with("lib") && name_.ends_with(".so")) {
-        name = string{name_};
-    } else {
-        name = "lib" + string{name_} + ".so";
-    }
+        constexpr std::string_view suffix = ".dylib";
 #else
-#error "unknown platform"
+        constexpr std::string_view suffix = ".so";
 #endif
-    auto exeDir = _GetExecutableDir();
-    if (!exeDir.empty()) {
-        auto fullPath = exeDir + "/" + name;
-        auto h = dlopen(fullPath.c_str(), RTLD_LAZY);
-        if (h != nullptr) {
-            _handle = h;
-            return;
+        const bool hasSuffix = requested.ends_with(".so") || requested.find(".so.") != std::string_view::npos ||
+                               requested.ends_with(".dylib");
+        if (!requested.starts_with("lib")) name.insert(0, "lib");
+        if (!hasSuffix) name.append(suffix);
+        const auto directory = GetExecutableDirectory();
+        if (!directory.empty()) {
+            _handle = dlopen((directory / name).c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (_handle) return;
         }
     }
-    auto h = dlopen(name.c_str(), RTLD_LAZY);
+    auto h = dlopen(name.c_str(), RTLD_LAZY | RTLD_LOCAL);
     if (h == nullptr) {
         RADRAY_ERR_LOG("dlopen failed: {}", dlerror());
     }
@@ -164,9 +134,10 @@ DynamicLibrary::~DynamicLibrary() noexcept {
 
 void* DynamicLibrary::GetSymbol(std::string_view name_) const noexcept {
     string name{name_};
+    dlerror();
     auto symbol = dlsym(_handle, name.c_str());
-    if (symbol == nullptr) {
-        RADRAY_ERR_LOG("dlsym failed: {}", dlerror());
+    if (const char* error = dlerror()) {
+        RADRAY_ERR_LOG("dlsym failed: {}", error);
     }
     return symbol;
 }

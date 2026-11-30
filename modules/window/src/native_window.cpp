@@ -1,14 +1,28 @@
 #include <radray/window/native_window.h>
 
+#include <radray/platform.h>
+
+#include <limits>
+#include <type_traits>
+
 #include <radray/enum_flags.h>
 #include <radray/logger.h>
 #include <radray/utility.h>
 
+#ifdef RADRAY_PLATFORM_LINUX
+#include "linux/linux_event_pump.h"
+#endif
+#ifdef RADRAY_ENABLE_X11
+#include "linux/xcb_window.h"
+#endif
+#ifdef RADRAY_ENABLE_WAYLAND
+#include "linux/wayland_window.h"
+#endif
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/window/win32/win32_window.h>
+#include "win32/win32_window.h"
 #endif
 #if defined(RADRAY_PLATFORM_MACOS)
-#include <radray/window/cocoa/cocoa_window.h>
+#include "cocoa/cocoa_window.h"
 #endif
 
 namespace radray {
@@ -47,6 +61,20 @@ Nullable<unique_ptr<NativeWindow>> NativeWindow::Create(const NativeWindowCreate
                 RADRAY_ERR_LOG("CocoaWindow disable");
                 return nullptr;
 #endif
+            } else if constexpr (std::is_same_v<T, X11WindowCreateDescriptor>) {
+#ifdef RADRAY_ENABLE_X11
+                return CreateXcbWindow(specificDesc);
+#else
+                RADRAY_ERR_LOG("X11 window support is disabled");
+                return nullptr;
+#endif
+            } else {
+#ifdef RADRAY_ENABLE_WAYLAND
+                return CreateWaylandWindow(specificDesc);
+#else
+                RADRAY_ERR_LOG("Wayland window support is disabled");
+                return nullptr;
+#endif
             }
         },
         desc);
@@ -56,7 +84,7 @@ void NativeEventPump::PumpNativeEvents(uint32_t) noexcept { RADRAY_ABORT("Split 
 void NativeEventPump::DispatchPendingEvents(const std::function<bool()>&) noexcept { RADRAY_ABORT("Deferred events are unsupported on this platform"); }
 void NativeEventPump::StopEventDelivery() noexcept { RADRAY_ABORT("Deferred events are unsupported on this platform"); }
 void NativeEventPump::DispatchCloseRequest(NativeWindow*) noexcept { RADRAY_ABORT("Deferred events are unsupported on this platform"); }
-void NativeEventPump::WaitEvents(uint32_t, std::span<void* const>) noexcept { RADRAY_ABORT("Event waiting is unsupported on this platform"); }
+void NativeEventPump::WaitEvents(uint32_t) noexcept { RADRAY_ABORT("Event waiting is unsupported on this platform"); }
 void NativeEventPump::Wake() noexcept { RADRAY_ABORT("Event waking is unsupported on this platform"); }
 bool NativeEventPump::QuitRequested() const noexcept { return false; }
 
@@ -79,6 +107,8 @@ Nullable<unique_ptr<NativeEventPump>> NativeEventPump::Create(NativeWindowType t
         RADRAY_ERR_LOG("Unsupported NativeWindowType {}", type);
         return nullptr;
     }
+#elif defined(RADRAY_PLATFORM_LINUX)
+    return CreateLinuxEventPump(type, delivery);
 #else
     RADRAY_ERR_LOG("NativeEventPump disable");
     return nullptr;
@@ -89,12 +119,24 @@ std::string_view format_as(NativeWindowType v) noexcept {
     return EnumNameOr(v);
 }
 
+bool NativeWindowHandle::IsValid() const noexcept {
+    switch (Type) {
+        case NativeWindowType::Win32HWND: return Handle != nullptr;
+        case NativeWindowType::CocoaNSWindow:
+        case NativeWindowType::Wayland: return Display != nullptr && Handle != nullptr;
+        case NativeWindowType::X11:
+            return Display != nullptr && Handle != nullptr &&
+                   reinterpret_cast<uintptr_t>(Handle) <= std::numeric_limits<uint32_t>::max();
+        default: return false;
+    }
+}
+
 bool NativeWindow::IsVisible() const noexcept {
     return true;
 }
 
 NativeDesktopCapabilities NativeWindow::GetDesktopCapabilities() const noexcept {
-    return {};
+    return {.WindowPosition = GetType() == NativeWindowType::CocoaNSWindow};
 }
 
 bool NativeWindow::SetCursor(NativeCursor) noexcept {
@@ -117,7 +159,7 @@ vector<NativeMonitor> NativeWindow::GetMonitors() const {
     return {};
 }
 
-std::optional<string> NativeWindow::GetClipboardText() const {
+std::optional<string> NativeWindow::GetClipboardText() {
     return {};
 }
 

@@ -1,3 +1,5 @@
+#include "../../shader/tests/dxc_test_environment.h"
+
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
 #include <algorithm>
@@ -216,6 +218,7 @@ bool WriteIndirectArgs(const IndirectArgsGen& data, RDGUploadWriteContext& write
 class MdiGpuTest : public gpu::test::BackendTest {};
 
 TEST_P(MdiGpuTest, MixedIndexedAndNonIndexedNonZeroOffsetMultiChunkAndEmptyFollowUpFrame) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     auto& device = GetDevice();
     if (!device.GetCapabilities().Features.IndirectDraw || device.GetCapabilities().Limits.MaxDrawIndirectCount < 1) {
         GTEST_SKIP() << "Backend does not support indirect draw";
@@ -394,6 +397,7 @@ TEST_P(MdiGpuTest, MixedIndexedAndNonIndexedNonZeroOffsetMultiChunkAndEmptyFollo
 }
 
 TEST_P(MdiGpuTest, CompactedInstancePrepareLayoutAndWriteMatchesDirectUnderBothRegistrationOrders) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     auto& device = GetDevice();
     if (!device.GetCapabilities().Features.IndirectDraw || device.GetCapabilities().Limits.MaxDrawIndirectCount < 1) {
         GTEST_SKIP() << "Backend does not support indirect draw";
@@ -568,6 +572,7 @@ TEST_P(MdiGpuTest, CompactedInstancePrepareLayoutAndWriteMatchesDirectUnderBothR
 }
 
 TEST_P(MdiGpuTest, BatchLevelIndirectFirstInstanceFallbackMatchesDirectPixels) {
+    if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     auto& device = GetDevice();
     if (!device.GetCapabilities().Features.IndirectDraw || device.GetCapabilities().Limits.MaxDrawIndirectCount < 1) {
         GTEST_SKIP() << "Backend does not support indirect draw";

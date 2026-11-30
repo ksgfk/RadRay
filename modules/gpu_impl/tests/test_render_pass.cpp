@@ -102,7 +102,9 @@ TEST_P(RenderPassTest, PipelineCacheRoundTripOwnsImportedBytes) {
     ASSERT_TRUE(CreateSolidPipeline(std::nullopt, cache.get()).State);
     auto bytes = cache->GetData();
     const bool persisted = !bytes.empty();
-    if (GetParam() == GpuBackend::Vulkan) ASSERT_TRUE(persisted);
+    if (GetParam() == GpuBackend::Vulkan) {
+        ASSERT_TRUE(persisted);
+    }
     cache.reset();
     auto imported = device.CreatePipelineCache(bytes).Unwrap();
     std::fill(bytes.begin(), bytes.end(), byte{0xa7});

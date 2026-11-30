@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <radray/platform.h>
+
 #include <radray/logger.h>
 #include <radray/gpu/external_resource.h>
 
@@ -15,7 +17,11 @@ struct Route {
 constexpr Route AllRoutes[]{{GpuBackend::D3D12, GpuBackend::D3D12},
                             {GpuBackend::D3D12, GpuBackend::Vulkan},
                             {GpuBackend::Vulkan, GpuBackend::D3D12},
+#ifdef RADRAY_PLATFORM_LINUX
+                            {GpuBackend::Vulkan, GpuBackend::Vulkan, ExternalMemoryHandleType::OpaqueFd}};
+#else
                             {GpuBackend::Vulkan, GpuBackend::Vulkan, ExternalMemoryHandleType::OpaqueWin32}};
+#endif
 
 auto RouteName(const testing::TestParamInfo<Route>& info) {
     const auto name = [](GpuBackend backend) { return backend == GpuBackend::D3D12 ? "D3D12" : "Vulkan"; };
@@ -223,10 +229,26 @@ TEST_P(ExternalResourceTest, TextureRoundTrip) {
     EXPECT_EQ(TextureTurn(*_source, *exported, true, {}), backward);
 }
 
+#ifdef RADRAY_PLATFORM_LINUX
+using OpaqueFdTest = test::GpuTest;
+TEST_F(OpaqueFdTest, UnsupportedOpaqueFdFenceReturnsAnError) {
+    auto* device = OpenDevice(GpuBackend::Vulkan).Get();
+    if (!device) return;
+    auto extension = device->CreateExternalResourceExtension().Release();
+    ASSERT_TRUE(extension);
+    const auto support = extension->QueryFenceSupport(ExternalFenceHandleType::OpaqueFd);
+    ASSERT_TRUE(QuerySucceeded(support));
+    if (support.CanCreateExportable) GTEST_SKIP() << "Driver supports timeline semaphore FD export";
+    EXPECT_FALSE(support.Reason.Message.empty());
+    auto result = extension->CreateExportableFence({ExternalFenceHandleType::OpaqueFd, 0});
+    ASSERT_TRUE(std::holds_alternative<ExternalError>(result));
+    EXPECT_EQ(std::get<ExternalError>(result).Message, support.Reason.Message);
+}
+#endif
+
 TEST_P(ExternalResourceTest, FenceRoundTrip) {
-    const auto type = GetParam().Handle == ExternalMemoryHandleType::OpaqueWin32
-                          ? ExternalFenceHandleType::OpaqueWin32
-                          : ExternalFenceHandleType::D3D12Fence;
+    const auto type = GetParam().Handle == ExternalMemoryHandleType::OpaqueFd ? ExternalFenceHandleType::OpaqueFd : GetParam().Handle == ExternalMemoryHandleType::OpaqueWin32 ? ExternalFenceHandleType::OpaqueWin32
+                                                                                                                                                                               : ExternalFenceHandleType::D3D12Fence;
     RequireSupport(_exporter->QueryFenceSupport(type), _importer->QueryFenceSupport(type));
     if (IsSkipped() || HasFatalFailure()) return;
 

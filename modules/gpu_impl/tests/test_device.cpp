@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <radray/platform.h>
+
 #include <string>
 #include <magic_enum/magic_enum.hpp>
 
@@ -212,7 +214,7 @@ TEST_P(DeviceTest, BudgetViewsFollowAdapterTopology) {
 TEST_P(DeviceTest, ExternalExtensionsHaveIndependentLifetimes) {
     auto& device = GetDevice();
     auto first = device.CreateExternalResourceExtension().Release();
-#if defined(RADRAY_PLATFORM_WINDOWS)
+#if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
     ASSERT_TRUE(first);
     auto second = device.CreateExternalResourceExtension().Release();
     ASSERT_TRUE(second);
@@ -226,7 +228,11 @@ TEST_P(DeviceTest, ExternalExtensionsHaveIndependentLifetimes) {
     if (const auto* error = std::get_if<ExternalError>(&identity)) {
         EXPECT_FALSE(error->Message.empty());
     } else {
+#ifdef RADRAY_PLATFORM_LINUX
+        EXPECT_NE(std::get<ExternalDeviceIdentity>(identity).DeviceUuid, (array<uint8_t, 16>{}));
+#else
         EXPECT_NE(std::get<ExternalDeviceIdentity>(identity).NodeMask, 0u);
+#endif
     }
 #else
     EXPECT_FALSE(first);

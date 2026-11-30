@@ -47,7 +47,6 @@ std::optional<uint32_t> EncodeBindingKind(gpu::BindingKind kind) noexcept {
 uint32_t GetShaderMetadataRecordSize(const ShaderArtifactEntryRecord&) noexcept { return 20; }
 bool EncodeShaderMetadataRecord(const ShaderArtifactEntryRecord& record, std::span<byte> output) noexcept {
     if (output.size() != 20) return false;
-    if (record.Stage > 255u) return false;
     if (record.Flags > 0u) return false;
     Put32(output, 0, record.Name.Offset);
     Put32(output, 4, record.Name.Size);

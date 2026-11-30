@@ -1,7 +1,8 @@
-#import <radray/window/cocoa/cocoa_window_objc.h>
+#import "cocoa_window_objc.h"
 
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CGEventTypes.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 @class RadrayCocoaNativeWindow;
 @class RadrayCocoaContentView;
@@ -197,6 +198,10 @@ void RadrayCocoaWindowGlobalShutdown(void) {
 @end
 
 @implementation RadrayCocoaContentView
+
+- (CALayer*)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
@@ -494,6 +499,7 @@ void RadrayCocoaWindowGlobalShutdown(void) {
 
     RadrayCocoaContentView* contentView = [[RadrayCocoaContentView alloc] initWithFrame:NSMakeRect(0.0, 0.0, contentRect.size.width, contentRect.size.height)];
     contentView.radrayWindow = self;
+    contentView.wantsLayer = YES;
     window.radrayWindow = self;
     window.delegate = self;
     window.releasedWhenClosed = NO;

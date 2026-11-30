@@ -15,10 +15,6 @@ target_include_directories(radraycore PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(radraycore PUBLIC cxx_std_20)
 target_compile_definitions(radraycore PUBLIC
-    $<$<PLATFORM_ID:Windows>:RADRAY_PLATFORM_WINDOWS>
-    $<$<PLATFORM_ID:Darwin>:RADRAY_PLATFORM_MACOS>
-    $<$<PLATFORM_ID:iOS>:RADRAY_PLATFORM_IOS>
-    $<$<OR:$<PLATFORM_ID:Darwin>,$<PLATFORM_ID:iOS>>:RADRAY_PLATFORM_APPLE>
     $<$<NOT:$<CONFIG:Release>>:RADRAY_IS_DEBUG>)
 target_link_libraries(radraycore PUBLIC
     fmt::fmt
@@ -29,6 +25,7 @@ target_link_libraries(radraycore PUBLIC
     ${RADRAY_MIMALLOC_LIBRARIES}
     $<$<BOOL:${RADRAY_ENABLE_PROFILER}>:Tracy::TracyClient>)
 target_link_libraries(radraycore PRIVATE
+    ${CMAKE_DL_LIBS}
     spdlog::spdlog
     xxHash::xxhash
     yyjson::yyjson

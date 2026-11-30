@@ -7,6 +7,8 @@
 先按[构建与测试](build-test.md)完成正确性回归。性能目标通过 `RADRAY_BUILD_BENCHMARKS` 开启，使用 Release。
 构建、测试、benchmark 与 trace 串行执行。
 
+Linux 短程冒烟使用 `build/linux-x64-gcc/Release/_build/Release/` 下的程序。在仓库根运行 `bench_read_obj` 以读取 `assets/buddha1.obj`。各程序接受 `--benchmark_list_tests` 与 `--benchmark_filter`，CPU 基准可指定 `--benchmark_min_time=0.001s`。GPU 上传基准可用 `bench_rdg_upload_gpu --rdg_backend=vulkan --rdg_warmup=1 --rdg_samples=3 --rdg_raw=/tmp/radray-upload.csv` 验证采样及 CSV 输出。记录 GPU 名称和驱动，区分软件渲染与硬件数据。
+
 ## 当前入口
 
 | 入口 | 测量边界 |

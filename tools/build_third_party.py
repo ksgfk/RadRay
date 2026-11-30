@@ -27,7 +27,7 @@ def run(command, cwd, log):
 def triplets():
     return ("windows-x64-msvc", "windows-x64-clangcl",
             "windows-x64-msvc-staticcrt", "windows-x64-clangcl-staticcrt",
-            "macos-arm64-appleclang")
+            "macos-arm64-appleclang", "linux-x64-gcc", "linux-x64-clang")
 
 
 def toolchain_arguments(triplet):
@@ -36,6 +36,10 @@ def toolchain_arguments(triplet):
         args = ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
     elif compiler_triplet == "windows-x64-clangcl":
         args = ["-G", "Visual Studio 18 2026", "-A", "x64", "-T", "ClangCL"]
+    elif triplet == "linux-x64-gcc":
+        return ["-G", "Ninja", "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++"]
+    elif triplet == "linux-x64-clang":
+        return ["-G", "Ninja", "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
     elif triplet == "macos-arm64-appleclang":
         return ["-G", "Ninja", "-DCMAKE_C_COMPILER=/usr/bin/clang",
                 "-DCMAKE_CXX_COMPILER=/usr/bin/clang++", "-DCMAKE_OSX_ARCHITECTURES=arm64"]
@@ -147,10 +151,13 @@ def main():
             print(f"  install: {install_prefix(root, name, args.triplet, args.config)}")
         return
     if (args.triplet.startswith("windows-") and os.name != "nt") or (
-            args.triplet.startswith("macos-") and sys.platform != "darwin"):
+            args.triplet.startswith("macos-") and sys.platform != "darwin") or (
+            args.triplet.startswith("linux-") and sys.platform != "linux"):
         fail(f"{args.triplet} must be built on its native platform")
     build_packages(root, catalog, selected, args.triplet, args.config, args.parallel, args.clean)
-    preset = {"windows-x64-msvc": f"win-x64-{args.config.lower()}",
+    preset = {"linux-x64-gcc": f"linux-x64-{args.config.lower()}",
+              "linux-x64-clang": f"linux-x64-{args.config.lower()}-clang",
+              "windows-x64-msvc": f"win-x64-{args.config.lower()}",
               "windows-x64-clangcl": f"win-x64-{args.config.lower()}-clangcl",
               "windows-x64-msvc-staticcrt": f"win-x64-{args.config.lower()}-staticcrt",
               "windows-x64-clangcl-staticcrt": f"win-x64-{args.config.lower()}-clangcl-staticcrt",

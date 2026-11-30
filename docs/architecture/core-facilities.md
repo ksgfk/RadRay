@@ -64,7 +64,7 @@ Windows 动态覆盖由最终程序负责部署 DLL 和安排加载；RadRay 不
 `memory.h` 的 `Malloc/Free`、`AlignedAlloc/AlignedFree` 在启用 mimalloc 时由 `memory.cpp`
 直接调用 `mi_malloc/mi_free`、`mi_malloc_aligned/mi_free`，不依赖 CRT 符号覆盖；Windows `/MD[d]`
 也使用这条路径。HeapMemoryResource 因此随该选项使用 mimalloc。关闭选项时保留标准 C 分配，
-Windows 对齐分配使用 `_aligned_malloc/_aligned_free`，其他平台使用 `std::aligned_alloc/std::free`。
+Windows 对齐分配使用 `_aligned_malloc/_aligned_free`，POSIX 平台使用 `posix_memalign/std::free`。
 这些接口返回的内存必须通过对应 RadRay 释放接口配对释放，不能与调用方 CRT 的 free 混用。
 
 普通 STL 容器按 `AGENTS.md` 使用这些别名；PMR 容器直接使用 `std::pmr` 名称并显式传入资源，
@@ -377,8 +377,15 @@ CPU 测试位于 `modules/core/tests/test_basic_math.cpp` 的 `BasicMathTest`，
   上传目标的强引用交接与帧槽保活见 [Runtime GPU 资源上传](runtime.md#gpu-资源与批量上传)。
 - **`structured_buffer.h`** — CPU 侧反射式结构化缓冲。新代码用 `TrySetValue`（fail-fast），
   `SetValue` 是旧接口。
-- **`text_encoding.h`** — Windows 使用 `MultiByteToWideChar` / `WideCharToMultiByte` 的 `CP_UTF8` 模式转换。
-  其他平台使用 `mbsrtowcs` / `wcstombs`，编码由当前 C locale 决定，不保证 UTF-8。
+- **`platform.h`** 根据编译器和目标 SDK 推导 `RADRAY_PLATFORM_*`。匹配目标的平台宏取值为 `1`，
+  Linux 和 Apple 目标还定义 `RADRAY_PLATFORM_POSIX`。下游在判断平台宏前直接包含 `<radray/platform.h>`。
+  `RADRAY_COMPILER_MSVC_SEH` 表示支持 MSVC 与 ClangCL 的结构化异常处理语法。可选功能由构建系统提供的 `RADRAY_ENABLE_*` 控制。
+- **`text_encoding.h`** 提供零分配的 `IsValidUtf8` 和 UTF-8 与 `wchar_t` 的双向转换。
+  16 位 `wchar_t` 使用 UTF-16，32 位使用 UTF-32。转换与当前 locale 无关，保留嵌入的 NUL
+  和空输入，对非法序列返回空结果。
+- **`dynamic_library.h`** 将不带目录的动态库名补齐为平台文件名，先尝试可执行文件目录，再进入系统加载路径。
+  Windows 使用 `.dll`，Linux 使用 `lib` 前缀和 `.so`，macOS 使用 `lib` 前缀和 `.dylib`。
+  显式路径直接交给原生加载器。POSIX 加载使用 `RTLD_LAZY | RTLD_LOCAL`，符号查找通过 `dlerror()` 判断错误。
 - **`image_data.h`** — `ImageData` + PNG 读写 / JPEG 读取，底层 **libpng / IJG libjpeg**（不是 stb），
   由 `RADRAY_ENABLE_LIBPNG` / `RADRAY_ENABLE_LIBJPEG` 门控。另有
   `CompareImageRGBA8` / `ImageDiffRGBA8` 供测试对比。

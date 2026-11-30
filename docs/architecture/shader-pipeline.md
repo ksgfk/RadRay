@@ -295,25 +295,25 @@ gpu_impl 测试覆盖手写显式布局和双后端真实 compute PSO、dispatch
 
 ## Build boundary
 
-默认构建统一 shader 及两个 CLI；编译能力没有独立关闭开关。`RADRAY_BUILD_SHADER=ON` 时需要 DXC SDK。
+默认构建统一 shader 及两个 CLI；编译能力没有独立关闭开关。`RADRAY_BUILD_SHADER=ON` 时需要 DXC fork 的头文件包。
 `RADRAY_BUILD_SHADER_TOOLS` 和 `RADRAY_BUILD_SHADER_REFLECTOR_TOOLS` 分别控制 compile/reflect CLI，均依赖 shader。
 关闭 gpu_impl、runtime、window、benchmarks、examples 可单独构建 shader 和 CLI，不构建 GPU 后端。
 以 `-DRADRAY_BUILD_SHADER=OFF -DRADRAY_BUILD_EXAMPLES=OFF` 验证独立 gpu_impl；runtime 和 CLI 自动关闭，不查找 DXC。
 runtime 要求 gpu_impl 与 shader；examples 要求 runtime。gpu 随 core 提供，没有独立构建开关。
 
-compiler 配置通过 `find_package(RadRayDXC CONFIG REQUIRED GLOBAL COMPONENTS Headers Compiler)`
-查找 fork 包，核对完整版本标识 `1.9.2609.radray.4` 和 Compiler/Validator 运行库。仓库 preset 设置依赖三元组后，
-主工程将 `SDKs/radray_dxc/extracted` 作为查找提示；也可使用 `RADRAY_DXC_ROOT` 显式指定包。
+compiler 配置通过 `find_package(RadRayDXC CONFIG REQUIRED GLOBAL COMPONENTS Headers)`
+检查版本 `1.9.2609.radray.4` 和 `RadRayDXC::Headers` 提供的 `dxc/dxcapi_radrayext.h`。
+设置仓库依赖三元组时，查找提示为 `SDKs/radray_dxc/extracted`，也可用 `RADRAY_DXC_ROOT` 指定包。
 `tools/fetch_sdks.py restore` 负责 manifest 的版本锁定与 SHA-256 校验；主工程不自动恢复或构建依赖。
 
 client 默认用裸名 `dxcompiler` 动态加载，先尝试 exe 同目录，再走系统动态库搜索路径。
-开发时，CLI、测试与 fixture generator 通过启动环境查找 SDK，不复制 DXC DLL；Windows preset
-负责构建与测试的 `PATH`，IDE 和手动运行入口见[开发时加载运行库](../guide/build-test.md#开发时加载运行库)。
+缺少匹配的运行库时，`Client::IsAvailable()` 返回 false，解码、布局与离线反射仍可使用。
+Linux x64 通过 ELF 加载 `libdxcompiler.so`，SDK 的 `lib/` 同时提供 `libdxil.so`。Linux preset 在构建与测试时设置 `LD_LIBRARY_PATH`，Windows preset 设置 `PATH`。Linux 的 ZIP restore 保留 `bin/dxc` 的执行权限。归档文件名、版本与 SHA-256 见仓库根的 `project_manifest.json`。IDE 和手动运行入口见[开发时加载运行库](../guide/build-test.md#开发时加载运行库)。
 
 client handshake 校验 RadRay extension 的 ABI、schema、工具链主次版本 1.9 及非零工具链身份；
 它不将整个 128 位身份与固定值比较。artifact decoder 只在调用方传入非零 `ExpectedToolchainIdentity` 时
 比较 wire 的 64 位工具链身份，该选项默认 0。stock DXC
-不会被当作兼容 compiler，`RADRAY_SHADER_COMPILER_FORK` 在 compiler 构建中恒定义。
+不会被当作兼容 compiler。
 子工程默认开启 shader、关闭 shader CLI；功能开关和宿主示例见
 [作为子工程引用](../guide/build-test.md#作为子工程引用)。
 

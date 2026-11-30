@@ -1,11 +1,19 @@
 #pragma once
 
+#include <span>
+
+#include <volk.h>
+
 #include <radray/gpu/types.h>
 #include <radray/types.h>
 #include <radray/gpu/external_resource.h>
 
 namespace radray::gpu::vulkan {
 class DeviceVulkan;
+
+vector<const char*> GetVulkanExternalExtensions(std::span<VkExtensionProperties> available);
+void InitializeVulkanExternalFunctions(DeviceVulkan* device, std::span<const char* const> enabled) noexcept;
+
 class ExternalResourceVulkan final : public ExternalResourceExtension {
 public:
     explicit ExternalResourceVulkan(DeviceVulkan* device) noexcept;

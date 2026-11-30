@@ -1,5 +1,7 @@
 #include <radray/memory.h>
 
+#include <radray/platform.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -48,7 +50,9 @@ void AlignedFree(void* ptr) noexcept {
 }
 #else
 void* AlignedAlloc(size_t alignment, size_t size) noexcept {
-    return std::aligned_alloc(alignment, size);
+    if (!alignment || (alignment & (alignment - 1))) return nullptr;
+    void* storage{};
+    return posix_memalign(&storage, std::max(alignment, sizeof(void*)), size) == 0 ? storage : nullptr;
 }
 
 void AlignedFree(void* ptr) noexcept {

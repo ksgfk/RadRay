@@ -1,10 +1,13 @@
-#include <radray/window/cocoa/cocoa_window.h>
+#include "cocoa_window.h"
+
+#include <radray/platform.h>
 
 #ifdef RADRAY_PLATFORM_MACOS
 
-#import <radray/window/cocoa/cocoa_window_objc.h>
+#import "cocoa_window_objc.h"
 
 #import <Carbon/Carbon.h>
+#import <QuartzCore/CALayer.h>
 
 #include <radray/logger.h>
 
@@ -231,9 +234,9 @@ bool CocoaWindow::ShouldClose() const noexcept {
     return window != nil && [window shouldClose];
 }
 
-void* CocoaWindow::GetNativeHandler() const noexcept {
+NativeWindowHandle CocoaWindow::GetNativeHandler() const noexcept {
     RadrayCocoaWindow* window = CocoaWindowObjC(this);
-    return window != nil ? (__bridge void*)window.nsWindow : nullptr;
+    return {NativeWindowType::CocoaNSWindow, (__bridge void*)window.nsWindow, (__bridge void*)window.contentView.layer};
 }
 
 void* CocoaWindow::GetContentView() const noexcept {

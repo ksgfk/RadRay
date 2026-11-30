@@ -45,6 +45,8 @@ gpu_impl 测试链接进 `test_radray_gpu_impl`，共用 [gpu_test_fixture.h](..
 - 可选能力（例如外部资源、特定格式）先查询；查询不支持时跳过，查询支持后任何失败都是失败。
 - shader 使用 `RADRAY_TEST_SHADER_DIR` 下预生成的字节码，运行时不依赖 DXC。
 
+Linux 上设置 `RADRAY_TEST_REQUIRED_BACKENDS=vulkan`。`LinuxPresentationTest` 为每个已编译的 Linux 窗口协议测试 acquire、present 和交换链重建。`LinuxEventPumpTest` 检查多窗口延迟派发及销毁后的事件。运行对应协议需要可连接的显示端点。离屏测试和窗口用例的运行命令见 [Linux 构建](build-test.md#linux-x86_64)。
+
 ## TDD 流程
 
 新功能与缺陷修复按“红—绿—重构”推进：

@@ -761,14 +761,13 @@ view 维度与层范围也在 RHI 校验层按后端检查：Vulkan 的 1D/2D �
 本路径不接入 `VkImageFormatListCreateInfo`。view usage 的原生规则见
 [Vulkan view usage](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageViewUsageCreateInfo.html)。
 
-## Windows 同 GPU 原生资源互操作
+## 同 GPU 原生资源互操作
 
 包含 `<radray/gpu/external_resource.h>` 后，通过 `Device::CreateExternalResourceExtension()` 按需创建扩展。
 每次成功调用都返回独立的 `unique_ptr`，调用方须在设备销毁前释放它。校验层将扩展计入设备的存活子对象。
-通过扩展创建或导入的资源可以比扩展活得更久。Windows D3D12 和 Vulkan 提供扩展，其他平台返回空。
+通过扩展创建或导入的资源可以比扩展活得更久。Windows D3D12、Windows Vulkan 与 Linux Vulkan 提供扩展。
 具体资源与方向的支持由扩展的能力查询给出。
-`GetDeviceIdentity()` 返回 `ExternalResult<ExternalDeviceIdentity>`：成功值仅包含 LUID / NodeMask，
-设备没有有效 LUID 或不符合单 node 限制时返回说明原因的 `ExternalError`，不使用 `Valid` 标记。
+`GetDeviceIdentity()` 返回 `ExternalResult<ExternalDeviceIdentity>`：Linux 使用设备 UUID，Windows 使用 LUID / NodeMask。Windows 设备没有有效 LUID 或不符合单 node 限制时返回说明原因的 `ExternalError`，不使用 `Valid` 标记。
 身份查询不记录 error；能力查询传递其失败原因，实际创建或导入仍在自身失败边界记录一次 error。
 `QueryBufferSupport`、`QueryTextureSupport`、`QueryFenceSupport` 统一返回 `ExternalSupport`，
 其中 `CanCreateExportable` / `CanImport` 表示本端能力，调用方按实际 usage 查询。查询不支持是正常结果，不记 error。
@@ -787,7 +786,9 @@ D3D12 external 查询保留 format/MSAA `CheckFeatureSupport` 失败的 HRESULT�
 描述格式、枚举取值、元数据完整性、对象归属/存活、可导出资格与外部 barrier 的范围/状态均由调用方保证，
 后端与 validation 包装均不做这些契约判定；违反前置条件不保证返回 `ExternalError`。
 
-当前范围为 Windows、LUID 相同、单 node（node mask 1）、Device memory、dedicated allocation、整资源交接。
+Linux Vulkan 调用方显式选择 `ExternalMemoryHandleType::OpaqueFd` 或 `ExternalFenceHandleType::OpaqueFd`。buffer / texture 分别按用途、格式查询 `VK_KHR_external_memory_fd`，时间线 fence 独立查询 `VK_KHR_external_semaphore_fd`。导入 opaque 内存需要匹配的 device UUID 与 driver UUID、导出时的 dedicated 分配大小和 memory type index。FD 0 有效。导出结果持有 FD；导入保留调用方的借用句柄，在原生导入前复制，成功后由 Vulkan 接管副本，失败时关闭副本。参见 [Vulkan FD 导入规范](https://docs.vulkan.org/refpages/latest/refpages/source/VkImportMemoryFdInfoKHR.html)。
+
+Windows 的互操作范围为 LUID 相同、单 node（node mask 1）、Device memory、dedicated allocation、整资源交接。
 内存句柄支持 `D3D12Resource` 和 `OpaqueWin32`，Fence 支持 `D3D12Fence` 和 `OpaqueWin32`。
 现有默认值仍是 D3D12 句柄类型；opaque 由调用者显式选择，仅用于 Vulkan→Vulkan。
 D3D12 对 opaque 查询返回不支持，创建或导入在调用原生 API 前明确失败；不自动切换句柄类型。
@@ -801,8 +802,8 @@ BC、YUV、多平面视频、稀疏纹理和跨 GPU 共享不在范围内。
 | 操作 | 所有权与结果 |
 |---|---|
 | CreateExportableBuffer / Texture / Fence | 返回现有 Buffer / Texture / Fence，沿用 view、binding、命令和 Submit |
-| Export | 每次返回一个独立 `OwnedExternalHandle`；移动后原 owner 失效，析构或 Reset 关闭本地 NT handle |
-| Import | 借用 `BorrowedExternalHandle`；成功/失败均不消费调用者句柄，不提交、不等待、不清空内容 |
+| Export | 每次返回一个独立 `OwnedExternalHandle`；移动后原 owner 失效，析构或 Reset 按标签关闭本地 Windows 句柄或 POSIX FD |
+| Import | 通过 `BorrowedExternalHandle::Win32` 或 `BorrowedExternalHandle::Fd` 借用原生句柄，默认标签为 `None`；成功/失败均不消费调用者句柄，不提交、不等待、不清空内容 |
 | Export 的对象前提 | 必须是本 device 仍存活的 CreateExportable 对象；普通资源和导入对象不允许 Export，不执行资格检查 |
 | 销毁导入对象 | 销毁本地 COM 引用或 VkBuffer/VkImage/VkDeviceMemory；调用方先排空所有 GPU 使用 |
 
@@ -818,7 +819,7 @@ Buffer 的逻辑 Size、native Width 和 allocation size 分开保存。D3D12 �
 `OpenSharedHandle` 得到的资源描述与 heap 属性。Vulkan 导入 D3D12Resource 时查询句柄 memoryTypeBits 并与资源 requirements
 求交集；opaque 导入使用描述中的原始分配大小和内存类型索引。传递者须提供与句柄匹配的导出描述；Vulkan 没有跨 API 查询原始 D3D12 资源完整描述的接口。
 slot、generation、当前 owner、内容有效性及 timeline value 不属于资源导出描述，由上层协议传递。
-句柄数值只在所属进程内有效，跨进程必须 `DuplicateHandle` 到目标进程。
+句柄数值只在所属进程内有效。跨进程在 Windows 上使用 `DuplicateHandle`，在 Linux 上传递 FD。
 
 D3D12 用 DEFAULT/SHARED 的 CreateCommittedResource，初态 COMMON、UNKNOWN layout、sample quality 0，MSAA 使用对应放置对齐。
 Cube/CubeArray 映射为 2D array；按 usage 设置 RTV/UAV/DS flags。默认 typed，开启重解释时使用 FormatToTypeless，
@@ -1086,6 +1087,18 @@ barrier → 编码器 → swapchain → 各对象类的收尾实现。
 `vulkan_helper.cpp` 顶部还是 `VOLK_IMPLEMENTATION` / `VMA_IMPLEMENTATION` 的单翻译单元
 包含点。
 
+## 原生表面
+
+`SwapChainDescriptor::Surface` 按值保存 `NativeSurfaceHandle`。调用方可从 RadRay 窗口或第三方窗口库填入
+`Type`、`Display` 和 `Handle`，并保持底层对象存活至交换链释放。D3D12 要求 `Win32` 和有效 HWND。
+Vulkan 支持 `Win32`、`Metal`、`X11` 与 `Wayland`。其中 `Metal` 需要 CAMetalLayer，
+`X11` 需要 XCB connection 和编码为指针值的非零 32 位 window ID，`Wayland` 需要 display 和 surface。
+`window` 与 `gpu` 各自声明句柄描述，应用负责在两种描述间转换。
+
+Vulkan 的平台 WSI 头只在后端实现中使用。实例启用编译期选中且驱动支持的表面扩展，
+至少有一种可用表面时同时启用 `VK_KHR_surface`。设备在实例启用了表面扩展且物理设备支持
+`VK_KHR_swapchain` 时启用交换链。离屏设备可以独立执行提交与读回。
+
 ## 现状陷阱
 
 - **SwapChain 尚不支持 HDR 输出配置**：公共 descriptor 不提供色彩空间或 HDR metadata 设置；选择浮点或高位深格式不能替代完整 HDR 输出契约。
@@ -1093,8 +1106,6 @@ barrier → 编码器 → swapchain → 各对象类的收尾实现。
 - **D3D12 纹理不带优化 clear value**：`CreateTexture` 的 `clearPtr` 恒为 `nullptr`。
 - **`Buffer::FlushMappedRange` / `InvalidateMappedRange` 在 D3D12 无需原生缓存操作**，设备丢失时返回 false。
   Vulkan 侧调用 VMA 的对应缓存操作。CPU/GPU 访问的同步仍由调用方完成。
-- **非 Win32/非 Apple 平台没有 surface 创建**，走 `#else`
-  后直接报错返回。
 - **Vulkan GPU-based validation 默认关闭**：`VulkanInstanceDescriptor::IsEnableGpuBasedValid` 默认为 false，由调用方显式开启。
 
 ## 测试

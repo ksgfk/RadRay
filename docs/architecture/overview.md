@@ -40,8 +40,23 @@ runtime   → gpu_impl, shader
 
 `RadRay::gpu` 提供枚举、描述符与抽象接口；`RadRay::gpu_impl` 提供设备工厂、校验层和后端实现。
 统一的 `RadRay::shader` 包含编译 client、wire contract、artifact decoder、类型树、布局序列化和家族反射，
-不依赖 gpu_impl 或 runtime。DXC SDK 只用于编译私有实现，调用 client 时才动态加载运行库。
+不依赖 gpu_impl 或 runtime。shader 的私有实现只在编译时使用 DXC 头文件，构造 client 时才尝试加载编译器运行库。
 gpu_impl 接收原始字节码与显式布局，不依赖 shader。发布边界见 [Shader pipeline](shader-pipeline.md)。
+
+## Linux 窗口
+
+传给 `NativeWindow::Create` 的 `X11WindowCreateDescriptor` 或 `WaylandWindowCreateDescriptor`
+决定所用协议。协议未编译或连接失败时，工厂返回空值并记录诊断。X11 描述符提供窗口起始坐标，
+Wayland 描述符提供应用 ID，并由合成器决定窗口位置。Wayland 在合成器提供 xdg-decoration 时
+按 `Decorated` 请求装饰模式。
+
+`GetNativeHandler()` 按值返回 `NativeWindowHandle`。对 X11，`Display` 是 XCB connection，
+`Handle` 编码 32 位 X11 window ID。Wayland 对应 display 和 surface。Windows 的 `Handle` 是 HWND，
+Cocoa 的 `Display` 和 `Handle` 分别是 NSWindow 和 content view 的 CAMetalLayer。
+这些字段借用原生对象。使用它们创建交换链时，应用按 RHI 约定填入表面类型，并让原生对象活到交换链释放。
+见 [RHI 呈现契约](render-rhi.md#原生表面) 和 [Linux 构建](../guide/build-test.md#linux-x86_64)。
+
+窗口事件泵按协议注册窗口。立即模式派发当前事件，延迟模式将应用回调排入队列，派发时检查窗口注册与生存期。Linux 的等待使用显示连接与可唤醒的 eventfd。键盘使用 xkbcommon，文本回调提供 UTF-8。X11 通过 selection 交换剪贴板文字，Wayland 的 data device 需要合成器提供输入序列号才能设置 selection。X11 支持全局窗口位置与指针定位，Wayland 由合成器管理位置。应用通过 `GetDesktopCapabilities()` 查询。`GetDpiScale()` 在 Wayland 反映窗口所在输出的整数缩放，在 X11 读取 Xft.dpi，缺省值为 1。
 
 ## 文档索引
 

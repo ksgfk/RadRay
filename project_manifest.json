@@ -7,9 +7,17 @@
             "EnforceHash": true,
             "Triplets": [
                 {
+                    "Platform": "linux",
+                    "Arch": "x64",
+                    "Hash": "ac3d922a129f155c7f31d3b08fe4e68a8960a0879920087a8432794155f5b983",
+                    "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "lib/libdxcompiler.so", "lib/libdxil.so"],
+                    "Executables": ["bin/dxc"]
+                },
+                {
                     "Platform": "windows",
                     "Arch": "x64",
-                    "Hash": "0fb0e06126abf0032b246768ca388cfd36980d4ed8d9f37db1d5010cd50d4379"
+                    "Hash": "38002769a8bf8e9de38fd149916f13205ee23ff40d57e2791ad4c1bd270f3081",
+                    "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "bin/dxc.exe", "bin/dxcompiler.dll", "bin/dxil.dll"]
                 }
             ]
         }

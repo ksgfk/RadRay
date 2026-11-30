@@ -1,5 +1,7 @@
 #include <radray/environment.h>
 
+#include <radray/platform.h>
+
 namespace radray {
 
 }  // namespace radray

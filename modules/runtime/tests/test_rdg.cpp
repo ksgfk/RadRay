@@ -223,7 +223,9 @@ protected:
             Staging.BeginFrame();
             Uploads.BeginFrame();
             Prepared = Compiled->Prepare(slot, Pool, Staging, Uploads);
-            if (!Prepared) EXPECT_FALSE(ExpectSuccess);
+            if (!Prepared) {
+                EXPECT_FALSE(ExpectSuccess);
+            }
             if (AfterPrepare) AfterPrepare();
             if (Prepared) {
                 PreparedCommand = slot.AcquireCommandBuffer();
@@ -302,7 +304,9 @@ TEST_F(RDGExecutionTest, MergesRasterAttachmentsFoldsActionsAndHoistsLaterConsta
             const auto& i = data.I; auto& Trace = *data.TraceRef;
                 auto& encoder = static_cast<RecordingEncoder&>(ctx.GetEncoder());
                 EXPECT_FALSE(encoder.Stencils.empty());
-                if (!encoder.Stencils.empty()) EXPECT_EQ(encoder.Stencils.back(), 0);
+                if (!encoder.Stencils.empty()) {
+                    EXPECT_EQ(encoder.Stencils.back(), 0);
+                }
                 encoder.SetStencilReference(7);
                 EXPECT_EQ(Trace.BarrierBatches, (vector<size_t>{4}));
                 Trace.Executed.emplace_back(radray::format("raster{}", i));
@@ -2847,7 +2851,9 @@ TEST_F(RDGExecutionTest, ActualDynamicSizeReservesPaddingAndSharesPhysicalReadSt
     EXPECT_EQ(constants.Size, 80u);
     EXPECT_EQ(Trace.Copies, 0u);
     for (const auto& allocation : Trace.BufferAllocations) EXPECT_LT(allocation.Size, 1024u * 1024u);
-    if (constants.Buffer == vertices.Buffer) EXPECT_GE(vertices.Offset, constants.Offset + 256);
+    if (constants.Buffer == vertices.Buffer) {
+        EXPECT_GE(vertices.Offset, constants.Offset + 256);
+    }
 }
 
 TEST_F(RDGExecutionTest, UploadCommandsAndCopyOnlySlicesShareStagingPage) {
@@ -3861,7 +3867,9 @@ TEST(RDGTransientPool, EvictsUnusedResourcesAndViewsAfterEightFramesAndBucketsBu
     for (uint32_t f = 0; f < 7; ++f) {
         pool.BeginFrame();
         // Keep buf240 alive by re-acquiring it on frame 0 of loop? No, let buf240 also expire after its own 8 unused frames.
-        if (f < 6) EXPECT_EQ(destroyedTextures, 0u);
+        if (f < 6) {
+            EXPECT_EQ(destroyedTextures, 0u);
+        }
     }
     // Wait: at frame 1 BeginFrame, texture Used->false (UnusedFrames=0).
     // After 7 more BeginFrames: UnusedFrames == 7 -> still alive!

@@ -1,5 +1,7 @@
 #include <radray/gpu/types.h>
 
+#include <cstdint>
+
 #include <gtest/gtest.h>
 
 namespace radray::gpu {
@@ -17,5 +19,23 @@ TEST(GpuContract, DescriptorsResolveRanges) {
     auto invalid = *range;
     invalid.BaseMipLevel = 4;
     EXPECT_FALSE(NormalizeSubresourceRange(texture, invalid));
+}
+
+TEST(GpuContract, NativeSurfaceHandleValidatesProtocolPayload) {
+    int display{}, object{};
+    const auto window = reinterpret_cast<const void*>(uintptr_t{1});
+    EXPECT_FALSE(NativeSurfaceHandle{}.IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Unknown, &display, &object}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Win32, nullptr, &object}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Metal, nullptr, &object}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Wayland, &display, &object}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Wayland, nullptr, &object}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, window}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, nullptr}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, nullptr, window}).IsValid());
+    if constexpr (sizeof(uintptr_t) > sizeof(uint32_t)) {
+        const auto highWindow = reinterpret_cast<const void*>(static_cast<uintptr_t>(uint64_t{1} << 32));
+        EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, highWindow}).IsValid());
+    }
 }
 }  // namespace radray::gpu

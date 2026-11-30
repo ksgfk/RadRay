@@ -86,6 +86,34 @@
             }
         },
         {
+            "name": "linux-x64",
+            "hidden": true,
+            "generator": "Ninja",
+            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+            "environment": {
+                "LD_LIBRARY_PATH": "${sourceDir}/SDKs/radray_dxc/extracted/lib:$penv{LD_LIBRARY_PATH}"
+            },
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "RADRAY_DEPENDENCY_TRIPLET": "linux-x64-gcc"
+            }
+        },
+        {
+            "name": "linux-x64-clang",
+            "hidden": true,
+            "generator": "Ninja",
+            "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+            "environment": {
+                "LD_LIBRARY_PATH": "${sourceDir}/SDKs/radray_dxc/extracted/lib:$penv{LD_LIBRARY_PATH}"
+            },
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "RADRAY_DEPENDENCY_TRIPLET": "linux-x64-clang"
+            }
+        },
+        {
             "name": "macos-arm64",
             "hidden": true,
             "generator": "Ninja",
@@ -147,12 +175,32 @@
             "binaryDir": "${sourceDir}/build/windows-x64-clangcl-staticcrt/Release"
         },
         {
+            "name": "linux-x64-debug",
+            "inherits": ["debug", "linux-x64"],
+            "binaryDir": "${sourceDir}/build/linux-x64-gcc/Debug"
+        },
+        {
+            "name": "linux-x64-debug-clang",
+            "inherits": ["debug", "linux-x64-clang"],
+            "binaryDir": "${sourceDir}/build/linux-x64-clang/Debug"
+        },
+        {
             "name": "macos-arm64-debug",
             "inherits": [
                 "debug",
                 "macos-arm64"
             ],
             "binaryDir": "${sourceDir}/build/macos-arm64-appleclang/Debug"
+        },
+        {
+            "name": "linux-x64-release",
+            "inherits": ["release", "linux-x64"],
+            "binaryDir": "${sourceDir}/build/linux-x64-gcc/Release"
+        },
+        {
+            "name": "linux-x64-release-clang",
+            "inherits": ["release", "linux-x64-clang"],
+            "binaryDir": "${sourceDir}/build/linux-x64-clang/Release"
         },
         {
             "name": "macos-arm64-release",
@@ -205,9 +253,29 @@
             "configuration": "Release"
         },
         {
+            "name": "linux-x64-debug",
+            "configurePreset": "linux-x64-debug",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-x64-debug-clang",
+            "configurePreset": "linux-x64-debug-clang",
+            "configuration": "Debug"
+        },
+        {
             "name": "macos-arm64-debug",
             "configurePreset": "macos-arm64-debug",
             "configuration": "Debug"
+        },
+        {
+            "name": "linux-x64-release",
+            "configurePreset": "linux-x64-release",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-release-clang",
+            "configurePreset": "linux-x64-release-clang",
+            "configuration": "Release"
         },
         {
             "name": "macos-arm64-release",
@@ -265,9 +333,33 @@
             "output": { "outputOnFailure": true }
         },
         {
+            "name": "linux-x64-debug",
+            "configurePreset": "linux-x64-debug",
+            "configuration": "Debug",
+            "output": { "outputOnFailure": true }
+        },
+        {
+            "name": "linux-x64-debug-clang",
+            "configurePreset": "linux-x64-debug-clang",
+            "configuration": "Debug",
+            "output": { "outputOnFailure": true }
+        },
+        {
             "name": "macos-arm64-debug",
             "configurePreset": "macos-arm64-debug",
             "configuration": "Debug",
+            "output": { "outputOnFailure": true }
+        },
+        {
+            "name": "linux-x64-release",
+            "configurePreset": "linux-x64-release",
+            "configuration": "Release",
+            "output": { "outputOnFailure": true }
+        },
+        {
+            "name": "linux-x64-release-clang",
+            "configurePreset": "linux-x64-release-clang",
+            "configuration": "Release",
             "output": { "outputOnFailure": true }
         },
         {

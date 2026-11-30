@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstring>
 #include <initializer_list>
+#include <iosfwd>
 #include <span>
 #include <string_view>
 
@@ -14,6 +15,12 @@
 #include <radray/gpu/types.h>
 
 // Shared GPU test fixture. Rules for GPU tests are in docs/guide/testing.md.
+namespace radray::gpu {
+
+void PrintTo(GpuBackend backend, std::ostream* out);
+
+}  // namespace radray::gpu
+
 namespace radray::gpu::test {
 
 inline constexpr GpuBackend AllBackends[]{GpuBackend::D3D12, GpuBackend::Vulkan};

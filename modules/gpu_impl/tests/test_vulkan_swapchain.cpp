@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <radray/platform.h>
+
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
@@ -277,7 +279,7 @@ TEST_F(VulkanSwapChainWindowTest, FailedCreationLatchesOnlyDeviceLoss) {
     auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
     ASSERT_TRUE(device);
     const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .NativeHandler = _window,
+    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                    .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
                                    .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
 
@@ -306,7 +308,7 @@ TEST_P(VulkanSwapChainCleanupWindowTest, SurfaceLossRecoversOnTheSameSwapChain) 
     auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
     ASSERT_TRUE(device);
     const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .NativeHandler = _window,
+    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                    .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
                                    .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
     auto chain = device->CreateSwapChain(desc).Release();
@@ -332,7 +334,7 @@ TEST_P(VulkanSwapChainCleanupWindowTest, FailedRecreateDrainsAndCanRetryFromAnEm
     auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
     ASSERT_TRUE(device);
     const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .NativeHandler = _window,
+    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                    .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
                                    .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
     auto chain = device->CreateSwapChain(desc).Unwrap();
@@ -358,7 +360,7 @@ TEST_F(VulkanSwapChainWindowTest, SuboptimalAcquireDeliversAPresentableFrame) {
     auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
     ASSERT_TRUE(device);
     const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .NativeHandler = _window,
+    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                    .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
                                    .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
     _device = device.Get();
@@ -386,7 +388,7 @@ TEST_F(VulkanSwapChainWindowTest, SuboptimalAcquireDeliversAPresentableFrame) {
 
 TEST_F(VulkanSwapChainWindowTest, PresentsBeforeAndAfterResize) {
     const auto client = ClientRect();
-    _swapchain = _device->CreateSwapChain({.PresentQueue = &test::DirectQueue(*_device), .NativeHandler = _window,
+    _swapchain = _device->CreateSwapChain({.PresentQueue = &test::DirectQueue(*_device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
                                            .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
                                            .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO})
                      .Unwrap();

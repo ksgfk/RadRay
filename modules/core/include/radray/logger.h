@@ -1,5 +1,7 @@
 #pragma once
 
+#include <radray/platform.h>
+
 #include <cstdlib>
 #include <string_view>
 #include <utility>
@@ -41,7 +43,7 @@ enum class LogLevel {
 using LogCallback = void (*)(LogLevel level, std::string_view message, void* userData);
 
 void Log(std::source_location loc, LogLevel lvl, fmt::string_view msg) noexcept;
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 void Log(std::source_location loc, LogLevel lvl, fmt::wstring_view msg) noexcept;
 #endif
 
@@ -62,7 +64,7 @@ void LogFormat(LogLevel lvl, fmt::format_string<Args...> fmt, Args&&... args) no
     Log({}, lvl, str);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogFormat(LogLevel lvl, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     if (!ShouldLog(lvl)) {
@@ -91,7 +93,7 @@ void LogFormatSPrintf(LogLevel lvl, const S& fmt, Args&&... args) noexcept {
     Log({}, lvl, str);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogFormatLoc(std::source_location loc, LogLevel lvl, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     if (!ShouldLog(lvl)) {
@@ -116,7 +118,7 @@ void LogDebug(fmt::format_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Debug, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogDebug(fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Debug, fmt, std::forward<Args>(args)...);
@@ -128,7 +130,7 @@ void LogInfo(fmt::format_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Info, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogInfo(fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Info, fmt, std::forward<Args>(args)...);
@@ -140,7 +142,7 @@ void LogWarn(fmt::format_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Warn, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogWarn(fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Warn, fmt, std::forward<Args>(args)...);
@@ -152,7 +154,7 @@ void LogError(fmt::format_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Err, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogError(fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormat(LogLevel::Err, fmt, std::forward<Args>(args)...);
@@ -165,7 +167,7 @@ template <typename... Args>
     std::abort();
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 [[noreturn]] void LogAbort(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Critical, fmt, std::forward<Args>(args)...);
@@ -178,7 +180,7 @@ void LogDebugLoc(std::source_location loc, fmt::format_string<Args...> fmt, Args
     LogFormatLoc(loc, LogLevel::Debug, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogDebugLoc(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Debug, fmt, std::forward<Args>(args)...);
@@ -190,7 +192,7 @@ void LogInfoLoc(std::source_location loc, fmt::format_string<Args...> fmt, Args&
     LogFormatLoc(loc, LogLevel::Info, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogInfoLoc(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Info, fmt, std::forward<Args>(args)...);
@@ -202,7 +204,7 @@ void LogWarnLoc(std::source_location loc, fmt::format_string<Args...> fmt, Args&
     LogFormatLoc(loc, LogLevel::Warn, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogWarnLoc(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Warn, fmt, std::forward<Args>(args)...);
@@ -214,7 +216,7 @@ void LogErrorLoc(std::source_location loc, fmt::format_string<Args...> fmt, Args
     LogFormatLoc(loc, LogLevel::Err, fmt, std::forward<Args>(args)...);
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 template <typename... Args>
 void LogErrorLoc(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Err, fmt, std::forward<Args>(args)...);
