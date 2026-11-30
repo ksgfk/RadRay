@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 #include <cassert>
 #include <iterator>
@@ -158,14 +160,14 @@ void LogError(fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
 #endif
 
 template <typename... Args>
-void LogAbort(std::source_location loc, fmt::format_string<Args...> fmt, Args&&... args) noexcept {
+[[noreturn]] void LogAbort(std::source_location loc, fmt::format_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Critical, fmt, std::forward<Args>(args)...);
     std::abort();
 }
 
 #if defined(_WIN32)
 template <typename... Args>
-void LogAbort(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
+[[noreturn]] void LogAbort(std::source_location loc, fmt::wformat_string<Args...> fmt, Args&&... args) noexcept {
     LogFormatLoc(loc, LogLevel::Critical, fmt, std::forward<Args>(args)...);
     std::abort();
 }

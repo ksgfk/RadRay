@@ -2,14 +2,14 @@
     "Artifacts": [
         {
             "Name": "radray_dxc",
-            "Version": "1.9.2609.radray.2",
+            "Version": "1.9.2609.radray.4",
             "Url": "https://github.com/ksgfk/dxc-autobuild/releases/download/latest/dxc-{Platform}-{Arch}-{Version}.zip",
             "EnforceHash": true,
             "Triplets": [
                 {
                     "Platform": "windows",
                     "Arch": "x64",
-                    "Hash": "a4b18ab7c5328dff7f3f3f45368d5ece81ad03777bd5e7d3de0447895715fbe1"
+                    "Hash": "0fb0e06126abf0032b246768ca388cfd36980d4ed8d9f37db1d5010cd50d4379"
                 }
             ]
         }
@@ -25,7 +25,7 @@
             "Name": "magic_enum",
             "Type": "git",
             "Git": "https://github.com/Neargye/magic_enum.git",
-            "Tag": "v0.9.8"
+            "Tag": "v0.10.0"
         },
         {
             "Name": "spdlog",
@@ -61,13 +61,13 @@
             "Name": "stdexec",
             "Type": "git",
             "Git": "https://github.com/NVIDIA/stdexec.git",
-            "Tag": "nvhpc-26.05"
+            "Tag": "v0.11.0"
         },
         {
             "Name": "mimalloc",
             "Type": "git",
             "Git": "https://github.com/microsoft/mimalloc.git",
-            "Tag": "v3.6.1"
+            "Tag": "v3.7.1"
         },
         {
             "Name": "pugixml",
@@ -133,7 +133,7 @@
             "Name": "imgui",
             "Type": "git",
             "Git": "https://github.com/ocornut/imgui.git",
-            "Tag": "v1.93.0-docking"
+            "Tag": "v1.93.1-docking"
         },
         {
             "Name": "googletest",

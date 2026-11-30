@@ -23,10 +23,14 @@ ctest --preset win-x64-debug
 恢复脚本读取 `project_manifest.json`。第三方源码进入 `third_party/`，RadRay DXC package
 进入 `SDKs/radray_dxc/extracted`；不手改这些目录。用户随后手动运行依赖准备脚本，
 按固定平台库集合编译、安装 CMake 包。RadRay 主工程仅通过 `find_package` 消费包，
-配置、构建和安装均不自动恢复或构建依赖。shader compiler 开启时需要匹配的 fork
+配置、构建和安装均不自动恢复或构建依赖。shader 开启时需要匹配的 fork
 package，stock DXC 不能替代。包的 ABI 与部署边界见 [Shader pipeline](../architecture/shader-pipeline.md)。
 
-`fetch_third_party.py restore` 优先恢复已有 `project_manifest.lock.json` 中的提交；没有 lockfile
+SDK restore 只有在归档、完成标记及 `.radray-sdk.json` 中的版本、来源、平台和 hash 均匹配时才复用解包目录；
+升级 manifest 或缺失安装身份时会重新恢复，不能仅凭旧 `.done` 标记沿用旧 SDK。
+
+仓库交付 `project_manifest.lock.json`，以完整提交号固定 Git 依赖；`project_manifest.json` 以版本和 EnforceHash 固定 DXC SDK 归档。
+锁文件与 manifest 一起保存和分发。`fetch_third_party.py restore` 优先恢复已有 `project_manifest.lock.json` 中的提交；没有 lockfile
 时按 manifest 恢复，已安装的默认分支或显式 `Branch` 不会自动检查远端更新。需要更新这些可变引用时运行：
 
 ```powershell
@@ -37,6 +41,9 @@ python tools/fetch_third_party.py restore --apply
 `Tag` / `Commit` 保持不变。已有 lockfile 的对应条目在安装成功后同步更新；没有 lockfile 时不会
 自动生成。`--only xxHash` 可限定依赖，`--no-lock` 可跳过 lockfile；默认分支更新支持 detached HEAD，
 并重新读取远端 HEAD，远端切换默认分支后也能跟随。升级固定版本使用 `upgrade --apply`。
+
+显式重新解析 manifest 的固定版本记录使用 `python tools/fetch_third_party.py lock`；更新依赖时检查并一同提交锁文件。
+恢复、依赖包准备和主工程构建仍是三个独立的手动步骤；生成或消费锁文件不改变这一边界。
 
 十个 configure/build/test preset 使用相同名称；构建目录统一为 `build/<三元组>/<Debug|Release>/`。
 Windows MSVC 使用 `windows-x64-msvc` 与 Ninja，ClangCL 使用 `windows-x64-clangcl` 与
@@ -54,7 +61,8 @@ ctest --preset win-x64-debug-clangcl
 
 二进制经 `radray_set_build_path` 放在 `<RadRay-binary-dir>/_build/<Config>/`，可由
 `RADRAY_BUILD_PATH` 改写基础路径。当前 DXC manifest 只有 Windows 包，compiler client 的非 Windows
-实现返回不可用；macOS 构建须关闭 compiler 与 shader tools。不能将 Windows 验收结果当作 macOS 验证。
+实现返回不可用；使用仓库现有依赖在 macOS 构建时须关闭 shader（runtime 和 shader tools 随之关闭）。
+本次模块重组不扩展 compiler 的平台支持，不能将 Windows 验收结果当作 macOS 验证。
 
 ### 开发时加载运行库
 
@@ -115,7 +123,7 @@ spdlog 外部 fmt 与 Windows 宽字符、与三元组一致的 GTest CRT、Trac
 其他库不统一追加后缀。DXC 是独立 SDK 包，准备脚本不构建或验证它。
 
 仓库 preset 设置 `RADRAY_DEPENDENCY_TRIPLET`，主工程根据当前配置把各库安装目录加入包查找路径，
-并在 compiler 开启时将仓库 DXC SDK 作为查找提示。显式 `CMAKE_PREFIX_PATH`、包 `_DIR` 和
+并在 shader 开启时将仓库 DXC SDK 作为查找提示。显式 `CMAKE_PREFIX_PATH`、包 `_DIR` 和
 `RADRAY_DXC_ROOT` 仍可使用；不设置三元组时，由外部消费者自行提供依赖路径。包缺失时配置失败，
 不回退源码构建。准备脚本成功只表示所选包安装完成，依赖集成由主工程构建和功能测试验证。
 
@@ -139,7 +147,7 @@ python tools/build_third_party.py build --triplet windows-x64-clangcl --config D
 ```
 
 redirect 要求 mimalloc DLL 先于 `ucrtbase(d).dll` 初始化，即位于最终可执行文件导入表的前部。
-链接器按符号解析顺序排列导入的 DLL；render、runtime 等链接 D3D12/DXGI 的程序中 mimalloc 会被排到后面，
+链接器按符号解析顺序排列导入的 DLL；gpu_impl、runtime 等链接 D3D12/DXGI 的程序中 mimalloc 会被排到后面，
 启动时报告 `mimalloc-redirect.dll seems to be initialized after ucrtbase.dll` 并退回普通 malloc。
 仓库自有可执行文件（测试、benchmark、示例、shader CLI 与 fixture generator）在 `radray_set_build_path`
 后调用 `cmake/RuntimeLibrary.cmake` 的 `radray_load_mimalloc_early(<target>)`：`/MD[d]` 且启用 mimalloc 时
@@ -244,7 +252,7 @@ core 公开传递 C++20 最低要求、`RADRAY_PLATFORM_*` 和 `RADRAY_IS_DEBUG`
 cmake --preset win-x64-debug -B build_clangd -DCMAKE_UNITY_BUILD=OFF
 ```
 
-`radrayrender` 和 `test_radray_render` 只预编译 `<radray/render/rhi.h>`。D3D12 与 Vulkan 头不放进这份预编译头，因为一个目标只能有一份。
+`radraygpu_impl` 和 `test_radray_gpu_impl` 只预编译 `<radray/gpu/types.h>`。D3D12 与 Vulkan 头不放进这份预编译头，因为一个目标只能有一份。
 
 ## 常用配置边界
 
@@ -252,28 +260,28 @@ cmake --preset win-x64-debug -B build_clangd -DCMAKE_UNITY_BUILD=OFF
 |---|---|
 | `RADRAY_BUILD_TESTS` | 独立构建 ON；子工程 OFF |
 | `RADRAY_BUILD_BENCHMARKS` | 独立构建 ON（所有配置）；子工程 OFF |
-| `RADRAY_BUILD_EXAMPLES` | ON（含子工程）；要求 runtime、render、libpng |
+| `RADRAY_BUILD_EXAMPLES` | ON（含子工程）；要求 runtime、gpu_impl、libpng |
 | `RADRAY_BUILD_COMPILE_COMMANDS` | 独立构建 ON；子工程 OFF；仅 Ninja/Makefile 提供辅助目标 |
-| `RADRAY_BUILD_WINDOW`、`RADRAY_BUILD_RENDER` | ON |
-| `RADRAY_BUILD_RUNTIME` | ON；要求 render |
-| `RADRAY_ENABLE_D3D12` | Windows 且 render 开启时默认 ON |
-| `RADRAY_ENABLE_VULKAN` | render 开启时默认 ON |
-| `RADRAY_BUILD_SHADER` | ON；独立 shader contract/decoder |
-| `RADRAY_BUILD_SHADER_COMPILER` | ON；要求 shader |
-| `RADRAY_BUILD_SHADER_TOOLS` | 独立构建且 compiler 开启时 ON；否则 OFF；要求 shader compiler |
+| `RADRAY_BUILD_WINDOW`、`RADRAY_BUILD_GPU_IMPL` | ON |
+| `RADRAY_BUILD_RUNTIME` | ON；要求 gpu_impl 和 shader，缺失依赖时自动 OFF |
+| `RADRAY_ENABLE_D3D12` | Windows 且 gpu_impl 开启时默认 ON |
+| `RADRAY_ENABLE_VULKAN` | gpu_impl 开启时默认 ON |
+| `RADRAY_BUILD_SHADER` | ON；编译、解码、类型树、布局和反射；构建需要 DXC SDK |
+| `RADRAY_BUILD_SHADER_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
+| `RADRAY_BUILD_SHADER_REFLECTOR_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
 | `RADRAY_ENABLE_PROFILER` | 所有配置默认 ON；链接 Tracy client，见[性能采样](performance.md#性能采样tracy) |
 
-验证不带编译器的基础模块时使用独立目录。先按[本地测试 shader](#本地测试-shader)在 compiler 开启的配置中生成夹具；以下配置共享默认夹具目录，不查找或加载 DXC：
+验证不带编译器的基础模块时使用独立目录。先按[本地测试 shader](#本地测试-shader)在 shader 开启的配置中生成夹具；以下配置共享默认夹具目录，不查找或加载 DXC：
 
 ```powershell
-cmake --preset win-x64-debug -B build_base_no_compiler -DRADRAY_BUILD_SHADER=OFF -DRADRAY_BUILD_SHADER_COMPILER=OFF -DRADRAY_BUILD_SHADER_TOOLS=OFF
+cmake --preset win-x64-debug -B build_base_no_compiler -DRADRAY_BUILD_SHADER=OFF -DRADRAY_BUILD_EXAMPLES=OFF
 . tools/dev_env.ps1 -Triplet windows-x64-msvc -Config Debug
 cmake --build build_base_no_compiler --config Debug --parallel 8
 ctest --test-dir build_base_no_compiler -C Debug --output-on-failure
 ```
 
-该配置关闭 shader/compiler/tools，render 及其测试仍可独立构建，不发现或部署 DXC。
-compiler=ON 且 shader=OFF、tools=ON 且 compiler=OFF 都明确报错；切换已有 build cache 时必须同时修改相关开关。Vulkan 由 volk 加载，
+该配置关闭 shader/compiler/tools，gpu_impl 及其测试仍可独立构建，不发现或部署 DXC。
+shader 关闭时 runtime 与两个 CLI 自动关闭；gpu_impl 可独立构建。Vulkan 由 volk 加载，
 `dumpbin /DEPENDENTS` 不能单独证明静态库依赖隔离。
 
 ## 作为子工程引用
@@ -291,12 +299,11 @@ project(MyApplication LANGUAGES CXX)
 
 # 只使用原始 shader 字节码和显式布局。
 set(RADRAY_BUILD_SHADER OFF)
-set(RADRAY_BUILD_SHADER_COMPILER OFF)
 set(RADRAY_BUILD_SHADER_TOOLS OFF)
 set(RADRAY_BUILD_EXAMPLES OFF)
 add_subdirectory(external/RadRay)
 add_executable(my_app main.cpp)
-target_link_libraries(my_app PRIVATE RadRay::render RadRay::window)
+target_link_libraries(my_app PRIVATE RadRay::gpu_impl RadRay::window)
 ```
 
 子工程默认关闭 tests、benchmarks、shader CLI 和编译数据库辅助目标；compiler、Tracy、
@@ -305,7 +312,7 @@ mimalloc、图像支持与 window/render/backend 维持功能默认。使用已�
 保留 mimalloc override 的 whole-archive，Windows 动态 CRT 路径使用 `mimalloc` 动态库 target。
 宿主不需要时应显式关闭 `RADRAY_ENABLE_MIMALLOC` / `RADRAY_ENABLE_PROFILER`；动态库运行环境
 由宿主管理，见[Windows 动态 CRT 与 mimalloc](#windows-动态-crt-与-mimalloc)。
-examples 默认仍开启，上面的宿主示例显式关闭它；关闭 render/runtime/libpng 时也必须关闭 examples。
+examples 默认仍开启，上面的宿主示例显式关闭它；关闭 gpu_impl/runtime/libpng 时也必须关闭 examples。
 
 宿主的 `BUILD_SHARED_LIBS`、安装和包发现配置不会被 RadRay 强制覆盖；RadRay 自有库保持
 静态库。其产物默认在自己的 binary subtree，`RADRAY_BUILD_PATH` 可改写，宿主产物目录
@@ -315,7 +322,7 @@ examples 默认仍开启，上面的宿主示例显式关闭它；关闭 render/
 
 ```cmake
 add_executable(shader_app main.cpp)
-target_link_libraries(shader_app PRIVATE RadRay::shadercompiler)
+target_link_libraries(shader_app PRIVATE RadRay::shader)
 ```
 
 仓库三元组配置将 SDK 的独立前缀作为查找提示；
@@ -342,17 +349,17 @@ shaderlib 在 `share/RadRay/shaderlib/`。对应目录可由 `GNUInstallDirs` �
 不生成 ConfigVersion，不提供版本匹配或跨版本 ABI 承诺。
 
 ```cmake
-find_package(RadRay CONFIG REQUIRED COMPONENTS render)
+find_package(RadRay CONFIG REQUIRED COMPONENTS gpu_impl)
 add_executable(my_app main.cpp)
-target_link_libraries(my_app PRIVATE RadRay::render)
+target_link_libraries(my_app PRIVATE RadRay::gpu_impl)
 ```
 
-公开 targets 为 `RadRay::core`、`RadRay::shader`、`RadRay::window`、`RadRay::render`、
-`RadRay::runtime`、`RadRay::shadercompiler`，以及 CLI 的 `RadRay::shader_compile`。源码构建提供相同别名，
-旧的实际 target 名称保留。组件为 `core`、`shader`、`window`、`render`、`runtime`、`shadercompiler`、
-`tools`；模块依赖自动加载，不指定组件时加载全部已安装组件。`RadRay_AVAILABLE_COMPONENTS`
-按实际生成 target 列出安装能力。render 组件只加载 core 和启用后端的外部包，无需 shader 或 DXC。
-runtime 组件传递加载 render/core；公共类型直接位于 `radray`，头文件位于 `<radray/runtime/...>`。
+公开 targets 为 `RadRay::core`、`RadRay::gpu`、`RadRay::gpu_impl`、`RadRay::shader`、`RadRay::window`、
+`RadRay::runtime`，以及 CLI 的 `RadRay::shader_compile`、`RadRay::shader_reflect`。不保留旧模块入口。
+组件为 `core`、`gpu`、`gpu_impl`、`shader`、`window`、`runtime`、`tools`、`reflector_tools`。
+依赖自动加载，不指定组件时加载全部已安装组件。gpu 与其 core 依赖均提供按构建配置安装的静态库。
+shader 只加载 gpu/core，不查找 DXC SDK 或 GPU 后端包；gpu_impl 加载 gpu/core 及启用后端的外部包。
+runtime 加载 gpu_impl/shader。两个 CLI 组件均加载 shader，实际编译时才需要 DXC 运行库。
 支持重复/追加组件及标准 `OPTIONAL_COMPONENTS`；必需但未安装的组件失败。
 只请求 core 不查找图形或 DXC 包；静态库 PRIVATE 链接依赖仍通过 `find_dependency` 发现。
 
@@ -386,27 +393,28 @@ ctest --preset win-x64-debug-clangcl
 
 | 目标 | suite |
 |---|---|
-| `test_radray_core` | `BuddyAllocatorTest`、`FirstFitAllocatorTest`、`BasicMathTest`、`BinaryIoTest`、`ChannelTest`、`ManualCoroutineSchedulerTest`、`TaskScopeTest`、`AwaitWithStopTokenTest`、`GetCoroutineStopTokenTest`、`EnumFlagsTest`、`FileTest`、`FormatTest`、`GuidTest`、`HashTest`、`ImageDataTest`、`IntrusivePtrTest`、`JsonTest`、`JsonSerializerTest`、`JsonDeserializerTest`、`MemoryTest`、`NullableTest`、`ObjectArenaTest`、`ArenaAllocatorTest`、`RuntimeTypeIdTest`、`ScopeGuardTest`、`SparseSetTest`、`BestFitAllocator`、`StructuredBufferTest`、`TextEncodingTest`、`UtilityTest`、`WavefrontObjTest`、`XmlTest`；libpng 开启时另有 `PngTest`、`PngTest/PngRoundTripTest`；静态 CRT 且启用 mimalloc 时另有 `MimallocOverrideTest` |
+| `test_radray_core` | `BuddyAllocatorTest`、`FirstFitAllocatorTest`、`BasicMathTest`、`BinaryIoTest`、`ChannelTest`、`ManualCoroutineSchedulerTest`、`TaskScopeTest`、`AwaitWithStopTokenTest`、`GetCoroutineStopTokenTest`、`EnumFlagsTest`、`FileTest`、`FormatTest`、`GuidTest`、`HashTest`、`ImageDataTest`、`IntrusivePtrTest`、`IntrusivePtrDeathTest`、`JsonTest`、`JsonSerializerTest`、`JsonDeserializerTest`、`MemoryTest`、`NullableTest`、`RuntimeTypeIdTest`、`ScopeGuardTest`、`SparseSetTest`、`BestFitAllocator`、`StructuredBufferTest`、`TextEncodingTest`、`UtilityTest`、`WavefrontObjTest`、`XmlTest`；libpng 开启时另有 `PngTest`、`PngTest/PngRoundTripTest`；静态 CRT 且启用 mimalloc 时另有 `MimallocOverrideTest` |
 | `test_inline_vector` | `InlineVectorTest` |
 | `test_radray_shader` | `RadRayShaderDiagnostics`、`RadRayShaderContract`、`RadRayShaderArtifact`（不依赖 compiler） |
-| `test_radray_shader_compiler`（compiler 开启） | `RadRayShaderCompilerClient`、`RadRayContractDiscovery`、`RadRayDxcMetadata`、`RadRayShaderLibPass` |
-| `test_radray_render` | 见下文 [render 测试](#render-测试) |
-| `test_radray_runtime` | `MaterialTagTableTest`、`MaterialTagSetTest`、`MaterialResourceTest`、`MaterialTest`、`MaterialInstanceTest`、`MaterialRenderProxyTest`、`VertexInputTest`、`MeshDrawCommandTest`、`SubmitMeshDrawCommandsTest`、`MeshPassProcessorTest`、`SceneTest`、`FrameSlotTest`、`MeshPassFrameDrawListTest`、`FrameSchedulerTest`、`DeviceContextTest`、`RDG`、`RDGExecutionTest`、`RDGTransientPool`、`RenderGraphFramePipeline`、`GeometryBufferPool`、`MappedUploadBuffer`、`BatchedBufferUpload`（CPU fake）；`Backends/GeometryUploadGpuTest`（D3D12/Vulkan GPU 与预编译 shader） |
+| `test_radray_shader`（同一程序内的编译能力用例） | `RadRayShaderCompilerClient`、`RadRayContractDiscovery`、`RadRayDxcMetadata`、`RadRayShaderLibPass` |
+| `test_radray_gpu_impl` | 见下文 [gpu_impl 测试](#gpu_impl-测试) |
+| `test_radray_runtime` | `AssetManagerTest`、`MaterialTagTableTest`、`MaterialTagSetTest`、`ShaderAsset`、`ShaderAssetFiles`、`ShaderPublish`（开启样例）、`PipelineLayoutRegistry`、`ShaderLayout`、`ShaderVertexInput`、`MaterialAssetTest`、`MaterialBindingMap`、`VertexInputTest`、`MeshDrawCommandTest`、`SubmitMeshDrawCommandsTest`、`MeshPassProcessorTest`、`SceneTest`、`FrameSlotTest`、`MeshPassFrameDrawListTest`、`FrameSchedulerTest`、`DeviceContextTest`、`TransientParameterPoolFakeTest`、`RDG`、`RDGExecutionTest`、`RDGTransientPool`、`RenderGraphFramePipeline`、`GeometryBufferPool`、`MappedBufferPools`、`FrameSchedulerStages`（CPU fake）；`Backends/ShaderLayoutGpuTest`、`Backends/GeometryUploadGpuTest`、`Backends/BufferUploadGpuTest`、`Backends/TextureUploadGpuTest`、`Backends/TransientParameterPoolTest`、`Backends/DeviceContextGpuTest`、`DeviceContextFactoryGpuTest`、`Backends/MdiGpuTest`（D3D12/Vulkan GPU，几何和纹理用例使用预编译 shader） |
+| `test_radray_runtime_allocations`（`RADRAY_ENABLE_MIMALLOC=OFF`） | `RuntimeAllocationsTest`（独立进程替换全局 `operator new/delete`，验证 RDG 构图、瞬态参数池与稳态有序列表排序零全局堆分配） |
 | `test_radray_window`（Win32） | `NativeEventPumpTest`（串行运行，使用短暂的隐藏窗口） |
 
 core 测试使用内联数据或临时目录，不依赖 `assets/`。
 `SubmitMeshDrawCommandsTest.DebugPreflightRejectsInvalidListBeforeRecording` 验证 Debug 预检，Release 中跳过。
 
-### render 测试
+### gpu_impl 测试
 
-render 测试在 `test_radray_render` 中，共用 `modules/render/tests/gpu_test_fixture.h`。
+gpu_impl 测试在 `test_radray_gpu_impl` 中，共用 `modules/gpu_impl/tests/gpu_test_fixture.h`。
 GPU suite 以后端参数化，测试名为 `Backends/<Suite>.<Case>/D3D12` 或 `/Vulkan`：
 
 | Suite | 验证内容 |
 |---|---|
 | `DeviceTest` | 设备与 direct queue 可用，报告实际 adapter |
 | `BufferTest` | Upload→ReadBack 复制、persistent map 下的 flush/invalidate、未映射时 cache 操作被 RHI validation 拒绝 |
-| `ComputeBindingTest` | 显式布局下的 cbuffer、push constant、SRV/UAV buffer、纹理与 sampler、只重绑一个 group 时其他 group 仍有效、dynamic offset；均以读回内容断言 |
+| `ComputeBindingTest` | 显式布局下的 cbuffer、push constant、SRV/UAV buffer、纹理与 sampler、只重绑一个 group 时其他 group 仍有效、dynamic offset、D3D12 超出 64 DWORD 根签名总预算拒绝创建；均以读回内容或创建结果断言 |
 | `RenderPassTest` | clear 读回、全屏三角形、深度测试保留最近片元、模板参考值动态设置且每个 Pass 重置为 0 |
 | `TextureViewTest` | 不兼容格式、纹理未声明的用途、越界 mip/layer、缺 stencil aspect 的 depth/stencil view 被拒绝；sRGB view 编码写入 UNORM 纹理；layer view 只写所属层 |
 
@@ -434,7 +442,7 @@ ctest --preset win-x64-debug-clangcl -R 'Backends/|Routes/|Vulkan' --output-on-f
 ```
 
 后端专属代码的链接隔离用独立目录分别配置 `-DRADRAY_ENABLE_VULKAN=OFF`、`-DRADRAY_ENABLE_D3D12=OFF` 构建并运行
-`test_radray_render`；被关闭的后端参数与 route 跳过，Vulkan 专属测试源中的用例按编译宏启用。
+`test_radray_gpu_impl`；被关闭的后端参数与 route 跳过，Vulkan 专属测试源中的用例按编译宏启用。
 
 ### 本地测试 shader
 
@@ -442,10 +450,10 @@ Git 只保存测试 HLSL，不保存生成的 `.bin`。统一入口 `tools/compi
 
 - `shader_artifacts/`：先增量构建 compiler 侧的 `radray_shader_fixture_generator`（`EXCLUDE_FROM_ALL`），
   由它编译 `modules/shader/tests/data/shader_sources/*.hlsl`，输出 DXIL / SPIR-V 的 metadata artifact，供 `test_radray_shader` 解码。
-- `shader_bytecode/`：`tools/compile_render_fixtures.py` 用 DXC 把 `modules/render/tests/data/*.hlsl` 的各 entry
-  编译为 `<source>.<entry>.<dxil|spirv>.bin`，供 `test_radray_render` 创建 shader。
+- `shader_bytecode/`：`tools/compile_render_fixtures.py` 用 DXC 把 gpu_impl 与 runtime 的 `modules/<module>/tests/data/*.hlsl` 中登记的 entry
+  编译为 `<source>.<entry>.<dxil|spirv>.bin`，供对应模块的 GPU 测试创建 shader。
 
-测试进程只读取这些文件，运行时不加载 DXC。干净检出先恢复并准备依赖、配置 compiler 与 tests 都开启的构建，
+消费夹具的解码、反射和 GPU 测试只读取这些文件，不加载 DXC；编译能力测试会主动加载 DXC。干净检出先恢复并准备依赖、配置 shader 与 tests 都开启的构建，
 再运行脚本，最后构建和运行测试：
 
 ```powershell
@@ -458,10 +466,10 @@ ctest --preset win-x64-debug-clangcl --output-on-failure
 需要 Python >= 3.10、CMake、该 build 目录对应的 C++ 工具链和匹配的 **RadRay DXC fork** 包。
 默认 DXC 是 `SDKs/radray_dxc/extracted/bin/dxc.exe`，也可传 `--dxc <fork-package>/bin/dxc.exe`；
 该目录须有匹配的 `dxcompiler.dll`、`dxil.dll`。stock DXC 不能生成 RadRay metadata。
-脚本只为子进程设置 DLL 搜索路径，不下载 SDK 或第三方依赖；缺包、compiler 关闭、配置不匹配或 DXC 编译失败都会停止并显示原因。
+脚本只为子进程设置 DLL 搜索路径，不下载 SDK 或第三方依赖；缺包、shader 关闭、配置不匹配或 DXC 编译失败都会停止并显示原因。
 
 默认输出为仓库的 `build/test_shaders/`，含两个夹具目录和 `fixtures.sha256`，属于被忽略的本地构建产物。
-Debug/Release、单/双后端与 compiler-disabled 配置可共享同一目录，不并发运行生成脚本。
+Debug/Release、单/双后端与 shader 关闭的 gpu_impl 配置可共享同一目录，不并发运行生成脚本。
 输入源码、include、配方、生成器及 DXC 都不变且产物完整时脚本跳过编译；输入变化、bin 丢失/损坏或 `--force` 时重新生成，
 两类生成全部成功后才替换夹具并写校验清单。
 
@@ -470,25 +478,46 @@ python tools/compile_test_shaders.py --check
 python tools/compile_test_shaders.py --build-dir build/windows-x64-clangcl/Debug --config Debug --force
 ```
 
-shader/render 测试的构建依赖 `radray_check_test_shaders`，只检查源指纹、清单与文件 SHA-256，不启动 DXC。
-夹具缺失或过期时构建失败并提示生成命令；configure 允许夹具尚未存在，因此可以先构建生成器。
-直接运行已有 exe/CTest 不触发该检查，修改输入或搬运产物后先运行 `--check`。
+即使夹具目录缺失或清单过期，也可以配置和构建测试目标。运行使用夹具的测试前准备对应的 `.bin`。
+需要核对源指纹、清单和文件 SHA-256 时，手动运行上面的 `--check` 命令。
 
-关闭 compiler 的配置不增加 DXC 链接或运行时依赖，但首次准备夹具必须使用另一个 compiler 与 tests 都开启的配置。
+关闭 shader 的 gpu_impl 配置不查找 DXC；首次准备夹具须使用另一个 shader 与 tests 都开启的配置。
 纯库构建（`RADRAY_BUILD_TESTS=OFF`）不要求夹具或 Python 检查器。目前只在 Windows 生成夹具；
 其他平台可复制同版本源码在 Windows 生成的完整目录并运行 `--check`，Windows 的测试结果不能当作其他平台验证。
 自定义目录需让生成脚本与所有消费配置一致：
 
 ```powershell
 python tools/compile_test_shaders.py --build-dir build/windows-x64-clangcl/Debug --output-dir build/custom_test_shaders
-cmake --preset win-x64-debug-clangcl -B build/no_compiler -DRADRAY_BUILD_SHADER_COMPILER=OFF -DRADRAY_BUILD_SHADER_TOOLS=OFF -DRADRAY_TEST_SHADER_DIR="$PWD/build/custom_test_shaders"
+cmake --preset win-x64-debug-clangcl -B build/no_compiler -DRADRAY_BUILD_SHADER=OFF -DRADRAY_BUILD_EXAMPLES=OFF -DRADRAY_TEST_SHADER_DIR="$PWD/build/custom_test_shaders"
 . tools/dev_env.ps1 -Triplet windows-x64-clangcl -Config Debug
 cmake --build build/no_compiler --config Debug --parallel 8
 ctest --test-dir build/no_compiler -C Debug --output-on-failure
 ```
 
 `RADRAY_TEST_SHADER_DIR` 只影响测试数据路径，不改变源码根或产品安装内容。
-单独运行 `compile_render_fixtures.py --output-dir <raw-directory>` 只用于调试 render 配方，不更新校验清单；之后应再运行统一入口。
+单独运行 `compile_render_fixtures.py --output-dir <raw-directory>` 只用于调试 gpu_impl 配方，不更新校验清单；之后应再运行统一入口。
+
+## 独立布局反射工具
+
+```powershell
+. tools/dev_env.ps1 -Triplet windows-x64-msvc -Config Debug
+cmake --build --preset win-x64-debug --target radray_shader_compile radray_shader_reflect
+build/windows-x64-msvc/Debug/_build/Debug/radray_shader_compile.exe --shader-root examples/mesh_drawing_pipeline --source cube.hlsl --include-path shaderlib --output build/offline/cube --manifest build/offline/cube.manifest.json
+build/windows-x64-msvc/Debug/_build/Debug/radray_shader_reflect.exe --manifest build/offline/cube.manifest.json --output build/offline/cube
+```
+
+编译 CLI 可重复传 `--keyword NAME=VALUE`；省略时保留各组首值。输入 manifest 及输出索引契约见
+[Shader pipeline](../architecture/shader-pipeline.md#build-boundary)。反射工具和加载布局的应用运行时不需要 DXC；从源码构建 shader 需要 DXC SDK。
+独立 shader 配置如下；预生成测试夹具仍须先显式准备：
+
+```powershell
+cmake --preset win-x64-debug -B build/shader_only -DRADRAY_BUILD_GPU_IMPL=OFF -DRADRAY_BUILD_RUNTIME=OFF -DRADRAY_BUILD_WINDOW=OFF -DRADRAY_BUILD_EXAMPLES=OFF -DRADRAY_BUILD_BENCHMARKS=OFF
+cmake --build build/shader_only --config Debug --target test_radray_shader radray_shader_compile radray_shader_reflect --parallel 4
+ctest --test-dir build/shader_only -C Debug -R 'Shader|Contract|Diagnostic' --output-on-failure
+```
+
+编译、解码、反射和布局 CPU 测试统一归入 `test_radray_shader`。反射 GPU 读回与绘制测试、材质映射和几何解析
+归入 `test_radray_runtime`。`test_radray_gpu` 通过独立翻译单元验证头文件包含与链接，不链接 gpu_impl。
 
 ## 编译数据库与文档检查
 
@@ -541,13 +570,13 @@ IDE 设置见 [开发环境](dev-env.md)。
 
 ## Runtime 构建
 
-`RADRAY_BUILD_RUNTIME=ON` 要求 render 开启，提供 `RadRay::runtime` / `radrayruntime`。
+`RADRAY_BUILD_RUNTIME=ON` 要求 gpu_impl 与 shader 开启，提供 `RadRay::runtime` / `radrayruntime`。
 当前模块包含 Environment、DeviceContext、材质核心、Scene 绘制输入和 Mesh Drawing Pipeline 基础接口，公共入口为
 `<radray/runtime/gpu_env.h>`、`<radray/runtime/gpu_device.h>` 和 `<radray/runtime/scene.h>`。
 Scene 头包含材质、Primitive、MeshBatch、VertexInput 与 Processor 的类型；
 资源分段描述 `MeshSection` 与 MeshBatch 同在 `<radray/runtime/mesh_batch.h>`。绘制入口为
 `<radray/runtime/mesh_pass_processor.h>`（Processor 与输出 Context）与 `<radray/runtime/mesh_draw_command.h>`。
-材质资源、定义、实例与渲染快照均在 `<radray/runtime/material.h>`。
+材质资产、实例与渲染快照均在 `<radray/runtime/material.h>`。
 各头文件声明的类型见 [Runtime 头文件布局](../architecture/runtime.md#头文件布局)。
 多槽帧循环入口为 `<radray/runtime/frame_scheduler.h>`，阶段接口与槽位分别在
 `frame_pipeline.h`、`frame_slot.h`；配置与生命周期见 [多槽帧循环](../architecture/runtime.md#多槽帧循环)。
@@ -560,15 +589,15 @@ cmake --build --preset win-x64-debug --target radrayruntime --parallel 8
 ```
 
 安装消费继续使用 `find_package(RadRay CONFIG REQUIRED COMPONENTS runtime)` 和 `RadRay::runtime`，
-传递加载 render/core，不要求 shader 或 DXC。`RADRAY_BUILD_TESTS=ON` 时提供
-`test_radray_runtime`。CPU 用例使用 `modules/runtime/tests/test_fakes.h` 的 RHI fake；GeometryUploadGpuTest 共用 render 的 GPU fixture，验证分页上传、池间绘制和 BeginFrame 后扩容，需预先生成本地测试 shader。
+传递加载 gpu_impl/shader/gpu/core，不要求运行时加载 DXC。`RADRAY_BUILD_TESTS=ON` 时提供
+`test_radray_runtime`。CPU 用例使用 `modules/runtime/tests/test_fakes.h` 的 RHI fake；GeometryUploadGpuTest 共用 gpu_impl 的 GPU fixture，验证分页上传、池间绘制和 BeginFrame 后释放上传缓冲，需预先生成本地测试 shader。
 它覆盖材质标签、材质参数与快照、MeshDrawCommand 校验与录制、Processor 构建、Scene 增量缓存，
 以及 FrameScheduler 的槽位轮转、等待、Scene 借用、退役资源与析构顺序；RDG 覆盖裁剪、上传、同槽物理状态复用、原地 Compute、UAV 与附件屏障及管线钩子顺序。suite 列表见[测试](#测试)：
 
 ```powershell
 python tools/compile_test_shaders.py --build-dir build/windows-x64-clangcl/Debug --config Debug
 cmake --build --preset win-x64-debug-clangcl --target test_radray_runtime --parallel 8
-ctest --preset win-x64-debug-clangcl -R '^(Material|VertexInput|MeshDraw|SubmitMeshDraw|MeshPass|Scene|Frame|DeviceContext|RDG|RenderGraphFramePipeline|GeometryBufferPool|MappedUploadBuffer|BatchedBufferUpload|Backends/GeometryUploadGpuTest)' --output-on-failure
+ctest --preset win-x64-debug-clangcl -R '^(AssetManagerTest|ShaderAsset|ShaderPublish|Material|VertexInput|MeshDraw|SubmitMeshDraw|MeshPass|Scene|Frame|DeviceContext|RDG|RenderGraphFramePipeline|GeometryBufferPool|MappedBufferPools|Backends/((Geometry|Buffer|Texture)UploadGpuTest|ShaderLayoutGpuTest))' --output-on-failure
 ```
 
 Release 使用同名 `win-x64-release-clangcl` 预设。样例的双后端运行覆盖真实 GPU 路径；
@@ -600,17 +629,17 @@ Outline 还会拒绝没有描边标签的 A/C，Transparent 拒绝不透明材�
 配置表在 `sample.cpp` 的 `cubes` 中，索引 0 为侧面和底面 Section，索引 1 为顶面 Section。
 可直接调整 `SectionPasses`，观察 Processor 的接受/跳过日志及图片变化。
 
-材质不再使用独立颜色查找表。`Material` 声明 `BaseColor(float4)` 与 `Brightness(float)` 默认值，
+材质不再使用独立颜色查找表。`MaterialAsset` 声明 `BaseColor(float4)` 与 `Brightness(float)` 默认值，
 八个 `MaterialInstance` 覆盖颜色，Scene 通过 `MaterialRenderProxy::Update` 接收参数快照。
 A/B/C 使用背面剔除不透明材质，D 使用关闭剔除并写模板的不透明材质，E 使用背面剔除的透明材质。
-三份 Resource 共享加载的 shader，共准备六个 PSO：普通材质 Depth/Color、描边材质 Depth/Color/Outline、透明材质 Color。
+三份 MaterialAsset 共享加载的 shader，共准备六个 PSO：普通材质 Depth/Color、描边材质 Depth/Color/Outline、透明材质 Color。
 透明材质的 Color 程序/PSO 由 Transparent Processor 使用；程序名不等于 Pass 参与声明。
 应用持有 MaterialTagTable；Processor 通过预先登记的 ID 对筛选材质，再结合 BatchPassPolicy 决定参与。
 缺少或不匹配的标签会跳过；表身份不同则报错，避免将两个表的相同编号误当作相同语义。
 样例还先把绿色实例的 Brightness 同步为 0.5，再改为 1.0：日志先显示实例为 1、Proxy 仍为 0.5，
-显式 Update 后 Proxy 才变为 1。Frame 0 提交后执行 Scene::UpdateMaterial，Frame 1 的 `RunFrame(Scene&)` 自动同步，日志验证仅绿色材质关联的一个 Batch 重建，其余九个 Batch 的驻留状态索引不变，
+显式 Update 后 Proxy 才变为 1。Frame 0 提交后执行 Scene::UpdateMaterial，Frame 1 先显式同步当前 registrations，再设置管线输入并调用 `RunFrame()`；日志验证仅绿色材质关联的一个 Batch 重建，其余九个 Batch 的驻留状态索引不变，
 且该命令对应绑定池载荷的颜色常量 RGB 从 0.5 倍更新为 1.0 倍、alpha 不变。
-可调整参数覆盖观察颜色；调整 Tags / RenderState 需要在 Resource 发布和 PSO 创建之前进行。
+调整实例覆盖后重新同步 Proxy 即可观察颜色变化。运行时用 `StageMaterial` 提交 Tags 或 RenderState 的变化，样例在下一次场景提取前按版本重建对应的 PSO 和缓存命令。
 四个 Pass 按以下顺序执行；每个 Pass 仍自行决定采用或覆盖材质状态：
 
 1. **Depth**：只收不透明材质，沿用剔除和深度偏移，覆盖为 Less、深度测试/写入开启、模板关闭。
@@ -630,12 +659,12 @@ Mask、折射、透明排序、OIT、纹理绑定和静态 shader 变体尚未�
 
 | 文件 | 阅读重点 |
 |---|---|
-| [sample.h](../../examples/mesh_drawing_pipeline/sample.h) / [sample.cpp](../../examples/mesh_drawing_pipeline/sample.cpp) | 准备共享资源与场景，创建 Scheduler，连续 RunFrame，帧间更新材质并验证局部重建，WaitIdle 后保存图片 |
-| [material.h](../../modules/runtime/include/radray/runtime/material.h) / [material.cpp](../../modules/runtime/src/material.cpp) | shader/布局借用、材质性质、材质默认值、单层实例继承、类型不变的参数覆盖、Scene 拥有的参数快照 |
+| [sample.h](../../examples/mesh_drawing_pipeline/sample.h) / [sample.cpp](../../examples/mesh_drawing_pipeline/sample.cpp) | 准备共享资源与场景，创建 Scheduler，每帧设置管线输入并显式同步当前 registrations，再调用 RunFrame，帧间更新材质并验证局部重建，WaitIdle 后保存图片 |
+| [material.h](../../modules/runtime/include/radray/runtime/material.h) / [material.cpp](../../modules/runtime/src/material.cpp) | ShaderAsset 句柄、材质性质、材质默认值、单层实例继承、类型不变的参数覆盖、Scene 拥有的参数快照 |
 | [pipeline.h](../../examples/mesh_drawing_pipeline/pipeline.h) / [pipeline.cpp](../../examples/mesh_drawing_pipeline/pipeline.cpp) | Processor 筛选并复制命令颜色；MeshDrawingFramePipeline 继承 RenderGraphFramePipeline，实现 Pass 登记、帧数据提取、RDG 构图、存活 Pass 命令借用与提交/等待 |
 | [mesh_pass_processor.h](../../modules/runtime/include/radray/runtime/mesh_pass_processor.h) / [mesh_pass_processor.cpp](../../modules/runtime/src/mesh_pass_processor.cpp) | 单个 Batch 的 Processor 接口、显式传入的输出 Context、共享状态和返回 void 的构建 helper；单步 AddCommand 发布完整命令。缓存 Context 写入连续命令表与 Batch 槽位；动态 Context 自动追加当帧可见命令 |
 | [mesh_draw_command.h](../../modules/runtime/include/radray/runtime/mesh_draw_command.h) / [mesh_draw_command.cpp](../../modules/runtime/src/mesh_draw_command.cpp) | 64 字节 Batch 命令、VB/Payload 驻留池与自持有 PushConstants、Pass 提交参数与延迟实例流，可见命令指针与 SubmitMeshDrawCommands |
-| [gpu_support.h](../../examples/mesh_drawing_pipeline/gpu_support.h) / [gpu_support.cpp](../../examples/mesh_drawing_pipeline/gpu_support.cpp) | GpuResources 准备共享 Device 几何缓冲与待上传字节，GpuFrameResources 持有每槽缓冲、参数组与 fence；附件交给 RDG 瞬态池 |
+| [gpu_support.h](../../examples/mesh_drawing_pipeline/gpu_support.h) / [gpu_support.cpp](../../examples/mesh_drawing_pipeline/gpu_support.cpp) | GpuResources 持有 Device、AssetManager 和 PipelineLayoutRegistry，创建 PSO 时获取原生布局，并准备共享几何缓冲与待上传字节，GpuFrameResources 持有每槽缓冲、参数组与 fence；附件交给 RDG 瞬态池 |
 | [cube.hlsl](../../examples/mesh_drawing_pipeline/cube.hlsl) | VS 读取 80 字节 Pass UBO 和 64 字节实例矩阵；PS 读取 16 字节命令颜色，Transparent 使用颜色 alpha |
 
 本例直接组装 Batch、假定全部候选可见，用 Scene 的持久缓存和脏追踪更新命令，按 Pass 声明的状态/深度优先键稳定排序；
@@ -644,7 +673,7 @@ Mask、折射、透明排序、OIT、纹理绑定和静态 shader 变体尚未�
 材质职责与所有权见 [Runtime 材质核心](../architecture/runtime.md#材质核心)；本例同步的是 CPU 快照，没有稳定 GPU uniform buffer 绑定。
 `BatchPassPolicy` 仅属于样例，通过 Batch 句柄关联记录。
 候选收集不按 Pass 预先分组，Processor 内的条件才决定是否生成命令。
-`MeshDrawingFramePipeline::GetMeshPassRegistrations` 登记四个 Processor，Scheduler 在每次 `RunFrame(Scene&)` 的 Extract 前调用 `Scene::SyncCachedMeshDrawCommands`。
+`MeshDrawingFramePipeline::GetMeshPassRegistrations` 登记四个 Processor。调用方每帧 SetInput，并以当前 registrations 调用 `Scene::SyncCachedMeshDrawCommands`，随后 `RunFrame()`，返回后 ClearInput；Scheduler 不同步 Scene。
 Scene 为脏 Batch 创建缓存 Context 并显式传给 `AddMeshBatch`，Processor 完成 Pass 筛选后调用 runtime 的 `BuildMeshDrawCommands`，
 Debug 下重新检查借用的顶点输入与共享状态，复用 Scene 入库时的 Element 校验；Release 构建信任调用方提供合法输入。
 随后通过单步 `AddCommand` 输出 Batch 命令并记录 Pass 热表槽位。
@@ -655,40 +684,41 @@ Color/Transparent Processor 在 `AddMeshBatch` 中读取 Proxy 的 BaseColor/Bri
 经 runtime 构建 helper 复制为绑定池自持有的 16 字节 `MaterialConstants`；Outline Processor 写入固定金色，Depth 不写颜色常量。
 绑定池自持有颜色字节，源栈数据在构建后即可失效。
 `GpuResources::PrepareGeometry` 创建共享的 Device VB / IB 空壳并保存 CPU 字节，Scene 可在上传前引用这些合法缓冲。
-每个 `GpuFrameResources` 独立创建 Binding 1 的实例缓冲、Group 0 / Binding 0 的两份 Pass UBO、参数组、读回缓冲和 completion fence。
-初始化参数组时 Set 后调用 FlushWrites，后续不重写已绑定的描述符；颜色/深度附件及其 View 由基类每槽的 RDG 瞬态池拥有。
-`ExtractFrameData` 按候选 Primitive 顺序把五个 64 字节 `LocalToWorld` 矩阵及两份 Pass UBO 的 CPU 字节保存到当前槽 arena，
-UBO 按设备要求对齐并补零，LocalScale 分别为 1.0 / 1.12。此时不 Map GPU 缓冲，也不收集逐 Pass 命令。
+每个 GpuFrameResources 持有读回缓冲、Pass 参数布局和 completion fence。
+实例流与两份 Pass 常量通过 RDG 动态缓冲声明，Prepare 从本槽 DynamicBufferArena 分配最终切片，并通过 FrameSlot 获取绑定本帧切片的参数集。附件及 View 由每槽 RDG 瞬态池拥有。
+ExtractFrameData 校验当前帧输入，不构造完整实例或常量字节数组；LocalScale 分别为 1.0 / 1.12 的常量在 Prepare 中直接生成。
 `SetupGraph` 接收只读 Scene，本例使用已准备的共享几何资源声明上传、瞬态深度/颜色附件、四个 Raster Pass 与 Readback Copy。
 首帧共享几何经 RDG 的 Device Staging Copy 上传，并通过 MarkOutput 保活，终态为 Vertex / Index；后续帧沿用该状态。
-实例/常量缓冲上传只由消费者保活，图末恢复 HostWrite；读回缓冲终态为 HostRead。
+实例/常量来源只由消费者保活，直接填写映射切片，不录制额外 GPU Copy；上传页汇总只读用途，读回缓冲终态为 HostRead。
 
 Compile 先裁剪，再通过 `ExtractMeshPass` 调用 `PreparePassDrawCommands` 收集存活 Pass 的缓存命令只读指针，
 并把候选 Primitive 下标写入 `FirstInstance`，不访问材质参数。持久缓存的脏同步仍覆盖全部登记的 Processor。
-基类 Record 先稳定排序存活列表，再通过本槽命令缓冲执行图，按存活访问自动生成转换及同状态写屏障。
+基类 Prepare 固定并稳定排序存活列表；实例生成源收集各存活 Pass 的可见实例并集，将本帧 FirstInstance 改写为紧凑索引，
+只计算和写入一次每个可见实例的矩阵，不修改持久缓存命令。屏障在 Prepare 冻结，Record 通过本槽命令缓冲消费准备结果。
 `RecordPass` 只设置 viewport/scissor，将本槽 Pass 参数组和实例流通过 `MeshPassSubmitArgs` 交给列表的 `Submit(encoder, submitArgs)`，在帧内 Scene 借用有效期内直接解析缓存命令。
 Depth/Color/Transparent 共用普通缩放参数组，Outline 使用放大参数组；runtime 先绑定 PSO，再在首次绑定或切换 PSO 后重绑 Pass 参数组，
 最后完成几何、模板、命令参数和 DrawIndexed。相机、局部缩放或变换变化不需要重新调用 Processor，材质变化则重建关联命令的颜色副本。
 
-每帧最后由图记录颜色读回拷贝与收尾屏障，`SubmitFrame` signal 本槽 fence 后返回；复用槽时由 Pipeline.Wait 等待该值。
+每帧最后由图记录颜色读回拷贝与收尾屏障，`SubmitFrame` 向图的提交计划追加本槽 fence signal，成功提交后保存完成值；复用槽时由 Pipeline.Wait 等待该值。
 每槽上传缓冲、瞬态附件池和读回缓冲独立；颜色 CopySource、深度 DepthWrite 的真实物理终态保存在池内，复用时作为首次 barrier 的 Before。
 主循环只调用 RunFrame，结束时调用 WaitIdle，再从 `(frameCount - 1) % slotCount` 对应的读回缓冲保存图片。
 Scheduler 的析构同样等待全部在途槽并重置命令存储，随后才销毁 Pipeline 的每槽资源和瞬态池；外部共享资源和源 Scene 晚于 Scheduler 销毁。
 完整接口、裁剪与上传约束见 [RDG 与 RenderGraphFramePipeline](../architecture/runtime.md#rdg-与-rendergraphframepipeline)。
-样例 Processor 检查到材质句柄失效、未同步材质、标签表身份不一致、缺失 BatchPassPolicy 或 PSO、参数提取失败时均带诊断终止程序。
+样例 Processor 检查到材质句柄失效、未同步材质、标签表身份不一致、缺失 BatchPassPolicy、缺失已启用的 Pass 所需的 PSO 或参数提取失败时均带诊断终止程序。热替换失败时已暂停的材质跳过命令生成。
 runtime 构建 helper 的输入校验仅在 Debug 启用，Release 信任前置条件，不保证构建违约诊断；
 未绑定材质标签表或标签不匹配仍合法跳过该 Pass。具体构建契约见 [增量持久缓存](../architecture/runtime.md#增量持久缓存)。
 
 ### 准备 shader 与构建
 
 在已准备好 Debug/Release 依赖包的环境中执行。`RADRAY_BUILD_EXAMPLES` 默认 **ON**；开启时必须
-同时开启 `RADRAY_BUILD_RUNTIME`、`RADRAY_BUILD_RENDER` 和 `RADRAY_ENABLE_LIBPNG`（后者依赖 zlib）。
+同时开启 `RADRAY_BUILD_RUNTIME`、`RADRAY_BUILD_GPU_IMPL` 和 `RADRAY_ENABLE_LIBPNG`（后者依赖 zlib）。
 双后端需要 `RADRAY_ENABLE_D3D12=ON`、`RADRAY_ENABLE_VULKAN=ON`，Windows 默认均开启。
 样例只链接 `RadRay::runtime` 及其传递依赖，不需要运行时 shader compiler。
 
 先显式预编译 shader，再构建样例：
 
 ```powershell
+cmake --build --preset win-x64-debug --target radray_shader_compile radray_shader_reflect
 python -X utf8 examples/mesh_drawing_pipeline/compile_shaders.py
 cmake --preset win-x64-debug-clangcl -DRADRAY_BUILD_EXAMPLES=ON
 cmake --build --preset win-x64-debug-clangcl --target radray_mesh_drawing_sample --parallel 8
@@ -697,10 +727,12 @@ cmake --build --preset win-x64-release-clangcl --target radray_mesh_drawing_samp
 ```
 
 [预编译脚本](../../examples/mesh_drawing_pipeline/compile_shaders.py) 默认使用
-`SDKs/radray_dxc/extracted/bin/dxc.exe`，可用 `--dxc` 指定本地编译器，`--output-dir` 指定输出目录。
-生成 `cube.VSMain.dxil.bin`、`cube.PSMain.dxil.bin` 和对应的两个 `.spirv.bin`，默认位于
-`build/mesh_drawing_pipeline/shaders/`。DXIL 使用 SM 6.0；SPIR-V 使用 Vulkan 1.2 target 与 DX 布局。
-HLSL 修改后须手动重新执行脚本。脚本、构建和运行均不下载依赖，CMake 不自动编译 shader。
+`build/windows-x64-msvc/Debug/_build/Debug/` 的两个 CLI，可通过 `--tools-dir` 改写。
+先加载开发环境以提供 DXC/mimalloc 运行库；脚本显式完成编译、反射和完整产物替换，CMake 不自动执行。
+样例默认从 `cube.index.json` 加载 `cube.layout.bin` 与当前后端的独立 stage 字节码，不加载 DXC，按后端签名解析顶点 Location。
+使用 `--hot-reload --frames 3` 可运行内存编译路径。样例从 cube HLSL 生成两个版本，在第三帧开始时发布交换红蓝通道的像素 Shader，并按版本重建各材质的 PSO。最后一帧所有材质须追平已提交版本。使用双槽三帧时还会读回替换前后的图像，校验像素红蓝通道互换。该模式需要 DXC 运行库和源码树中的 shaderlib。
+
+布局 manifest 显式固定 Pass 的 GroupSlot/BindingId 和 MaterialPush 的 PushId，样例不再手写原生布局。
 
 ### 运行与核对
 
@@ -740,7 +772,7 @@ Depth 与 Color 之间仍保留跨组 `DepthWrite → DepthWrite` barrier；组�
 读回逐行去除 padding，日志打印实际 GPU row pitch；Vulkan 使用负 viewport 高度统一输出方向。
 
 指定后端失败时直接报错，不切换后端。退出码 `2` 表示参数或输出目录错误，`3` 表示 GPU/资源/shader
-准备失败，`4` 表示材质/场景初始化、帧间材质更新或增量校验失败，`6` 表示图片读回/写入失败；Pass 登记与帧 Extract/Record 检查到的违约带诊断终止程序，不返回退出码 `5`。可将 `--shader-dir`
+准备失败，`4` 表示材质/场景初始化、帧间材质更新或增量校验失败，`6` 表示图片读回/写入失败；Pass 登记与帧 Extract/Prepare/Record/Submit 检查到的违约带诊断终止程序，不返回退出码 `5`。可将 `--shader-dir`
 设为不存在的目录检查缺失 shader 提示，将 `--output` 指向已有目录检查路径错误；不会生成伪造图片。
 正常退出及帧外返回错误的路径在 GPU 完成后才读取或释放资源；帧执行中的致命错误直接终止，不承诺执行清理回调。
 
@@ -749,8 +781,8 @@ Depth 与 Color 之间仍保留跨组 `DepthWrite → DepthWrite` barrier；组�
 （Release 将 preset 改为 `win-x64-release-clangcl`）：
 
 ```powershell
-cmake --build --preset win-x64-debug-clangcl --target test_radray_runtime test_radray_render --parallel 8
+cmake --build --preset win-x64-debug-clangcl --target test_radray_runtime test_radray_gpu_impl --parallel 8
 $env:RADRAY_TEST_REQUIRED_BACKENDS = 'd3d12,vulkan'
-ctest --preset win-x64-debug-clangcl -R '^(Material|VertexInput|MeshDraw|SubmitMeshDraw|MeshPass|Scene|Frame|DeviceContext|RDG|RenderGraphFramePipeline)|StencilReference' --output-on-failure
+ctest --preset win-x64-debug-clangcl -R '^(AssetManagerTest|ShaderAsset|ShaderPublish|Material|VertexInput|MeshDraw|SubmitMeshDraw|MeshPass|Scene|Frame|DeviceContext|RDG|RenderGraphFramePipeline)|StencilReference' --output-on-failure
 Remove-Item Env:RADRAY_TEST_REQUIRED_BACKENDS
 ```

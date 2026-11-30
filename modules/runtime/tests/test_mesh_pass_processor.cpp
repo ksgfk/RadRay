@@ -23,8 +23,8 @@ public:
 class MeshPassProcessorTest : public testing::Test {
 protected:
     MeshPassProcessorTest() {
-        Input.Layouts.push_back({0, 12, render::VertexStepMode::Vertex});
-        Input.Attributes.push_back({0, 0, "POSITION", 0, render::VertexFormat::FLOAT32X3, 0});
+        Input.Layouts.push_back({0, 12, gpu::VertexStepMode::Vertex});
+        Input.Attributes.push_back({0, 0, "POSITION", 0, gpu::VertexFormat::FLOAT32X3});
         Input.Streams.push_back({&Vertices, 0, 48, 0});
         Batch.VertexInput = &Input;
         Batch.Elements.push_back(Element(0));
@@ -33,8 +33,8 @@ protected:
         return {.IndexBuffer = &Indices, .FirstIndex = firstIndex, .IndexCount = 3};
     }
     void AddInstanceLayout() {
-        Input.Layouts.push_back({1, 16, render::VertexStepMode::Instance});
-        Input.Attributes.push_back({1, 0, "INSTANCE", 0, render::VertexFormat::FLOAT32X4, 1});
+        Input.Layouts.push_back({1, 16, gpu::VertexStepMode::Instance});
+        Input.Attributes.push_back({1, 0, "INSTANCE", 0, gpu::VertexFormat::FLOAT32X4});
     }
     MeshBatchContext Context() const { return {Primitive, Batch}; }
     void Build(const MeshDrawCommandSharedState& state) {
@@ -43,8 +43,8 @@ protected:
     }
 
     FakePipeline Pipeline;
-    FakeBuffer Vertices{128, render::BufferUse::Vertex};
-    FakeBuffer Indices{128, render::BufferUse::Index};
+    FakeBuffer Vertices{128, gpu::BufferUse::Vertex};
+    FakeBuffer Indices{128, gpu::BufferUse::Index};
     VertexInput Input;
     PrimitiveSceneInfo Primitive;
     MeshBatch Batch;
@@ -271,7 +271,7 @@ TEST_F(MeshPassProcessorTest, SingleHighBitElementNeedsNoExtraElements) {
 }
 
 TEST_F(MeshPassProcessorTest, BatchBindsSharedStateOnceAndDrawsSelectedIndexBuffers) {
-    FakeBuffer otherIndices{128, render::BufferUse::Index};
+    FakeBuffer otherIndices{128, gpu::BufferUse::Index};
     Batch.Elements.push_back({.IndexBuffer = &otherIndices, .FirstIndex = 3, .IndexCount = 6, .VertexOffset = -2});
     Batch.Elements.push_back(Element(9));
     const array<byte, 4> bytes{};
@@ -312,10 +312,10 @@ TEST_F(MeshPassProcessorTest, All32ElementsDrawFromOneDynamicCommand) {
 }
 
 TEST_F(MeshPassProcessorTest, BuildStoresAllStreamsInOneSortedGroup) {
-    Input.Layouts.push_back({1, 16, render::VertexStepMode::Vertex});
-    Input.Layouts.push_back({2, 16, render::VertexStepMode::Vertex});
-    Input.Attributes.push_back({1, 0, "TEXCOORD", 0, render::VertexFormat::FLOAT32X4, 1});
-    Input.Attributes.push_back({2, 0, "COLOR", 0, render::VertexFormat::FLOAT32X4, 2});
+    Input.Layouts.push_back({1, 16, gpu::VertexStepMode::Vertex});
+    Input.Layouts.push_back({2, 16, gpu::VertexStepMode::Vertex});
+    Input.Attributes.push_back({1, 0, "TEXCOORD", 0, gpu::VertexFormat::FLOAT32X4});
+    Input.Attributes.push_back({2, 0, "COLOR", 0, gpu::VertexFormat::FLOAT32X4});
     Input.Streams = {{&Vertices, 64, 32, 2}, {&Vertices, 0, 32, 0}, {&Vertices, 32, 32, 1}};
     Build({.Pipeline = &Pipeline});
     ASSERT_EQ(Output.Commands.size(), 1u);
@@ -389,9 +389,9 @@ TEST_F(MeshPassProcessorTest, MergingRejectsStripMisalignmentDifferentInstancesA
         Visible.clear();
         Output.Clear();
     };
-    Batch.Topology = render::PrimitiveTopology::TriangleStrip;
+    Batch.Topology = gpu::PrimitiveTopology::TriangleStrip;
     verifySeparate();
-    Batch.Topology = render::PrimitiveTopology::TriangleList;
+    Batch.Topology = gpu::PrimitiveTopology::TriangleList;
     Batch.Elements[0].IndexCount = Batch.Elements[1].FirstIndex = 2;
     verifySeparate();
     Batch.Elements[0] = Element(0);
@@ -407,7 +407,7 @@ TEST_F(MeshPassProcessorTest, MergingRejectsStripMisalignmentDifferentInstancesA
 }
 
 TEST_F(MeshPassProcessorTest, MergingSupportsPointAndLineListsAndHighestAdjacentBits) {
-    for (const auto topology : {render::PrimitiveTopology::PointList, render::PrimitiveTopology::LineList}) {
+    for (const auto topology : {gpu::PrimitiveTopology::PointList, gpu::PrimitiveTopology::LineList}) {
         Batch.Topology = topology;
         Batch.Elements.clear();
         for (uint32_t i = 0; i < 32; ++i) Batch.Elements.emplace_back();
@@ -427,7 +427,7 @@ TEST_F(MeshPassProcessorTest, MergingSupportsPointAndLineListsAndHighestAdjacent
 
 TEST_F(MeshPassProcessorTest, CumulativeMergeCountCannotOverflowEvenWhenEachPairFits) {
     Indices.Desc.Size = uint64_t{1} << 36;
-    Batch.Topology = render::PrimitiveTopology::PointList;
+    Batch.Topology = gpu::PrimitiveTopology::PointList;
     Batch.Elements[0].IndexCount = 0x60000000;
     Batch.Elements.push_back(Element(0x60000000));
     Batch.Elements[1].IndexCount = 0x60000000;
@@ -457,18 +457,53 @@ TEST_F(MeshPassProcessorTest, FirstSelectedDrawBindsIndexBufferEvenWhenPrimaryIs
 
 TEST_F(MeshPassProcessorTest, DefaultStateKeysClusterEqualBindingsAndKeepBucketsBounded) {
     Vertices.Desc.Size = 1 << 20;
+    uint32_t expectedPipelineBits = 0u;
     for (uint32_t i = 0; i < 4100; ++i) {
         Input.Streams[0].Offset = i * 16;
         Build({.Pipeline = &Pipeline});
         const auto state = static_cast<uint32_t>(Visible.back().SortKey >> 32);
-        EXPECT_EQ(state >> 24, 1u);
-        EXPECT_EQ((state >> 12) & 4095, 0u);
-        EXPECT_NE(state & 4095, 0u);
+        if (i == 0) {
+            expectedPipelineBits = state & 0xfff80000u;
+            EXPECT_EQ(state >> 28, 0u);
+            EXPECT_NE((state >> 19) & 0x1ffu, 0u);
+        } else {
+            EXPECT_EQ(state & 0xfff80000u, expectedPipelineBits);
+        }
+        EXPECT_EQ((state >> 10) & 0x1ffu, 0u);
+        EXPECT_NE((state >> 2) & 0xffu, 0u);
+        EXPECT_EQ(state & 0x3u, 0u);
     }
     const auto key = Visible.back().SortKey;
     Build({.Pipeline = &Pipeline});
     EXPECT_EQ(Visible.back().SortKey, key);
     EXPECT_EQ(Output.Commands.back().VertexBuffersIndex, Output.Commands[4099].VertexBuffersIndex);
+}
+
+TEST_F(MeshPassProcessorTest, DynamicNonIndexedVertexOutOfBoundsIsDetected) {
+    // 顶点流仅容纳 3 个顶点（36 B，stride 12），FirstIndex=1, IndexCount=3 需要 4 个顶点。
+    Input.Streams[0].Size = 36;
+    Batch.Elements.clear();
+    Batch.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 1, .IndexCount = 3});
+    EXPECT_FALSE(ValidateMeshBatchElements(Batch, false));
+    EXPECT_FALSE(ValidateMeshBatchElements(Batch, true));
+#if RADRAY_IS_DEBUG
+    EXPECT_DEATH(Build({.Pipeline = &Pipeline}), "");
+#endif
+    // 缩小到 2 个顶点（FirstIndex=1, IndexCount=2 -> 3 <= 3）后合法。
+    Batch.Elements[0].IndexCount = 2;
+    EXPECT_TRUE(ValidateMeshBatchElements(Batch, false));
+    Build({.Pipeline = &Pipeline});
+    ASSERT_EQ(Output.Commands.size(), 1u);
+    EXPECT_EQ(Output.Commands[0].IndexBuffer.Target, nullptr);
+    EXPECT_EQ(Output.Commands[0].IndexBuffer.Offset, 0u);
+    EXPECT_EQ(Output.Commands[0].IndexBuffer.Stride, 0u);
+    Output.FinalizeVisibleCommands();
+    test::RecordingEncoder encoder;
+    ASSERT_TRUE(SubmitMeshDrawCommands(encoder, Visible));
+    EXPECT_TRUE(encoder.IndexBuffers.empty());
+    ASSERT_EQ(encoder.NonIndexedDraws.size(), 1u);
+    EXPECT_EQ(encoder.NonIndexedDraws[0].VertexCount, 2u);
+    EXPECT_EQ(encoder.NonIndexedDraws[0].FirstVertex, 1u);
 }
 
 }  // 匿名命名空间

@@ -2,9 +2,16 @@
 
 // 帧循环与所有权契约见 docs/architecture/runtime.md。
 
+#include <memory_resource>
+
+#include <radray/nullable.h>
+#include <radray/types.h>
 #include <radray/runtime/frame_pipeline.h>
 
 namespace radray {
+
+class DeviceContext;
+class FrameSlot;
 
 class FrameScheduler final {
 public:
@@ -17,24 +24,24 @@ public:
 
     // 进入时即接管 pipeline；槽数必须为正数，创建后保持不变。
     // DeviceContext 必须晚于本调度器销毁。
-    static Nullable<unique_ptr<FrameScheduler>> Create(DeviceContext& device, unique_ptr<FramePipeline> pipeline, uint32_t slotCount = 2);
+    // 可选 memoryUpstream 被各槽线性存储和临时 pool 借用，必须晚于调度器销毁；空值使用槽内 RadRay 堆适配器。
+    static Nullable<unique_ptr<FrameScheduler>> Create(DeviceContext& device, unique_ptr<FramePipeline> pipeline, uint32_t slotCount = 2, Nullable<std::pmr::memory_resource*> memoryUpstream = nullptr);
 
     uint32_t GetSlotCount() const noexcept;
 
-    // 在场景更新和上传准备之前，等待并回收下一槽。
+    // 在内容更新和上传准备之前，等待并回收下一槽。
     // 重复调用保留全部准备结果，直到 RunFrame 或 WaitIdle。
     FrameSlot& BeginFrame() noexcept;
-    // 准备、Extract 和 Record 阶段之外返回空值。
+    // 返回已开始的槽。提交成功后清空；设备丢失时保留到 WaitIdle。
     Nullable<FrameSlot*> GetCurrentSlot() noexcept;
 
-    // 仅允许串行调用；返回表示 Record 完成，不保证 GPU 完成；帧错误不可恢复。
-    // RunFrame 期间源 Scene 必须存活，且外部不得修改；返回时结束借用。
+    // 仅允许串行调用；返回表示 Submit 完成，不保证 GPU 完成；帧错误不可恢复。
+    // RunFrame 期间管线的外部输入必须存活且只读；返回时结束借用。
     // 被引用的 GPU 资源须存活到命令分配器重置，其生命周期独立于 CPU 命令数据。
-    // 可写重载在 Extract 之前同步脏网格命令。
-    void RunFrame(Scene& source) noexcept;
-    void RunFrame(const Scene& source) noexcept;
+    bool RunFrame() noexcept;
 
-    // 等待所有已接收帧完成，再清空命令录制、CPU 数据与 arena 对象。
+    // 等待所有已接收帧完成，再清空命令录制、CPU 数据与槽内对象。
+    // 全部命令存储先重置，再按帧从旧到新清理槽；未提交的当前槽最后清理。
     // 不改变下一槽索引；重复调用不会再次等待已完成的帧。
     void WaitIdle() noexcept;
 
@@ -42,7 +49,6 @@ private:
     FrameScheduler(unique_ptr<FramePipeline> pipeline, vector<unique_ptr<FrameSlot>> slots) noexcept;
 
     void WaitSlot(FrameSlot& slot) noexcept;
-    void RunFrameImpl(const Scene& source, Nullable<Scene*> mutableSource) noexcept;
 
     // 析构时等待并清理全部槽；须先释放各槽的命令录制，再销毁流水线资源。
     unique_ptr<FramePipeline> _pipeline;
@@ -50,6 +56,8 @@ private:
     uint64_t _nextFrameId{0};
     uint32_t _currentSlotIndex{0};
     bool _slotBegun{false};
+    bool _running{false};
+    bool _transitioning{false};
 };
 
 }  // namespace radray

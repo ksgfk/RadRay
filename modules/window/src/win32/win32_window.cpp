@@ -1,5 +1,6 @@
 #include <radray/window/win32/win32_window.h>
 
+#include <radray/basic_math.h>
 #include <radray/platform/win32_headers.h>
 #include <radray/text_encoding.h>
 #include <radray/logger.h>
@@ -1527,6 +1528,14 @@ bool Win32Window::SetImePosition(Eigen::Vector2i position, int lineHeight, bool 
     }
     ::ImmReleaseContext(_hwnd, context);
     return true;
+}
+
+NativeWindowType Win32Window::GetType() const noexcept {
+    return NativeWindowType::Win32HWND;
+}
+
+NativeDesktopCapabilities Win32Window::GetDesktopCapabilities() const noexcept {
+    return {true, true, true, true, true, true};
 }
 
 }  // namespace radray

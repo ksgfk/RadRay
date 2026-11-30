@@ -2,33 +2,43 @@
 
 // 材质所有权与 UE 对照见 docs/architecture/runtime.md。
 
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <variant>
 
+#include <radray/shader/shader_layout.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
-#include <radray/render/rhi.h>
+#include <radray/gpu/types.h>
 #include <radray/runtime/material_tag.h>
+#include <radray/runtime/vertex_input.h>
+#include <radray/runtime/asset_handle.h>
+#include <radray/runtime/asset_manager.h>
+#include <radray/runtime/material_parameter_binding_map.h>
 
 namespace radray {
+class MaterialAsset;
+class ShaderAsset;
 
 // 材质默认状态；每个 Pass 显式选择沿用或覆盖哪些字段。
 // 附件格式、采样与几何拓扑由 Pass 提供。
-struct MaterialRenderState {
-    render::CullMode Cull{render::CullMode::Back};
-    std::optional<render::BlendState> Blend;
-    render::ColorWrites ColorWriteMask{render::ColorWrite::All};
+class MaterialRenderState {
+public:
+    gpu::CullMode Cull{gpu::CullMode::Back};
+    std::optional<gpu::BlendState> Blend;
+    gpu::ColorWrites ColorWriteMask{gpu::ColorWrite::All};
 
-    render::CompareFunction DepthCompare{render::CompareFunction::LessEqual};
-    render::DepthBiasState DepthBias{};
-    std::optional<render::StencilState> Stencil;
+    gpu::CompareFunction DepthCompare{gpu::CompareFunction::LessEqual};
+    gpu::DepthBiasState DepthBias{};
+    std::optional<gpu::StencilState> Stencil;
 
     // 字节大小的字段集中放在自然对齐的状态字段之后。
     bool DepthTestEnable{true};
     bool DepthWriteEnable{true};
     uint8_t StencilReference{0};
+    friend bool operator==(const MaterialRenderState&, const MaterialRenderState&) = default;
 };
 
 struct MaterialProperties {
@@ -36,84 +46,110 @@ struct MaterialProperties {
     MaterialRenderState RenderState;
 };
 
-// 借用 RHI 对象，拥有入口名称字符串；空 PS 表示仅顶点阶段的程序。
-struct MaterialShaderProgram {
-    string Name;
-    Nullable<render::PipelineLayout*> Layout{nullptr};
-    Nullable<render::Shader*> VertexShader{nullptr};
-    string VertexEntry;
-    Nullable<render::Shader*> PixelShader{nullptr};
-    string PixelEntry;
-};
-
-// 使用前完成准备；被引用期间保持地址稳定、内容不变。
-// 程序名称必须唯一；列表表达可用 shader，不决定 Pass 参与或持有 PSO。
-class MaterialResource {
+class MaterialShaderProgram {
 public:
-    MaterialProperties Properties;
-    vector<MaterialShaderProgram> Programs;
-
-    // 准备阶段解析名称；Programs 不变时索引保持有效。
-    std::optional<size_t> FindProgram(std::string_view name) const noexcept;
-    Nullable<const MaterialShaderProgram*> GetProgram(size_t index) const noexcept;
+    string Name;
+    AssetHandle<ShaderAsset> Shader;
+    uint32_t VariantIndex{0};
+    string VertexEntry;
+    string PixelEntry;
+    friend bool operator==(const MaterialShaderProgram&, const MaterialShaderProgram&) = default;
 };
 
-// 资源参数借用 RHI 对象；空指针表示尚未赋值。
-using MaterialParameterValue = std::variant<float, array<float, 4>, Nullable<render::TextureView*>, Nullable<render::Sampler*>>;
+// array<float, 16> 在 CPU 侧统一按列主序（Column-Major，m[column * 4 + row]，与 Eigen::Matrix4f::data() 一致）存储；
+// 写入常量块时按着色器反射的 RowMajor 自动适配行列主序。
+using MaterialParameterValue = std::variant<
+    float, int32_t, uint32_t,
+    array<float, 2>, array<float, 3>, array<float, 4>,
+    array<int32_t, 4>, array<uint32_t, 4>,
+    array<float, 16>,
+    Nullable<gpu::TextureView*>,
+    Nullable<gpu::Sampler*>>;
 
 struct MaterialParameter {
     string Name;
     MaterialParameterValue DefaultValue;
 };
 
-// 参数名称、类型、顺序与默认值在创建后保持不变。
-// 借用 Resource；它必须晚于本定义及由其生成的所有 Proxy 销毁。
-// 有 MaterialInstance 借用本定义时，不得搬移、替换或销毁它。
-class Material {
-public:
-    // 拒绝空名称和重名；不编译 shader，不校验调用方的 shader 参数 ABI。
-    static std::optional<Material> Create(const MaterialResource& resource, std::span<const MaterialParameter> parameters);
-    const MaterialResource& GetResource() const noexcept;
-    std::span<const MaterialParameter> GetParameters() const noexcept;
-    // 索引属于本定义的声明顺序，不能跨 Material 假设其含义一致。
-    std::optional<size_t> FindParameter(std::string_view name) const noexcept;
-    Nullable<const MaterialParameterValue*> GetDefaultParameter(size_t index) const noexcept;
-
-private:
-    Material(const MaterialResource& resource, std::span<const MaterialParameter> parameters);
-    const MaterialResource* _resource;
-    vector<MaterialParameter> _parameters;
+struct MaterialFamilyParameters {
+    AssetHandle<ShaderAsset> Shader;
+    string ConstantBlockName;
+    vector<string> Parameters;
 };
 
-// 借用一份地址稳定、内容不变的 Material；不支持父实例链或静态 shader 变体。
-class MaterialInstance {
+struct MaterialAssetDesc {
+    MaterialProperties Properties;
+    vector<MaterialShaderProgram> Programs;
+    vector<MaterialParameter> Parameters;
+    vector<MaterialFamilyParameters> Families;
+};
+
+AssetRef<MaterialAsset> CreateMaterial(AssetManager& assets, const MaterialAssetDesc& desc, AssetId id = {});
+
+bool StageMaterial(AssetTransaction& tx, AssetHandle<MaterialAsset> target, const MaterialAssetDesc& desc);
+bool StageMaterial(AssetTransaction& tx, const AssetRef<MaterialAsset>& target, const MaterialAssetDesc& desc);
+
+class MaterialAsset final {
 public:
-    explicit MaterialInstance(const Material& material);
-    const Material& GetMaterial() const noexcept;
-    Nullable<const MaterialParameterValue*> GetParameter(size_t index) const noexcept;
-    // 拒绝未知索引或类型改变；失败时保留现有覆盖。
-    bool SetParameter(size_t index, MaterialParameterValue value);
-    bool ResetParameter(size_t index) noexcept;
+    MaterialAsset(MaterialAsset&&) noexcept = default;
+    MaterialAsset& operator=(MaterialAsset&&) noexcept = default;
+    MaterialAsset(const MaterialAsset&) = delete;
+    MaterialAsset& operator=(const MaterialAsset&) = delete;
+    AssetReloadDecision ClassifyReload(const MaterialAsset& candidate) const;
+    const MaterialProperties& GetProperties() const noexcept;
+    std::span<const MaterialShaderProgram> GetPrograms() const noexcept;
+    std::optional<size_t> FindProgram(std::string_view name) const noexcept;
+    Nullable<const MaterialShaderProgram*> GetProgram(size_t index) const noexcept;
+    std::span<const MaterialParameter> GetParameters() const noexcept;
+    std::optional<size_t> FindParameter(std::string_view name) const noexcept;
+    Nullable<const MaterialParameterValue*> GetDefaultParameter(size_t index) const noexcept;
+    Nullable<const MaterialParameterBindingMap*> GetBindingMap(AssetHandle<ShaderAsset> shader) const noexcept;
 
 private:
-    const Material* _material;
+    friend AssetRef<MaterialAsset> CreateMaterial(AssetManager&, const MaterialAssetDesc&, AssetId);
+    friend bool StageMaterial(AssetTransaction&, AssetHandle<MaterialAsset>, const MaterialAssetDesc&);
+    friend bool StageMaterial(AssetTransaction&, const AssetRef<MaterialAsset>&, const MaterialAssetDesc&);
+    MaterialAsset() = default;
+    template <typename Target>
+    static bool Stage(AssetTransaction& tx, const Target& target, AssetHandle<MaterialAsset> self, const MaterialAssetDesc& desc);
+    template <typename Resolve>
+    static std::optional<MaterialAsset> Create(Resolve&& resolve, const MaterialAssetDesc& desc, AssetHandle<MaterialAsset> self);
+    struct FamilyBinding {
+        AssetHandle<ShaderAsset> Shader;
+        MaterialParameterBindingMap Map;
+    };
+    MaterialProperties _properties;
+    vector<MaterialShaderProgram> _programs;
+    vector<MaterialParameter> _parameters;
+    vector<FamilyBinding> _bindings;
+};
+
+class MaterialInstance {
+public:
+    explicit MaterialInstance(AssetHandle<MaterialAsset> material) noexcept;
+    AssetHandle<MaterialAsset> GetMaterial() const noexcept;
+    Nullable<const MaterialParameterValue*> GetParameter(const AssetManager& assets, size_t index) const noexcept;
+    bool SetParameter(const AssetManager& assets, size_t index, MaterialParameterValue value);
+    bool ResetParameter(const AssetManager& assets, size_t index) noexcept;
+
+private:
+    AssetHandle<MaterialAsset> _material;
     vector<std::optional<MaterialParameterValue>> _overrides;
 };
 
-// Scene 拥有的渲染快照，不保留用户侧 Material / MaterialInstance 引用。
-// RHI 资源和 MaterialResource 仍为借用；调用方须串行组织 Update/Get。
 class MaterialRenderProxy {
 public:
-    // 显式同步：后续实例编辑只有再次 Update 才能进入本快照。
-    void Update(const Material& material);
-    void Update(const MaterialInstance& instance);
-    Nullable<const MaterialResource*> GetResource() const noexcept;
-    // 返回的引用不能跨 Update、Proxy 搬移或所属 SparseSet 记录搬移保存。
+    // Explicit snapshots. Failure leaves the previous snapshot unchanged.
+    bool Update(const AssetManager& assets, AssetHandle<MaterialAsset> material);
+    bool Update(const AssetManager& assets, const MaterialInstance& instance);
+    AssetHandle<MaterialAsset> GetMaterial() const noexcept;
     Nullable<const MaterialParameterValue*> GetParameter(size_t index) const noexcept;
 
 private:
-    Nullable<const MaterialResource*> _resource{nullptr};
+    AssetHandle<MaterialAsset> _material;
     vector<MaterialParameterValue> _parameters;
 };
+
+bool PrepareMaterialVertexInput(const shader::ShaderVariantTargetInterfaceDesc& interface, const VertexInput& meshInput, ResolvedVertexInputState& output);
 
 }  // namespace radray

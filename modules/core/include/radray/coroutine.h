@@ -6,6 +6,7 @@
 // instead of depending on exec::task / stdexec::* directly. That keeps the
 // stdexec dependency behind a small facade.
 
+#include <cstddef>
 #include <concepts>
 #include <coroutine>
 #include <limits>
@@ -41,6 +42,9 @@ struct ManualCoroutineRecord {
     /// Set false while an external operation must finish before the coroutine can unwind.
     /// Cancellation still marks the record; its owner must resume it after that operation.
     bool ResumeOnCancel{true};
+
+    /// A record type may wrap the synchronous resume in its owner's callback scope.
+    void ResumeContinuation(std::coroutine_handle<> continuation) noexcept;
 };
 
 template <class TRecord>
@@ -106,18 +110,21 @@ public:
     /// Predicate must not mutate this scheduler. Freeze ready identities before resuming
     /// any continuation; new records wait for a later dispatch. Survivors are erased.
     template <class TPredicate>
-    void DispatchReady(TPredicate&& ready, uint64_t boundary = std::numeric_limits<uint64_t>::max()) {
+    size_t DispatchReady(TPredicate&& ready, uint64_t boundary = std::numeric_limits<uint64_t>::max()) {
         vector<std::pair<TRecord*, uint64_t>> batch;
         for (const auto& entry : _records) {
             auto* record = &entry->Record;
             if (record->Stop.stop_requested()) record->Canceled = true;
             if (record->Sequence < boundary && ready(*record)) batch.emplace_back(record, record->Sequence);
         }
+        size_t dispatched = 0;
         for (auto [record, sequence] : batch) {
             if (!IsAlive(record, sequence)) continue;
+            ++dispatched;
             ResumeRecord(record);
             if (IsAlive(record, sequence)) Erase(record);
         }
+        return dispatched;
     }
 
     TRecord* At(size_t index) noexcept {
@@ -151,7 +158,7 @@ public:
         std::coroutine_handle<> continuation = record->Continuation;
         record->Continuation = {};
         if (continuation) {
-            continuation.resume();
+            record->ResumeContinuation(continuation);
         }
     }
 
@@ -212,38 +219,23 @@ public:
     TaskScope& operator=(const TaskScope&) = delete;
     TaskScope& operator=(TaskScope&&) = delete;
 
-    ~TaskScope() noexcept {
-        RequestStop();
-        WaitUntilEmpty();
-    }
+    ~TaskScope() noexcept;
 
-    void Spawn(task<void> t) {
-        _scope.spawn(std::move(t));
-    }
+    void Spawn(task<void> t);
 
-    bool RequestStop() noexcept {
-        return _scope.request_stop();
-    }
+    bool RequestStop() noexcept;
 
-    task<void> Join() {
-        co_await _scope.on_empty();
-    }
+    task<void> Join();
 
-    void WaitUntilEmpty() noexcept {
-        (void)stdexec::sync_wait(_scope.on_empty());
-    }
+    void WaitUntilEmpty() noexcept;
 
-    stop_token GetStopToken() const noexcept {
-        return _scope.get_stop_token();
-    }
+    stop_token GetStopToken() const noexcept;
 
 private:
     exec::async_scope _scope;
 };
 
-inline task<stop_token> CurrentStopToken() {
-    co_return co_await stdexec::get_stop_token();
-}
+task<stop_token> CurrentStopToken();
 
 /// 从协程 promise 的 env 里取 stop token。
 ///
@@ -266,9 +258,7 @@ stop_token GetCoroutineStopToken(std::coroutine_handle<Promise> handle) noexcept
     }
 }
 
-inline task<void> StopCurrentTask() {
-    co_await stdexec::just_stopped();
-}
+task<void> StopCurrentTask();
 
 template <class T>
 task<std::optional<T>> AwaitWithStopToken(task<T> t, stop_token stop) {

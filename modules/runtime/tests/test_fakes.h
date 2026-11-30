@@ -1,44 +1,119 @@
 #pragma once
 
+#include <cstddef>
+#include <span>
+#include <utility>
 #include <functional>
+#include <limits>
 #include <string_view>
 
+#include <radray/nullable.h>
+#include <radray/runtime/frame_pipeline.h>
+#include <radray/runtime/frame_slot.h>
+#include <radray/runtime/mesh_pass_processor.h>
+#include <radray/viewport.h>
 #include <radray/types.h>
-#include <radray/render/rhi.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/external_resource.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 
 // runtime 所用 RHI 对象的 CPU 替身；各替身仅记录测试观察的数据。
 namespace radray::test {
 
-class FakeBuffer : public render::Buffer {
+class FakeBuffer : public gpu::Buffer {
 public:
-    FakeBuffer(uint64_t size, render::BufferUses usage) noexcept : Desc{.Size = size, .Usage = usage} {}
+    FakeBuffer(uint64_t size, gpu::BufferUses usage) noexcept : Desc{.Size = size, .Usage = usage} {}
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
     void SetDebugName(std::string_view) noexcept override {}
-    void* Map(uint64_t, uint64_t) noexcept override { return nullptr; }
-    void Unmap() noexcept override {}
-    void FlushMappedRange(render::BufferRange) noexcept override {}
-    void InvalidateMappedRange(render::BufferRange) noexcept override {}
-    render::BufferDescriptor GetDesc() const noexcept override { return Desc; }
-    render::Device* GetDevice() const noexcept override { return nullptr; }
+    gpu::BufferMemoryProperties GetMemoryProperties() const noexcept override;
+    Nullable<void*> GetMappedData() noexcept override { return nullptr; }
+    bool FlushMappedRange(gpu::BufferRange) noexcept override { return false; }
+    bool InvalidateMappedRange(gpu::BufferRange) noexcept override { return false; }
+    gpu::BufferDescriptor GetDesc() const noexcept override { return Desc; }
 
-    render::BufferDescriptor Desc;
+    gpu::BufferDescriptor Desc;
 };
 
-class FakePipeline final : public render::GraphicsPipelineState {
+class FakePipelineLayout final : public gpu::PipelineLayout {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
     void SetDebugName(std::string_view) noexcept override {}
+    gpu::PipelineLayoutDescriptor GetDesc() const noexcept override { return {}; }
 };
 
-class FakeParameterSet final : public render::ShaderParameterSet {
+class FakePipeline final : public gpu::GraphicsPipelineState {
+public:
+    explicit FakePipeline(Nullable<gpu::PipelineLayout*> layout = nullptr) noexcept : Layout(layout) {}
+    bool IsValid() const noexcept override { return true; }
+    void Destroy() noexcept override {}
+    void SetDebugName(std::string_view) noexcept override {}
+    Nullable<gpu::PipelineLayout*> GetLayout() const noexcept override { return Layout; }
+
+    Nullable<gpu::PipelineLayout*> Layout{nullptr};
+};
+
+class FakeMappedBuffer final : public FakeBuffer {
+public:
+    FakeMappedBuffer(gpu::Device& device, const gpu::BufferDescriptor& desc, std::function<void(gpu::BufferRange)>& onFlush, std::function<void(gpu::BufferRange)>& onInvalidate)
+        : FakeBuffer(desc.Size, desc.Usage), Bytes(static_cast<size_t>(desc.Size)), _device(device), _onFlush(onFlush), _onInvalidate(onInvalidate) { Desc = desc; }
+    Nullable<void*> GetMappedData() noexcept override { return Desc.Memory == gpu::MemoryType::DeviceLocal ? nullptr : Bytes.data(); }
+    bool FlushMappedRange(gpu::BufferRange range) noexcept override {
+        if (_onFlush) _onFlush(range);
+        return !_device.IsDeviceLost();
+    }
+    bool InvalidateMappedRange(gpu::BufferRange range) noexcept override {
+        if (_onInvalidate) _onInvalidate(range);
+        return !_device.IsDeviceLost();
+    }
+    vector<byte> Bytes;
+
+private:
+    gpu::Device& _device;
+    std::function<void(gpu::BufferRange)>& _onFlush;
+    std::function<void(gpu::BufferRange)>& _onInvalidate;
+};
+
+class FakeTexture final : public gpu::Texture {
+public:
+    FakeTexture(gpu::TextureDescriptor desc, std::function<void()>& onDestroy) noexcept
+        : Desc(desc), _onDestroy(onDestroy) {}
+    ~FakeTexture() noexcept override {
+        if (_onDestroy) _onDestroy();
+    }
+    bool IsValid() const noexcept override { return true; }
+    void Destroy() noexcept override {}
+    void SetDebugName(std::string_view) noexcept override {}
+    gpu::TextureDescriptor GetDesc() const noexcept override { return Desc; }
+    gpu::TextureDescriptor Desc;
+
+private:
+    std::function<void()>& _onDestroy;
+};
+
+class FakeTextureView final : public gpu::TextureView {
+public:
+    FakeTextureView(gpu::TextureViewDescriptor desc, std::function<void()>& onDestroy) noexcept : Desc(desc), _onDestroy(onDestroy) {}
+    ~FakeTextureView() noexcept override {
+        if (_onDestroy) _onDestroy();
+    }
+    bool IsValid() const noexcept override { return true; }
+    void Destroy() noexcept override {}
+    void SetDebugName(std::string_view) noexcept override {}
+    gpu::TextureViewDescriptor GetDesc() const noexcept override { return Desc; }
+    gpu::TextureViewDescriptor Desc;
+
+private:
+    std::function<void()>& _onDestroy;
+};
+
+class FakeParameterSet final : public gpu::ShaderParameterSet {
 public:
     bool IsValid() const noexcept override { return Valid; }
     void Destroy() noexcept override {}
-    bool Set(uint32_t, uint32_t, render::ShaderParameterValue) noexcept override { return true; }
+    bool Set(uint32_t, uint32_t, gpu::ShaderParameterValue) noexcept override { return true; }
     bool FlushWrites() noexcept override { return true; }
     void ResetBindingsForReuse() noexcept override {}
 
@@ -47,63 +122,83 @@ public:
 
 struct RecordedParameterBind {
     uint32_t Group;
-    render::ShaderParameterSet* Set;
-    vector<render::ShaderParameterDynamicOffset> DynamicOffsets;
+    gpu::ShaderParameterSet* Set;
+    vector<gpu::ShaderParameterDynamicOffset> DynamicOffsets;
 };
 
-class RecordingEncoder final : public render::GraphicsCommandEncoder {
+struct RecordedIndirectDraw {
+    gpu::Buffer* Buffer{nullptr};
+    uint64_t Offset{0};
+    uint32_t Count{0};
+};
+
+class RecordingEncoder final : public gpu::GraphicsCommandEncoder {
 public:
     bool IsValid() const noexcept override { return Valid; }
     void Destroy() noexcept override {}
-    render::CommandBuffer* GetCommandBuffer() const noexcept override { return nullptr; }
+    gpu::CommandBuffer* GetCommandBuffer() const noexcept override { return nullptr; }
     void SetViewport(Viewport) noexcept override {}
     void SetScissor(Rect) noexcept override {}
     void SetStencilReference(uint8_t value) noexcept override {
         Order.emplace_back("stencil");
         Stencils.push_back(value);
     }
-    void BindGraphicsPipelineState(render::GraphicsPipelineState* value) noexcept override {
+    void BindGraphicsPipelineState(gpu::GraphicsPipelineState* value) noexcept override {
         Order.emplace_back("pipeline");
         Pipelines.push_back(value);
     }
-    void BindVertexBuffers(std::span<const render::VertexBufferBinding> values) noexcept override {
+    void BindVertexBuffers(std::span<const gpu::VertexBufferBinding> values) noexcept override {
         Order.emplace_back("vertex");
         VertexCalls.emplace_back(values.begin(), values.end());
     }
-    void BindIndexBuffer(render::IndexBufferView value) noexcept override {
+    void BindIndexBuffer(gpu::IndexBufferView value) noexcept override {
         Order.emplace_back("index");
         IndexBuffers.push_back(value);
     }
-    void BindShaderParameterSet(uint32_t group, render::ShaderParameterSet* set, std::span<const render::ShaderParameterDynamicOffset> offsets) noexcept override {
+    void BindShaderParameterSet(uint32_t group, gpu::ShaderParameterSet* set, std::span<const gpu::ShaderParameterDynamicOffset> offsets) noexcept override {
         Order.emplace_back("parameters");
         ParameterBinds.push_back({group, set, {offsets.begin(), offsets.end()}});
     }
     bool SetPushConstants(uint32_t, uint32_t, std::span<const byte> bytes) noexcept override {
         Order.emplace_back("push");
         Pushes.emplace_back(bytes.begin(), bytes.end());
+        if (FailPushConstantsOnCall != 0 && Pushes.size() == FailPushConstantsOnCall) return false;
         return !FailPushConstants;
     }
     void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) noexcept override {
         Order.emplace_back("draw");
         Draws.push_back({indexCount, instanceCount, firstIndex, vertexOffset, firstInstance});
     }
-    void Draw(uint32_t, uint32_t, uint32_t, uint32_t) noexcept override {}
-    void DrawIndirect(render::Buffer*, uint64_t, uint32_t) noexcept override {}
-    void DrawIndexedIndirect(render::Buffer*, uint64_t, uint32_t) noexcept override {}
+    void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) noexcept override {
+        Order.emplace_back("draw_non_indexed");
+        NonIndexedDraws.push_back({vertexCount, instanceCount, firstVertex, firstInstance});
+    }
+    void DrawIndirect(gpu::Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
+        Order.emplace_back("draw_indirect");
+        IndirectDraws.push_back({buffer, offset, count});
+    }
+    void DrawIndexedIndirect(gpu::Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
+        Order.emplace_back("draw_indexed_indirect");
+        IndexedIndirectDraws.push_back({buffer, offset, count});
+    }
 
     bool Valid{true};
     bool FailPushConstants{false};
+    uint32_t FailPushConstantsOnCall{0};
     vector<std::string_view> Order;
-    vector<render::GraphicsPipelineState*> Pipelines;
-    vector<vector<render::VertexBufferBinding>> VertexCalls;
-    vector<render::IndexBufferView> IndexBuffers;
+    vector<gpu::GraphicsPipelineState*> Pipelines;
+    vector<vector<gpu::VertexBufferBinding>> VertexCalls;
+    vector<gpu::IndexBufferView> IndexBuffers;
     vector<uint8_t> Stencils;
     vector<RecordedParameterBind> ParameterBinds;
     vector<vector<byte>> Pushes;
-    vector<render::DrawIndexedIndirectArguments> Draws;
+    vector<gpu::DrawIndexedIndirectArguments> Draws;
+    vector<gpu::DrawIndirectArguments> NonIndexedDraws;
+    vector<RecordedIndirectDraw> IndirectDraws;
+    vector<RecordedIndirectDraw> IndexedIndirectDraws;
 };
 
-class FakeCommandBuffer : public render::CommandBuffer {
+class FakeCommandBuffer : public gpu::CommandBuffer {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
@@ -112,23 +207,24 @@ public:
     void End() noexcept override {}
     void PushDebugGroup(std::string_view) noexcept override {}
     void PopDebugGroup() noexcept override {}
-    void ResourceBarrier(std::span<const render::ResourceBarrierDescriptor>) noexcept override {}
-    Nullable<unique_ptr<render::GraphicsCommandEncoder>> BeginRenderPass(const render::RenderPassBeginDescriptor&) noexcept override { return nullptr; }
-    void EndRenderPass(unique_ptr<render::GraphicsCommandEncoder>) noexcept override {}
-    Nullable<unique_ptr<render::ComputeCommandEncoder>> BeginComputePass() noexcept override { return nullptr; }
-    void EndComputePass(unique_ptr<render::ComputeCommandEncoder>) noexcept override {}
-    void CopyBufferToBuffer(render::Buffer*, uint64_t, render::Buffer*, uint64_t, uint64_t) noexcept override {}
-    void CopyBufferToTexture(render::Texture*, render::SubresourceRange, render::Buffer*, uint64_t) noexcept override {}
-    bool CopyBufferToTextureRegion(const render::BufferToTextureCopyDescriptor&) noexcept override { return false; }
-    void CopyTextureToBuffer(render::Buffer*, uint64_t, render::Texture*, render::SubresourceRange) noexcept override {}
-    void CopyTextureToTexture(const render::TextureCopyDescriptor&) noexcept override {}
-    void ResolveTexture(const render::TextureResolveDescriptor&) noexcept override {}
-    void ResetQueryPool(render::QueryPool*, uint32_t, uint32_t) noexcept override {}
-    void WriteTimestamp(const render::QueryTimestampDescriptor&) noexcept override {}
-    void ResolveQueryData(const render::QueryResolveDescriptor&) noexcept override {}
+    void ResourceBarrier(std::span<const gpu::ResourceBarrierDescriptor>) noexcept override {}
+    Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(const gpu::RenderPassBeginDescriptor&) noexcept override { return nullptr; }
+    void EndRenderPass(unique_ptr<gpu::GraphicsCommandEncoder>) noexcept override {}
+    Nullable<unique_ptr<gpu::ComputeCommandEncoder>> BeginComputePass() noexcept override { return nullptr; }
+    void EndComputePass(unique_ptr<gpu::ComputeCommandEncoder>) noexcept override {}
+    void CopyBufferToBuffer(gpu::Buffer*, uint64_t, gpu::Buffer*, uint64_t, uint64_t) noexcept override {}
+    void CopyBufferToTexture(gpu::Texture*, gpu::SubresourceRange, gpu::Buffer*, uint64_t) noexcept override {}
+    bool CopyTextureToBufferRegion(const gpu::TextureToBufferCopyDescriptor&) noexcept override { return false; }
+    bool CopyBufferToTextureRegion(const gpu::BufferToTextureCopyDescriptor&) noexcept override { return false; }
+    void CopyTextureToBuffer(gpu::Buffer*, uint64_t, gpu::Texture*, gpu::SubresourceRange) noexcept override {}
+    void CopyTextureToTexture(const gpu::TextureCopyDescriptor&) noexcept override {}
+    void ResolveTexture(const gpu::TextureResolveDescriptor&) noexcept override {}
+    void ResetQueryPool(gpu::QueryPool*, uint32_t, uint32_t) noexcept override {}
+    void WriteTimestamp(const gpu::QueryTimestampDescriptor&) noexcept override {}
+    void ResolveQueryData(const gpu::QueryResolveDescriptor&) noexcept override {}
 };
 
-class FakeCommandAllocator final : public render::CommandAllocator {
+class FakeCommandAllocator final : public gpu::CommandAllocator {
 public:
     explicit FakeCommandAllocator(std::function<void()>& onReset) noexcept : _onReset(onReset) {}
     bool IsValid() const noexcept override { return true; }
@@ -142,72 +238,116 @@ private:
     std::function<void()>& _onReset;
 };
 
-class FakeQueue final : public render::CommandQueue {
+class FakeQueue final : public gpu::CommandQueue {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
-    void Submit(const render::CommandQueueSubmitDescriptor&) noexcept override {}
+    bool Submit(const gpu::CommandQueueSubmitDescriptor&) noexcept override { return OnSubmit ? OnSubmit() : true; }
+    uint32_t GetTimestampValidBits() const noexcept override { return TimestampBits; }
+    uint32_t TimestampBits{};
+    std::function<bool()> OnSubmit;
     void Wait() noexcept override {}
-    render::QueueType GetQueueType() const noexcept override { return render::QueueType::Direct; }
-    render::TimestampClockCalibrationResult GetTimestampClockCalibration() const noexcept override { return {}; }
+    gpu::QueueType GetQueueType() const noexcept override { return gpu::QueueType::Direct; }
+    gpu::TimestampClockCalibrationResult GetTimestampClockCalibration() const noexcept override { return {}; }
 };
 
-// 仅创建命令分配器与命令缓冲；其余工厂接口均返回失败。
-class FakeDevice : public render::Device {
+// 默认仅创建命令对象；上传测试可显式开启 host buffer 和纹理支持。
+class FakeDevice : public gpu::Device {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
-    render::RenderBackend GetBackend() noexcept override { return render::RenderBackend::D3D12; }
-    Nullable<render::ExternalResourceExtension*> GetExternalResourceExtension() noexcept override { return nullptr; }
-    render::DeviceDetail GetDetail() const noexcept override { return Capabilities.Detail; }
-    const render::RenderDeviceCapabilities& GetCapabilities() const noexcept override { return Capabilities; }
-    render::TextureSupport QueryTextureSupport(const render::TextureSupportQuery&) const noexcept override { return {}; }
-    render::AttachmentResolveSupport QueryAttachmentResolveSupport(render::TextureFormat, uint32_t) const noexcept override { return {}; }
-    Nullable<render::CommandQueue*> GetCommandQueue(render::QueueType, uint32_t) noexcept override { return &Queue; }
-    Nullable<unique_ptr<render::CommandAllocator>> CreateCommandAllocator(render::CommandQueue*) noexcept override {
+    bool IsDeviceLost() const noexcept override { return Lost; }
+    bool Lost{false};
+    gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::D3D12; }
+    Nullable<unique_ptr<gpu::ExternalResourceExtension>> CreateExternalResourceExtension() noexcept override { return nullptr; }
+    const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return Capabilities; }
+    gpu::GpuMemoryBudget Budget{};
+    gpu::GpuMemoryBudget QueryMemoryBudget() const noexcept override;
+    gpu::TextureSupport QueryTextureSupport(const gpu::TextureSupportQuery&) const noexcept override {
+        if (!EnableTextures) return {};
+        return {.MaxResourceSize = std::numeric_limits<uint64_t>::max(), .MaxWidth = 16384, .MaxHeight = 16384, .MaxDepth = 1, .MaxArrayLayers = 2048, .MaxMipLevels = 15, .SampleCounts = gpu::SampleCount::X1, .Supported = true};
+    }
+    gpu::AttachmentResolveSupport QueryAttachmentResolveSupport(gpu::TextureFormat, uint32_t) const noexcept override { return {}; }
+    Nullable<gpu::CommandQueue*> GetCommandQueue(gpu::QueueType, uint32_t) noexcept override { return &Queue; }
+    Nullable<unique_ptr<gpu::CommandAllocator>> CreateCommandAllocator(gpu::CommandQueue*) noexcept override {
         return make_unique<FakeCommandAllocator>(OnAllocatorReset);
     }
-    Nullable<unique_ptr<render::CommandBuffer>> CreateCommandBuffer(render::CommandAllocator*) noexcept override {
+    Nullable<unique_ptr<gpu::CommandBuffer>> CreateCommandBuffer(gpu::CommandAllocator*) noexcept override {
         if (FailCommandBuffers) return nullptr;
         return make_unique<FakeCommandBuffer>();
     }
-    Nullable<unique_ptr<render::Fence>> CreateFence() noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::QueryPool>> CreateQueryPool(const render::QueryPoolDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::SwapChain>> CreateSwapChain(const render::SwapChainDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::Buffer>> CreateBuffer(const render::BufferDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::Texture>> CreateTexture(const render::TextureDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::TextureView>> CreateTextureView(const render::TextureViewDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::Shader>> CreateShader(const render::ShaderDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::BindingGroupLayout>> CreateBindingGroupLayout(const render::BindingGroupLayoutDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::PipelineLayout>> CreatePipelineLayout(const render::PipelineLayoutDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::ShaderParameterSet>> CreateShaderParameterSet(const render::ShaderParameterSetDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::GraphicsPipelineState>> CreateGraphicsPipelineState(const render::GraphicsPipelineStateDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::ComputePipelineState>> CreateComputePipelineState(const render::ComputePipelineStateDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<render::Sampler>> CreateSampler(const render::SamplerDescriptor&) noexcept override { return nullptr; }
-    Nullable<render::Sampler*> GetOrCreateSampler(const render::SamplerDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::QueryPool>> CreateQueryPool(const gpu::QueryPoolDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::SwapChain>> CreateSwapChain(const gpu::SwapChainDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::Buffer>> CreateBuffer(const gpu::BufferDescriptor& desc) noexcept override {
+        if (!EnableHostBuffers || BuffersUntilFailure == 0) return nullptr;
+        if (BuffersUntilFailure > 0) --BuffersUntilFailure;
+        if (OnCreateBuffer) OnCreateBuffer(desc);
+        if (IsDeviceLost()) return nullptr;
+        if (desc.Memory != gpu::MemoryType::DeviceLocal) {
+            if (OnMap) OnMap();
+            if (FailMaps || IsDeviceLost()) return nullptr;
+        }
+        return make_unique<FakeMappedBuffer>(*this, desc, OnFlush, OnInvalidate);
+    }
+    Nullable<unique_ptr<gpu::Texture>> CreateTexture(const gpu::TextureDescriptor& desc) noexcept override {
+        if (!EnableTextures || FailTextures) return nullptr;
+        return make_unique<FakeTexture>(desc, OnTextureDestroyed);
+    }
+    Nullable<unique_ptr<gpu::TextureView>> CreateTextureView(const gpu::TextureViewDescriptor& desc) noexcept override {
+        if (!EnableTextures || FailViews) return nullptr;
+        return make_unique<FakeTextureView>(desc, OnViewDestroyed);
+    }
+    Nullable<unique_ptr<gpu::Shader>> CreateShader(const gpu::ShaderDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::BindingGroupLayout>> CreateBindingGroupLayout(const gpu::BindingGroupLayoutDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::PipelineLayout>> CreatePipelineLayout(const gpu::PipelineLayoutDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::ShaderParameterSet>> CreateShaderParameterSet(const gpu::ShaderParameterSetDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::GraphicsPipelineState>> CreateGraphicsPipelineState(const gpu::GraphicsPipelineStateDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::ComputePipelineState>> CreateComputePipelineState(const gpu::ComputePipelineStateDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::Sampler>> CreateSampler(const gpu::SamplerDescriptor&) noexcept override { return nullptr; }
+    Nullable<gpu::Sampler*> GetOrCreateSampler(const gpu::SamplerDescriptor&) noexcept override { return nullptr; }
 
     FakeQueue Queue;
-    render::RenderDeviceCapabilities Capabilities{};
+    gpu::GpuDeviceCapabilities Capabilities{};
     std::function<void()> OnAllocatorReset;
     bool FailCommandBuffers{false};
+    int32_t BuffersUntilFailure{-1};
+    bool EnableHostBuffers{false}, EnableTextures{false};
+    bool FailMaps{false}, FailTextures{false}, FailViews{false};
+    std::function<void()> OnMap, OnTextureDestroyed, OnViewDestroyed;
+    std::function<void(gpu::BufferRange)> OnFlush, OnInvalidate;
+    std::function<void(const gpu::BufferDescriptor&)> OnCreateBuffer;
 };
 
 // 将各阶段转发到可选的测试回调。
 class CallbackPipeline final : public FramePipeline {
 public:
-    void Extract(const Scene& source, FrameSlot& slot) noexcept override {
-        if (OnExtract) OnExtract(source, slot);
+    void Extract(FrameSlot& slot) noexcept override {
+        if (OnExtract) OnExtract(slot);
     }
-    void Record(const Scene& source, FrameSlot& slot) noexcept override {
-        if (OnRecord) OnRecord(source, slot);
+    void Prepare(FrameSlot& slot) noexcept override {
+        if (OnPrepare) OnPrepare(slot);
+    }
+    bool Submit(FrameSlot& slot) noexcept override {
+        if (OnSubmit) OnSubmit(slot);
+        return SubmitResult;
+    }
+    void Record(FrameSlot& slot) noexcept override {
+        if (OnRecord) OnRecord(slot);
     }
     void Wait(FrameSlot& slot) noexcept override {
         if (OnWait) OnWait(slot);
     }
+    void OnSlotRetired(FrameSlot& slot, bool deviceLost) noexcept override {
+        if (!deviceLost && OnCompleted) OnCompleted(slot);
+    }
+    std::function<void(FrameSlot&)> OnCompleted;
     std::span<const MeshPassRegistration> GetMeshPassRegistrations() noexcept override { return Passes; }
 
-    std::function<void(const Scene&, FrameSlot&)> OnExtract;
-    std::function<void(const Scene&, FrameSlot&)> OnRecord;
+    bool SubmitResult{true};
+    std::function<void(FrameSlot&)> OnExtract;
+    std::function<void(FrameSlot&)> OnPrepare, OnSubmit;
+    std::function<void(FrameSlot&)> OnRecord;
     std::function<void(FrameSlot&)> OnWait;
     vector<MeshPassRegistration> Passes;
 };

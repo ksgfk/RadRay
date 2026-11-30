@@ -1,7 +1,11 @@
 #include <radray/shader/shader_artifact.h>
+#include <radray/gpu/types.h>
+#include "record_validation.h"
+#include <radray/shader/shader_compiler_contract.h>
 
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 #include <radray/logger.h>
 
@@ -36,175 +40,36 @@ bool CopyRecords(
     if (range.Size == 0) {
         return true;
     }
-    if (range.Size % sizeof(T) != 0 || range.Offset > blob.size() || range.Size > blob.size() - range.Offset) {
+    const auto stride = GetShaderMetadataRecordSize(T{});
+    if (range.Size % stride != 0 || range.Offset > blob.size() || range.Size > blob.size() - range.Offset) {
         return false;
     }
-    records.resize(range.Size / sizeof(T));
-    std::memcpy(records.data(), blob.data() + range.Offset, range.Size);
+    records.resize(range.Size / stride);
+    for (size_t i = 0; i < records.size(); ++i)
+        if (!DecodeShaderMetadataRecord(blob.subspan(range.Offset + i * stride, stride), records[i])) return false;
     return true;
-}
-
-bool IsValidName(
-    const ShaderArtifactView& artifact,
-    WireBlobRange range,
-    uint32_t bytecodeOffset) noexcept {
-    return range.Size != 0 && range.IsWithin(static_cast<uint32_t>(artifact.Envelope().TotalSize)) &&
-           range.Offset >= artifact.Envelope().HeaderSize &&
-           range.Offset <= bytecodeOffset && range.Size <= bytecodeOffset - range.Offset;
-}
-
-string ValidateTypeRecords(const ShaderArtifactView& artifact) {
-    constexpr uint32_t kNoParent = kShaderNoType;
-    constexpr uint32_t kScalar = static_cast<uint32_t>(ShaderTypeKind::Scalar);
-    constexpr uint32_t kStruct = static_cast<uint32_t>(ShaderTypeKind::Struct);
-    constexpr uint32_t kArray = static_cast<uint32_t>(ShaderTypeKind::Array);
-    constexpr uint32_t kMember = static_cast<uint32_t>(ShaderTypeKind::Member);
-    const std::span<const WireTypeRecord> types = artifact.Types();
-    vector<uint32_t> parentVisit(types.size(), 0);
-
-    for (size_t index = 0; index < types.size(); ++index) {
-        const WireTypeRecord& type = types[index];
-        if (!IsValidName(artifact, type.Name, artifact.Envelope().Bytecode.Offset) || type.Size == 0 ||
-            type.Stride == 0 || type.Kind < kScalar || type.Kind > kMember || type.ElementCount == 0) {
-            return radray::format("type record {} has an invalid name, kind, size, stride, or element count", index);
-        }
-        if ((type.Flags & ~kShaderTypeFlagMask) != 0 ||
-            type.ScalarKind > static_cast<uint32_t>(ShaderScalarKind::Bool)) {
-            return radray::format("type record {} has unsupported flags or scalar kind", index);
-        }
-        if (type.Kind == kArray) {
-            const uint64_t expectedSize = static_cast<uint64_t>(type.Stride) * type.ElementCount;
-            if (expectedSize != type.Size) {
-                return radray::format("type record {} array size mismatch: expected {}, got {}", index, expectedSize, type.Size);
-            }
-        } else {
-            // DXIL float/float3 leaf Size includes the gap to the next field.
-            // Stride remains payload size; parent bounds and sibling ranges still apply.
-            const bool paddedDxilLeaf = artifact.Envelope().Target == static_cast<uint8_t>(ShaderTarget::DXIL) &&
-                                        type.ParentIndex != kNoParent && type.TypeIndex == kShaderNoType &&
-                                        type.ScalarKind == static_cast<uint32_t>(ShaderScalarKind::Float) &&
-                                        type.RowCount == 1 && type.Flags == 0 &&
-                                        ((type.Kind == kScalar && type.ColumnCount == 1 && type.Stride == 4) ||
-                                         (type.Kind == static_cast<uint32_t>(ShaderTypeKind::Vector) && type.ColumnCount == 3 && type.Stride == 12));
-            if (type.ElementCount != 1 || type.Size < type.Stride ||
-                (!paddedDxilLeaf && type.Size != type.Stride)) {
-                return radray::format("type record {} has incompatible size {}, stride {}, and element count {}", index, type.Size, type.Stride, type.ElementCount);
-            }
-        }
-
-        if (type.ParentIndex == kNoParent) {
-            if (type.Offset != 0) {
-                return radray::format("type record {} is a root with nonzero offset {}", index, type.Offset);
-            }
-        } else {
-            if (type.ParentIndex >= types.size() || type.ParentIndex == index ||
-                types[type.ParentIndex].Kind != kStruct) {
-                return radray::format("type record {} has invalid parent index {}", index, type.ParentIndex);
-            }
-            const WireTypeRecord& parent = types[type.ParentIndex];
-            if (type.Offset > parent.Size || type.Size > parent.Size - type.Offset) {
-                return radray::format("type record {} range [{}, {}) exceeds parent {} size {}", index, type.Offset, static_cast<uint64_t>(type.Offset) + type.Size, type.ParentIndex, parent.Size);
-            }
-        }
-        if (type.TypeIndex != kShaderNoType) {
-            if (type.TypeIndex >= types.size() || type.TypeIndex == index ||
-                types[type.TypeIndex].ParentIndex != kNoParent ||
-                types[type.TypeIndex].Kind != kStruct) {
-                return radray::format("type record {} references invalid underlying struct {}", index, type.TypeIndex);
-            }
-        }
-        if (type.ParentIndex != kNoParent && type.Kind == kStruct &&
-            type.TypeIndex == kShaderNoType) {
-            return radray::format("type record {} is a nested struct without an underlying type", index);
-        }
-
-        const uint32_t visitToken = static_cast<uint32_t>(index + 1);
-        size_t cursor = index;
-        while (cursor < types.size() && types[cursor].ParentIndex != kNoParent) {
-            if (parentVisit[cursor] == visitToken) {
-                return radray::format("type record {} has a cyclic parent chain at record {}", index, cursor);
-            }
-            parentVisit[cursor] = visitToken;
-            cursor = types[cursor].ParentIndex;
-        }
-        if (cursor >= types.size()) {
-            return radray::format("type record {} parent chain leaves the type table at {}", index, cursor);
-        }
-
-        for (size_t previous = 0; previous < index; ++previous) {
-            if (types[previous].ParentIndex != type.ParentIndex) {
-                continue;
-            }
-            if (type.ParentIndex != kNoParent &&
-                static_cast<uint64_t>(type.Offset) < static_cast<uint64_t>(types[previous].Offset) + types[previous].Size &&
-                static_cast<uint64_t>(types[previous].Offset) < static_cast<uint64_t>(type.Offset) + type.Size) {
-                return radray::format("type record {} overlaps sibling {}", index, previous);
-            }
-            const std::optional<std::string_view> previousName = artifact.GetName(types[previous].Name);
-            const std::optional<std::string_view> currentName = artifact.GetName(type.Name);
-            if (previousName.has_value() && currentName.has_value() && previousName == currentName) {
-                return radray::format("type record {} duplicates sibling name {}", index, *currentName);
-            }
-        }
-    }
-    return {};
-}
-bool IsRootStruct(
-    const ShaderArtifactView& artifact,
-    uint32_t typeIndex) noexcept {
-    const std::span<const WireTypeRecord> types = artifact.Types();
-    return typeIndex < types.size() &&
-           types[typeIndex].ParentIndex == kShaderNoType &&
-           types[typeIndex].Kind == static_cast<uint32_t>(ShaderTypeKind::Struct);
-}
-
-string ValidateVertexInputRecords(const ShaderArtifactView& artifact) {
-    const std::span<const WireVertexInputRecord> inputs = artifact.VertexInputs();
-    for (size_t index = 0; index < inputs.size(); ++index) {
-        const WireVertexInputRecord& input = inputs[index];
-        const std::optional<std::string_view> semantic = artifact.GetName(input.Semantic);
-        const uint32_t componentType = input.ComponentType;
-        if (!IsValidName(artifact, input.Semantic, artifact.Envelope().Bytecode.Offset) ||
-            !semantic.has_value() || semantic->empty() || input.ComponentCount == 0 ||
-            input.ComponentCount > 4 ||
-            (componentType != static_cast<uint32_t>(ShaderVertexComponentType::Float) &&
-             componentType != static_cast<uint32_t>(ShaderVertexComponentType::SignedInteger) &&
-             componentType != static_cast<uint32_t>(ShaderVertexComponentType::UnsignedInteger))) {
-            return radray::format("vertex input record {} has an invalid semantic, component type, or component count", index);
-        }
-        for (size_t previous = 0; previous < index; ++previous) {
-            const WireVertexInputRecord& old = inputs[previous];
-            const std::optional<std::string_view> oldSemantic = artifact.GetName(old.Semantic);
-            if (old.Location == input.Location ||
-                (oldSemantic.has_value() && oldSemantic == semantic &&
-                 old.SemanticIndex == input.SemanticIndex)) {
-                return radray::format("vertex input record {} ({}) duplicates a semantic or location from record {}", index, *semantic, previous);
-            }
-        }
-    }
-    return {};
 }
 
 // Placement legality mirrors the compiler's 2122 check, so a hand-built or tampered artifact
 // cannot ask a backend to do something the policy frontend would have rejected.
 bool IsValidPlacement(
-    const WireBindingRecord& binding,
+    const ShaderArtifactBindingRecord& binding,
+    gpu::BindingKind kind,
     ShaderTarget target,
     size_t samplerCount) noexcept {
-    const auto kind = static_cast<ShaderBindingKind>(binding.Type);
     switch (static_cast<ShaderBindingPlacement>(binding.Placement)) {
         case ShaderBindingPlacement::Table:
             break;
         case ShaderBindingPlacement::RootDescriptor:
             // A root descriptor carries one GPU address, and the public dynamic-offset shape has
             // no array element, so count > 1 has nowhere to land.
-            if (!CanBeRootDescriptor(kind) || binding.Count != 1) {
+            if (!gpu::CanBeRootDescriptor(kind) || binding.Count != 1) {
                 return false;
             }
             break;
         case ShaderBindingPlacement::StaticSampler:
             // D3D-only shape: the slot lives in the serialized carrier and owns no table entry.
-            if (kind != ShaderBindingKind::Sampler || target != ShaderTarget::DXIL) {
+            if (kind != gpu::BindingKind::Sampler || target != ShaderTarget::DXIL) {
                 return false;
             }
             break;
@@ -216,7 +81,7 @@ bool IsValidPlacement(
     }
     // A sampler reference is the Vulkan landing of a static sampler: still a table entry, but its
     // state comes from the record array instead of from a caller-provided sampler.
-    return kind == ShaderBindingKind::Sampler &&
+    return kind == gpu::BindingKind::Sampler &&
            static_cast<ShaderBindingPlacement>(binding.Placement) ==
                ShaderBindingPlacement::Table &&
            binding.SamplerIndex < samplerCount;
@@ -224,7 +89,7 @@ bool IsValidPlacement(
 
 string ValidateSamplerRecords(const ShaderArtifactView& artifact) {
     for (size_t index = 0; index < artifact.Samplers().size(); ++index) {
-        const WireSamplerRecord& sampler = artifact.Samplers()[index];
+        const ShaderArtifactSamplerRecord& sampler = artifact.Samplers()[index];
         if (sampler.MagFilter > kShaderSamplerMaxFilter ||
             sampler.MinFilter > kShaderSamplerMaxFilter ||
             sampler.MipmapMode > kShaderSamplerMaxMipmapMode ||
@@ -271,7 +136,7 @@ std::optional<std::string_view> ShaderArtifactView::GetName(WireBlobRange range)
 
 std::optional<std::span<const byte>> ShaderArtifactView::FindStageBytecode(
     ShaderStage stage) const noexcept {
-    for (const WireEntryRecord& entry : _entries) {
+    for (const ShaderArtifactEntryRecord& entry : _entries) {
         if (entry.Stage == static_cast<uint8_t>(stage)) {
             return Bytecode().subspan(entry.InterfaceOffset, entry.InterfaceSize);
         }
@@ -281,7 +146,7 @@ std::optional<std::span<const byte>> ShaderArtifactView::FindStageBytecode(
 
 std::optional<ShaderArtifactBindingView> ShaderArtifactView::FindBinding(
     std::string_view name) const noexcept {
-    for (const WireBindingRecord& binding : _bindings) {
+    for (const ShaderArtifactBindingRecord& binding : _bindings) {
         const std::optional<std::string_view> bindingName = GetName(binding.Name);
         if (bindingName.has_value() && bindingName.value() == name) {
             return ShaderArtifactBindingView{bindingName.value(), binding};
@@ -298,12 +163,11 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     }
 
     ShaderArtifactView result;
-    uint16_t schema = 0;
-    std::memcpy(&schema, blob.data() + sizeof(uint32_t), sizeof(schema));
+    DecodeShaderMetadataEnvelope(blob.first(152), result._envelope);
+    const auto schema = result._envelope.SchemaVersion;
     if (schema != kShaderMetadataSchemaVersion) {
         return {std::nullopt, radray::format("unsupported metadata schema: expected {}, got {}", kShaderMetadataSchemaVersion, schema)};
     }
-    std::memcpy(&result._envelope, blob.data(), sizeof(result._envelope));
     const WireMetadataEnvelope& envelope = result._envelope;
     if (envelope.Target > static_cast<uint8_t>(ShaderTarget::SPIRV)) {
         return {std::nullopt, radray::format("artifact target does not match the requested decoder: requested {}", static_cast<uint32_t>(options.Target))};
@@ -366,8 +230,8 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     }
 
     for (size_t index = 0; index < result._entries.size(); ++index) {
-        const WireEntryRecord& entry = result._entries[index];
-        if (!IsValidName(result, entry.Name, envelope.Bytecode.Offset) ||
+        const ShaderArtifactEntryRecord& entry = result._entries[index];
+        if (!detail::IsArtifactName(result, entry.Name) ||
             entry.Stage > static_cast<uint8_t>(ShaderStage::Compute) ||
             entry.InterfaceSize == 0 ||
             entry.InterfaceOffset > envelope.Bytecode.Size ||
@@ -384,54 +248,56 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     }
 
     for (size_t index = 0; index < result._bindings.size(); ++index) {
-        const WireBindingRecord& binding = result._bindings[index];
+        const ShaderArtifactBindingRecord& binding = result._bindings[index];
+        const auto kind = DecodeBindingKind(binding.Type);
         const std::optional<std::string_view> bindingName = result.GetName(binding.Name);
-        if (!IsValidName(result, binding.Name, envelope.Bytecode.Offset) ||
+        if (!detail::IsArtifactName(result, binding.Name) ||
             !bindingName.has_value() || binding.Group > 0xffffu || binding.Count == 0 ||
             binding.StageMask == 0 || (binding.StageMask & ~kStageMask) != 0 ||
-            GetWireBindingNamespace(binding.Type) == 0xffffffffu) {
+            !kind) {
             return {std::nullopt, radray::format("binding record {} has an invalid name, kind, count, stage mask, or group", index)};
         }
-        if (!IsValidPlacement(binding, static_cast<ShaderTarget>(envelope.Target),
+        if (!IsValidPlacement(binding, *kind, static_cast<ShaderTarget>(envelope.Target),
                               result._samplers.size())) {
             return {std::nullopt, radray::format("binding record {} ({}) has an invalid target placement", index, *bindingName)};
         }
         for (size_t previous = 0; previous < index; ++previous) {
-            const WireBindingRecord& old = result._bindings[previous];
+            const ShaderArtifactBindingRecord& old = result._bindings[previous];
             const std::optional<std::string_view> oldName = result.GetName(old.Name);
             const bool sameTargetCoordinate = envelope.Target == static_cast<uint8_t>(ShaderTarget::SPIRV)
                                                   ? old.Group == binding.Group && old.Binding == binding.Binding
                                                   : old.Group == binding.Group && old.Binding == binding.Binding &&
-                                                        GetWireBindingNamespace(old.Type) ==
-                                                            GetWireBindingNamespace(binding.Type);
+                                                        gpu::GetBindingRegisterClass(*DecodeBindingKind(old.Type)) ==
+                                                            gpu::GetBindingRegisterClass(*kind);
             if ((oldName.has_value() && oldName == bindingName) || sameTargetCoordinate) {
                 return {std::nullopt, radray::format("duplicate binding name or target coordinate at record {} ({})", index, *bindingName)};
             }
         }
     }
 
-    if (string diagnostic = ValidateTypeRecords(result); !diagnostic.empty()) {
-        return {std::nullopt, std::move(diagnostic)};
+    if (auto issue = detail::ValidateTypes(result)) {
+        return {std::nullopt, radray::format("type record {}: {}", issue->Index, issue->Reason)};
     }
-    for (const WireBindingRecord& binding : result._bindings) {
-        const bool cbuffer =
-            binding.Type == static_cast<uint32_t>(ShaderBindingKind::CBuffer);
-        if ((cbuffer && !IsRootStruct(result, binding.TypeIndex)) ||
-            (!cbuffer && binding.TypeIndex != kShaderNoType)) {
+    for (const ShaderArtifactBindingRecord& binding : result._bindings) {
+        const bool cbuffer = DecodeBindingKind(binding.Type) == gpu::BindingKind::CBuffer;
+        if ((cbuffer && !detail::IsRoot(result.Types(), binding.TypeIndex)) ||
+            (!cbuffer && (binding.TypeIndex != kShaderNoType || binding.BufferByteSize != 0)) ||
+            (cbuffer && (binding.BufferByteSize == 0 || binding.BufferByteSize % 16 != 0 ||
+                         binding.BufferByteSize < result._types[binding.TypeIndex].Size))) {
             return {std::nullopt, radray::format("binding {} has invalid type owner {}", *result.GetName(binding.Name), binding.TypeIndex)};
         }
     }
 
     for (size_t index = 0; index < result._rootConstants.size(); ++index) {
-        const WireRootConstantRecord& constant = result._rootConstants[index];
+        const ShaderArtifactRootConstantRecord& constant = result._rootConstants[index];
         const std::optional<std::string_view> name = result.GetName(constant.Name);
         if (constant.Size == 0 || (constant.Size % 4) != 0 || constant.StageMask == 0 ||
             (constant.StageMask & ~kStageMask) != 0 ||
-            !IsValidName(result, constant.Name, envelope.Bytecode.Offset) || !name.has_value()) {
+            !detail::IsArtifactName(result, constant.Name) || !name.has_value()) {
             return {std::nullopt, radray::format("root constant record {} has an invalid name, range, type owner, or duplicate declaration", index)};
         }
         if (constant.TypeIndex != kShaderNoType &&
-            (!IsRootStruct(result, constant.TypeIndex) ||
+            (!detail::IsRoot(result.Types(), constant.TypeIndex) ||
              result._types[constant.TypeIndex].Size > constant.Size)) {
             return {std::nullopt, radray::format("root constant record {} has an invalid name, range, type owner, or duplicate declaration", index)};
         }
@@ -449,8 +315,8 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     if (string diagnostic = ValidateSamplerRecords(result); !diagnostic.empty()) {
         return {std::nullopt, std::move(diagnostic)};
     }
-    if (string diagnostic = ValidateVertexInputRecords(result); !diagnostic.empty()) {
-        return {std::nullopt, std::move(diagnostic)};
+    if (auto issue = detail::ValidateVertexInputs(result)) {
+        return {std::nullopt, radray::format("vertex input record {}: {}", issue->Index, issue->Reason)};
     }
     return {std::move(result), {}};
 }
@@ -480,5 +346,47 @@ DiagnosticResult<SpirvShaderArtifactView> DecodeSpirvShaderArtifact(
     }
     return {SpirvShaderArtifactView{std::move(*view.Value)}, std::move(view.Diagnostics)};
 }
+
+const WireMetadataEnvelope& ShaderArtifactView::Envelope() const noexcept {
+    return _envelope;
+}
+
+std::span<const ShaderArtifactEntryRecord> ShaderArtifactView::Entries() const noexcept {
+    return _entries;
+}
+
+std::span<const ShaderArtifactBindingRecord> ShaderArtifactView::Bindings() const noexcept {
+    return _bindings;
+}
+
+std::span<const ShaderArtifactTypeRecord> ShaderArtifactView::Types() const noexcept {
+    return _types;
+}
+
+std::span<const ShaderArtifactRootConstantRecord> ShaderArtifactView::RootConstants() const noexcept {
+    return _rootConstants;
+}
+
+std::span<const ShaderArtifactVertexInputRecord> ShaderArtifactView::VertexInputs() const noexcept {
+    return _vertexInputs;
+}
+
+std::span<const ShaderArtifactSamplerRecord> ShaderArtifactView::Samplers() const noexcept {
+    return _samplers;
+}
+
+const ShaderArtifactView& DxilShaderArtifactView::Generic() const noexcept {
+    return _view;
+}
+
+DxilShaderArtifactView::DxilShaderArtifactView(ShaderArtifactView view) noexcept
+    : _view(std::move(view)) {}
+
+const ShaderArtifactView& SpirvShaderArtifactView::Generic() const noexcept {
+    return _view;
+}
+
+SpirvShaderArtifactView::SpirvShaderArtifactView(ShaderArtifactView view) noexcept
+    : _view(std::move(view)) {}
 
 }  // namespace radray::shader

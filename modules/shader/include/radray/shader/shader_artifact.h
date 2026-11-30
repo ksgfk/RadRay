@@ -3,8 +3,8 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <utility>
 
+#include <radray/shader/diagnostic_result.h>
 #include <radray/shader/shader_compiler_contract.h>
 #include <radray/types.h>
 
@@ -18,24 +18,20 @@ struct ShaderArtifactDecodeOptions {
 
 struct ShaderArtifactBindingView {
     std::string_view Name;
-    WireBindingRecord Record{};
+    ShaderArtifactBindingRecord Record{};
 };
 
 class ShaderArtifactView {
 public:
     ShaderArtifactView() noexcept = default;
 
-    const WireMetadataEnvelope& Envelope() const noexcept { return _envelope; }
-    std::span<const WireEntryRecord> Entries() const noexcept { return _entries; }
-    std::span<const WireBindingRecord> Bindings() const noexcept { return _bindings; }
-    std::span<const WireTypeRecord> Types() const noexcept { return _types; }
-    std::span<const WireRootConstantRecord> RootConstants() const noexcept {
-        return _rootConstants;
-    }
-    std::span<const WireVertexInputRecord> VertexInputs() const noexcept {
-        return _vertexInputs;
-    }
-    std::span<const WireSamplerRecord> Samplers() const noexcept { return _samplers; }
+    const WireMetadataEnvelope& Envelope() const noexcept;
+    std::span<const ShaderArtifactEntryRecord> Entries() const noexcept;
+    std::span<const ShaderArtifactBindingRecord> Bindings() const noexcept;
+    std::span<const ShaderArtifactTypeRecord> Types() const noexcept;
+    std::span<const ShaderArtifactRootConstantRecord> RootConstants() const noexcept;
+    std::span<const ShaderArtifactVertexInputRecord> VertexInputs() const noexcept;
+    std::span<const ShaderArtifactSamplerRecord> Samplers() const noexcept;
     std::span<const byte> SerializedRootSignature() const noexcept;
     std::span<const byte> Bytecode() const noexcept;
 
@@ -46,12 +42,12 @@ public:
 private:
     WireMetadataEnvelope _envelope{};
     vector<byte> _blob;
-    vector<WireEntryRecord> _entries;
-    vector<WireBindingRecord> _bindings;
-    vector<WireTypeRecord> _types;
-    vector<WireRootConstantRecord> _rootConstants;
-    vector<WireVertexInputRecord> _vertexInputs;
-    vector<WireSamplerRecord> _samplers;
+    vector<ShaderArtifactEntryRecord> _entries;
+    vector<ShaderArtifactBindingRecord> _bindings;
+    vector<ShaderArtifactTypeRecord> _types;
+    vector<ShaderArtifactRootConstantRecord> _rootConstants;
+    vector<ShaderArtifactVertexInputRecord> _vertexInputs;
+    vector<ShaderArtifactSamplerRecord> _samplers;
 
     friend DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
         std::span<const byte>,
@@ -60,11 +56,10 @@ private:
 
 class DxilShaderArtifactView final {
 public:
-    const ShaderArtifactView& Generic() const noexcept { return _view; }
+    const ShaderArtifactView& Generic() const noexcept;
 
 private:
-    explicit DxilShaderArtifactView(ShaderArtifactView view) noexcept
-        : _view(std::move(view)) {}
+    explicit DxilShaderArtifactView(ShaderArtifactView view) noexcept;
 
     ShaderArtifactView _view;
 
@@ -75,11 +70,10 @@ private:
 
 class SpirvShaderArtifactView final {
 public:
-    const ShaderArtifactView& Generic() const noexcept { return _view; }
+    const ShaderArtifactView& Generic() const noexcept;
 
 private:
-    explicit SpirvShaderArtifactView(ShaderArtifactView view) noexcept
-        : _view(std::move(view)) {}
+    explicit SpirvShaderArtifactView(ShaderArtifactView view) noexcept;
 
     ShaderArtifactView _view;
 

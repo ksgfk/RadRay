@@ -1,6 +1,6 @@
-"""Compile the render test shaders in modules/render/tests/data to raw DXIL and SPIR-V.
+"""Compile registered gpu_impl/runtime test shaders to raw DXIL and SPIR-V.
 
-Each entry point becomes shader_bytecode/<source>.<entry>.<dxil|spirv>.bin. The render
+Each entry point becomes shader_bytecode/<source>.<entry>.<dxil|spirv>.bin. The gpu_impl
 tests read only these files, so a test process never loads DXC.
 """
 import argparse
@@ -8,14 +8,17 @@ from pathlib import Path
 import subprocess
 
 FIXTURES = (
-    ("compute", "TransformInput", "cs_6_0"),
-    ("compute", "ReadConstants", "cs_6_0"),
-    ("compute", "ReadPushConstants", "cs_6_0"),
-    ("compute", "SampleImage", "cs_6_0"),
-    ("compute", "CombineGroups", "cs_6_0"),
-    ("graphics", "FullscreenVS", "vs_6_0"),
-    ("graphics", "SolidPS", "ps_6_0"),
-    ("geometry", "VSMain", "vs_6_0"),
+    ("gpu_impl", "compute", "TransformInput", "cs_6_0"),
+    ("gpu_impl", "compute", "ReadConstants", "cs_6_0"),
+    ("gpu_impl", "compute", "ReadPushConstants", "cs_6_0"),
+    ("gpu_impl", "compute", "SampleImage", "cs_6_0"),
+    ("gpu_impl", "compute", "CombineGroups", "cs_6_0"),
+    ("gpu_impl", "graphics", "FullscreenVS", "vs_6_0"),
+    ("gpu_impl", "graphics", "SolidPS", "ps_6_0"),
+    ("gpu_impl", "lines", "LineVS", "vs_6_0"),
+    ("gpu_impl", "lines", "LinePS", "ps_6_0"),
+    ("gpu_impl", "geometry", "VSMain", "vs_6_0"),
+    ("runtime", "texture_upload", "LoadUploadedTexture", "cs_6_0"),
 )
 
 TARGETS = (
@@ -26,8 +29,8 @@ TARGETS = (
 
 def compile_fixtures(root, dxc, output_dir, environment=None):
     output_dir.mkdir(parents=True, exist_ok=True)
-    data = root / "modules/render/tests/data"
-    for source, entry, profile in FIXTURES:
+    for module, source, entry, profile in FIXTURES:
+        data = root / "modules" / module / "tests/data"
         for suffix, options in TARGETS:
             output = output_dir / f"{source}.{entry}.{suffix}.bin"
             result = subprocess.run([str(dxc), "-I", str(root / "shaderlib"), "-E", entry, "-T", profile,
@@ -47,7 +50,7 @@ def main():
         parser.error(f"DXC not found: {args.dxc}; restore the SDK manually or pass --dxc")
     if not compile_fixtures(root, args.dxc.resolve(), args.output_dir.resolve()):
         parser.error("shader compilation failed; see DXC diagnostics above")
-    print("Raw render fixtures updated. Run tools/compile_test_shaders.py to prepare and verify the complete bundle.")
+    print("Raw GPU fixtures updated. Run tools/compile_test_shaders.py to prepare and verify the complete bundle.")
 
 
 if __name__ == "__main__":

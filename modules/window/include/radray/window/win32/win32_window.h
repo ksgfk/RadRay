@@ -2,8 +2,18 @@
 
 #ifdef RADRAY_PLATFORM_WINDOWS
 
+#include <functional>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <atomic>
 
+#include <Eigen/Core>
+#include <sigslot/signal.hpp>
+
+#include <radray/nullable.h>
+#include <radray/types.h>
+#include <radray/window/input.h>
 #include <radray/window/native_window.h>
 #include <radray/platform/win32_headers.h>
 
@@ -95,7 +105,7 @@ public:
 
     bool IsValid() const noexcept override;
     void Destroy() noexcept override;
-    NativeWindowType GetType() const noexcept override { return NativeWindowType::Win32HWND; }
+    NativeWindowType GetType() const noexcept override;
 
     bool ShouldClose() const noexcept override;
     void* GetNativeHandler() const noexcept override;
@@ -121,7 +131,7 @@ public:
     float GetDpiScale() const noexcept override;
     Eigen::Vector2i ClientToScreen(Eigen::Vector2i pos) const noexcept override;
     Eigen::Vector2i ScreenToClient(Eigen::Vector2i pos) const noexcept override;
-    NativeDesktopCapabilities GetDesktopCapabilities() const noexcept override { return {true, true, true, true, true, true}; }
+    NativeDesktopCapabilities GetDesktopCapabilities() const noexcept override;
     bool SetCursor(NativeCursor cursor) noexcept override;
     std::optional<Eigen::Vector2i> GetDesktopMousePosition() const noexcept override;
     bool SetDesktopMousePosition(Eigen::Vector2i position) noexcept override;

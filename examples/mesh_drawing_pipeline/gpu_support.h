@@ -1,15 +1,29 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
+#include <radray/runtime/scene.h>
+#include <radray/runtime/frame_slot.h>
+#include <radray/shader/client.h>
+#include <radray/uri.h>
+#include <radray/image_data.h>
 #include <span>
 #include <string_view>
 
-#include <Eigen/Core>
-
+#include <radray/gpu/types.h>
+#include <radray/nullable.h>
+#include <radray/runtime/asset_handle.h>
+#include <radray/runtime/asset_manager.h>
+#include <radray/runtime/gpu_pipeline_layout.h>
+#include <radray/runtime/material_tag.h>
+#include <radray/types.h>
 #include <radray/runtime/gpu_env.h>
 #include <radray/runtime/gpu_device.h>
 #include <radray/runtime/vertex_input.h>
 #include <radray/runtime/material.h>
+#include <radray/runtime/pipeline_layout_registry.h>
+#include <radray/runtime/rdg.h>
+#include <radray/runtime/shader_asset.h>
 
 namespace radray::examples::mesh_drawing {
 
@@ -40,10 +54,15 @@ struct MaterialTagFilter {
 
 // 同一材质资源仍需结合顶点输入、Pass 附件和深度状态生成不同 PSO。
 struct MaterialPipelines {
-    const MaterialResource* Resource;
-    Nullable<unique_ptr<render::GraphicsPipelineState>> Depth{nullptr};
-    Nullable<unique_ptr<render::GraphicsPipelineState>> Color{nullptr};
-    Nullable<unique_ptr<render::GraphicsPipelineState>> Outline{nullptr};
+    AssetHandle<MaterialAsset> Material;
+    shared_ptr<GpuPipelineLayout> Layout;
+    Nullable<unique_ptr<gpu::GraphicsPipelineState>> Depth{nullptr};
+    Nullable<unique_ptr<gpu::GraphicsPipelineState>> Color{nullptr};
+    Nullable<unique_ptr<gpu::GraphicsPipelineState>> Outline{nullptr};
+    uint32_t AppliedShaderRevision{};
+    uint32_t AppliedMaterialRevision{};
+    uint32_t CompatibleShaderRevision{};
+    uint32_t CompatibleMaterialRevision{};
 };
 
 // 资源按依赖顺序声明，析构时逆序释放；仅供本教学样例使用。
@@ -52,49 +71,54 @@ struct GpuResources {
     GpuResources(const GpuResources&) = delete;
     GpuResources& operator=(const GpuResources&) = delete;
 
-    bool Initialize(render::RenderBackend backend, const std::filesystem::path& shaderDirectory);
+    bool Initialize(gpu::GpuBackend backend, const std::filesystem::path& shaderDirectory, Nullable<const shader::Client*> compiler = nullptr);
+    shader::DiagnosticResult<ShaderAsset> CompileCube(const shader::Client& compiler, const Uri& uri, bool swapColors);
+    std::optional<MaterialPipelines> PreparePipelines(const VertexInput& input, AssetHandle<MaterialAsset> material);
+    void SyncPipelines(const VertexInput& input, std::span<const AssetReloadEvent> events,
+                       Scene& scene, std::span<const MaterialProxyHandle> proxies, FrameSlot& slot);
     // Creates Device buffers and retains CPU bytes for the first frame's graph upload.
     bool PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices);
-    bool CreatePipelines(const VertexInput& input, const MaterialResource& resource);
+    bool CreatePipelines(const VertexInput& input, AssetHandle<MaterialAsset> material);
 
     uint32_t Width{800};
     uint32_t Height{600};
     Nullable<unique_ptr<Environment>> Env{nullptr};
     Nullable<unique_ptr<DeviceContext>> Device{nullptr};
-    Nullable<unique_ptr<render::Buffer>> VertexBuffer{nullptr};
-    Nullable<unique_ptr<render::Buffer>> IndexBuffer{nullptr};
+    Nullable<unique_ptr<gpu::Buffer>> VertexBuffer{nullptr};
+    Nullable<unique_ptr<gpu::Buffer>> IndexBuffer{nullptr};
     vector<byte> PendingVertexBytes;
     vector<byte> PendingIndexBytes;
-    Nullable<unique_ptr<render::Shader>> VertexShader{nullptr};
-    Nullable<unique_ptr<render::Shader>> PixelShader{nullptr};
-    Nullable<unique_ptr<render::BindingGroupLayout>> PassGroupLayout{nullptr};
-    Nullable<unique_ptr<render::PipelineLayout>> Layout{nullptr};
     MaterialTagTable MaterialTags;
+    unique_ptr<PipelineLayoutRegistry> LayoutRegistry;
+    unique_ptr<AssetManager> Assets;
+    AssetRef<ShaderAsset> Shader;
+    Nullable<shared_ptr<gpu::BindingGroupLayout>> PassGroupLayout{nullptr};
     MaterialTag OpaqueTag;
     MaterialTag TransparentTag;
     MaterialTag OutlineTag;
-    MaterialResource OpaqueResource;
-    MaterialResource TwoSidedResource;
-    MaterialResource TransparentResource;
+    AssetRef<MaterialAsset> OpaqueMaterial;
+    AssetRef<MaterialAsset> TwoSidedMaterial;
+    AssetRef<MaterialAsset> TransparentMaterial;
     vector<MaterialPipelines> Pipelines;
 };
 
 // Each slot owns distinct writable resources; release only after its allocator has reset.
 struct GpuFrameResources {
-    bool Initialize(const GpuResources& shared, uint32_t instanceCount);
-    // Requires the corresponding completion fence; saves the latest frame recorded into this slot.
-    bool SaveImage(const std::filesystem::path& output) const;
+    bool Initialize(const GpuResources& shared);
+    // Requires completion of the latest frame recorded into this slot.
+    std::optional<ImageData> ReadImage() const;
 
     uint32_t Width{0};
     uint32_t Height{0};
     uint64_t RowPitch{0};
-    Nullable<unique_ptr<render::Buffer>> InstanceBuffer{nullptr};
-    array<Nullable<unique_ptr<render::Buffer>>, 2> PassBuffers{};
-    Nullable<unique_ptr<render::Buffer>> Readback{nullptr};
-    array<Nullable<unique_ptr<render::ShaderParameterSet>>, 2> PassParameterSets{};
-    Nullable<unique_ptr<render::Fence>> CompletionFence{nullptr};
+    Nullable<unique_ptr<gpu::Buffer>> Readback{nullptr};
+    shared_ptr<gpu::BindingGroupLayout> PassGroupLayout;
+    Nullable<unique_ptr<gpu::Fence>> CompletionFence{nullptr};
     uint64_t CompletionValue{0};
 };
+
+bool SyncMaterialProxies(const AssetManager& assets, Scene& scene, std::span<const MaterialInstance> instances,
+                         std::span<const MaterialProxyHandle> proxies, std::span<uint32_t> appliedRevisions);
 
 bool PrepareOutputDirectory(const std::filesystem::path& output);
 

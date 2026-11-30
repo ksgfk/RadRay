@@ -1,11 +1,13 @@
 #pragma once
 
-#include <cstddef>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
 
+#include <radray/hash.h>
 #include <radray/types.h>
+#include <radray/gpu/types.h>
 #include <radray/shader/diagnostic_result.h>
 
 namespace radray::shader {
@@ -19,12 +21,25 @@ inline constexpr uint16_t kShaderDiscoveryWireSchemaVersion = 3;
 inline constexpr uint32_t kShaderContractWireMagic = 0x54434452u;  // "RDCT" in little-endian bytes.
 inline constexpr uint16_t kShaderContractWireSchemaVersion = 1;
 inline constexpr uint16_t kShaderCompilerAbiVersion = 5;
-inline constexpr uint16_t kShaderMetadataSchemaVersion = 8;
-inline constexpr uint64_t kShaderToolchainIdentity = 0x0000000001090214ull;
+inline constexpr uint16_t kShaderMetadataSchemaVersion = 10;
+inline constexpr uint64_t kShaderToolchainIdentity = 0x0000000001090216ull;
 inline constexpr uint32_t kShaderNoType = 0xffffffffu;
 inline constexpr uint32_t kShaderNoSampler = 0xffffffffu;
 inline constexpr uint32_t kShaderTypeFlagRowMajor = 0x1u;
 inline constexpr uint32_t kShaderTypeFlagMask = kShaderTypeFlagRowMajor;
+
+// Schema 10 sampler fields encode Vulkan enumerants. The reflector converts them to the RHI sampler state.
+inline constexpr uint32_t kShaderSamplerMaxFilter = 1;         // NEAREST, LINEAR
+inline constexpr uint32_t kShaderSamplerMaxMipmapMode = 1;     // NEAREST, LINEAR
+inline constexpr uint32_t kShaderSamplerMaxAddressMode = 4;    // REPEAT .. MIRROR_CLAMP_TO_EDGE
+inline constexpr uint32_t kShaderSamplerMaxCompareOp = 7;      // NEVER .. ALWAYS
+inline constexpr uint32_t kShaderSamplerMaxBorderColor = 5;    // FLOAT_TRANSPARENT_BLACK .. INT_OPAQUE_WHITE
+inline constexpr uint32_t kShaderSamplerMaxReductionMode = 2;  // WEIGHTED_AVERAGE, MIN, MAX
+inline constexpr uint32_t kShaderSamplerAddressModeMirrorClampToEdge = 4;
+inline constexpr uint32_t kShaderSamplerReductionModeWeightedAverage = 0;
+inline constexpr uint32_t kShaderSamplerFlagUnnormalizedCoordinates = 0x1u;
+inline constexpr uint32_t kShaderSamplerFlagMask = kShaderSamplerFlagUnnormalizedCoordinates;
+inline constexpr float kShaderSamplerLodClampNone = 1000.0f;
 
 enum class ShaderTarget : uint8_t {
     DXIL = 0,
@@ -57,22 +72,7 @@ enum class ShaderKind : uint8_t {
     Compute = 1,
 };
 
-// Persisted values used by WireBindingRecord::Type. These are the logical resource kinds the
-// compiler's declaration table saw; each target decides on its own how a kind lands.
-enum class ShaderBindingKind : uint32_t {
-    CBuffer = 1,
-    TypedBuffer = 2,
-    RWTypedBuffer = 3,
-    StructuredBuffer = 4,
-    RWStructuredBuffer = 5,
-    RawBuffer = 6,
-    RWRawBuffer = 7,
-    Texture = 8,
-    RWTexture = 9,
-    Sampler = 10,
-};
-
-// Persisted values used by WireBindingRecord::Placement: where the [RootSignature] policy put
+// Persisted values used by ShaderArtifactBindingRecord::Placement: where the [RootSignature] policy put
 // the binding. StaticSampler owns no descriptor table slot; on Vulkan the same policy slot
 // arrives as Table plus a SamplerIndex.
 enum class ShaderBindingPlacement : uint32_t {
@@ -81,7 +81,7 @@ enum class ShaderBindingPlacement : uint32_t {
     StaticSampler = 2,
 };
 
-// Persisted values used by WireTypeRecord::Kind.
+// Persisted values used by ShaderArtifactTypeRecord::Kind.
 enum class ShaderTypeKind : uint32_t {
     Scalar = 1,
     Vector = 2,
@@ -91,7 +91,7 @@ enum class ShaderTypeKind : uint32_t {
     Member = 6,
 };
 
-// Persisted values used by WireTypeRecord::ScalarKind. None is for struct roots
+// Persisted values used by ShaderArtifactTypeRecord::ScalarKind. None is for struct roots
 // and struct-typed arrays whose element identity is TypeIndex.
 enum class ShaderScalarKind : uint32_t {
     None = 0,
@@ -110,24 +110,12 @@ enum class SpirvTargetEnvironment : uint32_t {
     Vulkan1_2 = 0,
 };
 
-struct Hash128 {
-    array<uint8_t, 16> Bytes{};
-
-    friend bool operator==(const Hash128&, const Hash128&) noexcept = default;
-    friend auto operator<=>(const Hash128&, const Hash128&) noexcept = default;
-
-    string ToHex() const;
-};
-
 using ContractHash = Hash128;
 using BytecodeHash = Hash128;
 // Digest of the target-independent layout the compiler published. The resolved, target-typed
 // layout is derived from it and digested separately, so this is not a program identity on its own.
 using BasePipelineLayoutHash = Hash128;
 using GpuArtifactHash = Hash128;
-
-static_assert(sizeof(Hash128) == 16);
-static_assert(std::is_standard_layout_v<Hash128> && std::is_trivially_copyable_v<Hash128>);
 
 struct WireBlobRange {
     uint32_t Offset{0};
@@ -140,89 +128,7 @@ struct WireBlobRange {
     }
 };
 
-// Maps a wire binding Type code (WireBindingRecord::Type) to its binding namespace. This is
-// part of the persisted wire contract so both the decoder and backend layout conversion agree.
-inline constexpr uint32_t GetWireBindingNamespace(uint32_t type) noexcept {
-    switch (static_cast<ShaderBindingKind>(type)) {
-        case ShaderBindingKind::CBuffer:
-            return 0;
-        case ShaderBindingKind::TypedBuffer:
-        case ShaderBindingKind::StructuredBuffer:
-        case ShaderBindingKind::RawBuffer:
-        case ShaderBindingKind::Texture:
-            return 1;
-        case ShaderBindingKind::RWTypedBuffer:
-        case ShaderBindingKind::RWStructuredBuffer:
-        case ShaderBindingKind::RWRawBuffer:
-        case ShaderBindingKind::RWTexture:
-            return 2;
-        case ShaderBindingKind::Sampler:
-            return 3;
-    }
-    return 0xffffffffu;
-}
-
-// A root descriptor is bound by GPU address, so only single-declaration buffers can take that
-// placement. Textures and typed buffers need a descriptor either way.
-constexpr bool CanBeRootDescriptor(ShaderBindingKind kind) noexcept {
-    switch (kind) {
-        case ShaderBindingKind::CBuffer:
-        case ShaderBindingKind::StructuredBuffer:
-        case ShaderBindingKind::RWStructuredBuffer:
-        case ShaderBindingKind::RawBuffer:
-        case ShaderBindingKind::RWRawBuffer:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// Logical resource kind classification. These are properties of the wire kind itself, so they are
-// named once here instead of being re-derived by every backend that has to pick a native descriptor
-// type or a required buffer usage.
-constexpr bool IsUniformBufferKind(ShaderBindingKind kind) noexcept {
-    return kind == ShaderBindingKind::CBuffer;
-}
-
-constexpr bool IsTexelBufferKind(ShaderBindingKind kind) noexcept {
-    return kind == ShaderBindingKind::TypedBuffer || kind == ShaderBindingKind::RWTypedBuffer;
-}
-
-constexpr bool IsImageKind(ShaderBindingKind kind) noexcept {
-    return kind == ShaderBindingKind::Texture || kind == ShaderBindingKind::RWTexture;
-}
-
-constexpr bool IsWritableKind(ShaderBindingKind kind) noexcept {
-    switch (kind) {
-        case ShaderBindingKind::RWTypedBuffer:
-        case ShaderBindingKind::RWStructuredBuffer:
-        case ShaderBindingKind::RWRawBuffer:
-        case ShaderBindingKind::RWTexture:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// Vulkan enumerant ranges the wire is allowed to carry, plus the one flag bit and the "no clamp"
-// LOD value. radrayshader cannot include volk, so the bounds are named here: the decoder validates
-// against them and radrayrender static_asserts them against the real Vulkan enums, which is what
-// keeps the two definitions from drifting apart.
-inline constexpr uint32_t kShaderSamplerMaxFilter = 1;         // NEAREST, LINEAR
-inline constexpr uint32_t kShaderSamplerMaxMipmapMode = 1;     // NEAREST, LINEAR
-inline constexpr uint32_t kShaderSamplerMaxAddressMode = 4;    // REPEAT .. MIRROR_CLAMP_TO_EDGE
-inline constexpr uint32_t kShaderSamplerMaxCompareOp = 7;      // NEVER .. ALWAYS
-inline constexpr uint32_t kShaderSamplerMaxBorderColor = 5;    // FLOAT_TRANSPARENT_BLACK .. INT_OPAQUE_WHITE
-inline constexpr uint32_t kShaderSamplerMaxReductionMode = 2;  // WEIGHTED_AVERAGE, MIN, MAX
-inline constexpr uint32_t kShaderSamplerAddressModeMirrorClampToEdge = 4;
-inline constexpr uint32_t kShaderSamplerReductionModeWeightedAverage = 0;
-inline constexpr uint32_t kShaderSamplerFlagUnnormalizedCoordinates = 0x1u;
-inline constexpr uint32_t kShaderSamplerFlagMask = kShaderSamplerFlagUnnormalizedCoordinates;
-inline constexpr float kShaderSamplerLodClampNone = 1000.0f;
-
-// Wire records 依赖定宽成员的自然布局：每个字段都是自对齐的整数类型，或由这类整数组成的
-// `WireBlobRange`/`Hash128`，因此不会插入 padding，标准 ABI 布局与持久化的字节格式完全一致。
-// 下方的 static_assert(size) 会把任何会改变布局的未来 ABI 变化变成编译错误，而不是静默的 wire 破坏。
+// Metadata envelope and decoded logical records.
 struct WireMetadataEnvelope {
     uint32_t Magic{kShaderWireMagic};
     uint16_t SchemaVersion{kShaderMetadataSchemaVersion};
@@ -237,7 +143,7 @@ struct WireMetadataEnvelope {
     WireBlobRange RootConstantRecords{};
     WireBlobRange VertexInputRecords{};
     // Immutable sampler states in policy slot order, referenced by
-    // WireBindingRecord::SamplerIndex. Published on the SPIR-V lane only.
+    // ShaderArtifactBindingRecord::SamplerIndex. Published on the SPIR-V lane only.
     WireBlobRange SamplerRecords{};
     // Serialized root signature carrier. Published on the DXIL lane only, where it stays the
     // sole authority for explicit topology.
@@ -250,21 +156,19 @@ struct WireMetadataEnvelope {
     GpuArtifactHash GpuArtifact{};
 };
 
-struct WireEntryRecord {
+struct ShaderArtifactEntryRecord {
     WireBlobRange Name{};
     uint8_t Stage{0};
     uint8_t Flags{0};
-    uint16_t Reserved{0};
     uint32_t InterfaceOffset{0};
     uint32_t InterfaceSize{0};
-    uint32_t Reserved2{0};
 };
 
-struct WireBindingRecord {
+struct ShaderArtifactBindingRecord {
     WireBlobRange Name{};
     uint32_t Group{0};
     uint32_t Binding{0};
-    uint32_t Type{0};
+    uint32_t Type{0};  // Schema 10 binding kind code. See DecodeBindingKind and EncodeBindingKind.
     uint32_t Count{0};
     uint32_t StageMask{0};
     uint32_t Placement{static_cast<uint32_t>(ShaderBindingPlacement::Table)};
@@ -272,9 +176,10 @@ struct WireBindingRecord {
     uint32_t Flags{0};
     // Lane-local root struct that owns this declaration's CPU payload.
     uint32_t TypeIndex{kShaderNoType};
+    uint32_t BufferByteSize{0};
 };
 
-struct WireTypeRecord {
+struct ShaderArtifactTypeRecord {
     WireBlobRange Name{};
     uint32_t ParentIndex{0xffffffffu};
     uint32_t Kind{0};
@@ -288,9 +193,12 @@ struct WireTypeRecord {
     uint32_t ScalarKind{0};
     uint32_t RowCount{0};
     uint32_t ColumnCount{0};
+    uint32_t ElementKind{0};
+    uint32_t ElementSize{0};
+    uint32_t MatrixStride{0};
 };
 
-struct WireRootConstantRecord {
+struct ShaderArtifactRootConstantRecord {
     // Declaration name of the push block. The push handle table is keyed on it.
     WireBlobRange Name{};
     uint32_t RegisterSpace{0};
@@ -303,10 +211,8 @@ struct WireRootConstantRecord {
     uint32_t TypeIndex{kShaderNoType};
 };
 
-// A static sampler state in Vulkan terms: every field holds the official Vulkan enumerant value
-// so the backend consumes it without a second mapping table. The shader module deliberately does
-// not include volk; radrayrender static_asserts these against the real enums.
-struct WireSamplerRecord {
+// Full immutable sampler state encoded in Vulkan terms.
+struct ShaderArtifactSamplerRecord {
     uint32_t MagFilter{0};
     uint32_t MinFilter{0};
     uint32_t MipmapMode{0};
@@ -325,7 +231,7 @@ struct WireSamplerRecord {
     // bit 0: unnormalized coordinates.
     uint32_t Flags{0};
 
-    friend bool operator==(const WireSamplerRecord&, const WireSamplerRecord&) noexcept = default;
+    friend bool operator==(const ShaderArtifactSamplerRecord&, const ShaderArtifactSamplerRecord&) noexcept = default;
 };
 
 enum class ShaderVertexComponentType : uint32_t {
@@ -334,7 +240,7 @@ enum class ShaderVertexComponentType : uint32_t {
     UnsignedInteger = 3,
 };
 
-struct WireVertexInputRecord {
+struct ShaderArtifactVertexInputRecord {
     WireBlobRange Semantic{};
     uint32_t SemanticIndex{0};
     uint32_t Location{0};
@@ -345,26 +251,7 @@ struct WireVertexInputRecord {
 
 static_assert(sizeof(WireBlobRange) == 8);
 static_assert(sizeof(WireMetadataEnvelope) == 152);
-static_assert(sizeof(WireEntryRecord) == 24);
-static_assert(sizeof(WireBindingRecord) == 44);
-static_assert(offsetof(WireBindingRecord, TypeIndex) == 40);
-static_assert(sizeof(WireTypeRecord) == 52);
-static_assert(offsetof(WireTypeRecord, ScalarKind) == 40);
-static_assert(sizeof(WireRootConstantRecord) == 36);
-static_assert(offsetof(WireRootConstantRecord, TypeIndex) == 32);
-static_assert(sizeof(WireSamplerRecord) == 64);
-static_assert(sizeof(WireVertexInputRecord) == 28);
 static_assert(std::is_trivially_copyable_v<WireMetadataEnvelope>);
-static_assert(std::is_trivially_copyable_v<WireEntryRecord>);
-static_assert(std::is_trivially_copyable_v<WireBindingRecord>);
-static_assert(std::is_trivially_copyable_v<WireTypeRecord>);
-static_assert(std::is_trivially_copyable_v<WireRootConstantRecord>);
-static_assert(std::is_trivially_copyable_v<WireSamplerRecord>);
-
-bool ValidateWireMetadataEnvelope(
-    std::span<const byte> blob,
-    ShaderTarget expectedTarget,
-    const GpuArtifactHash& expectedGpuArtifact) noexcept;
 
 struct KeywordGroup {
     string Name;
@@ -440,6 +327,7 @@ struct CompileTargetLane {
     vector<byte> Metadata;
 };
 
+using DiscoveryResult = DiagnosticResult<ShaderContract>;
 using CompileVariantResult = DiagnosticResult<vector<CompileTargetLane>>;
 
 bool IsLogicalSourceName(std::string_view sourceName) noexcept;
@@ -455,5 +343,43 @@ DiagnosticResult<vector<byte>> EncodeCanonicalCompileVariantRequest(
 
 DiagnosticResult<vector<byte>> EncodeSourceContractRequest(
     const SourceContractRequest& request);
+
+DiscoveryResult DecodeWireShaderContract(std::span<const byte> blob);
+
+// Convert between the schema 10 code in ShaderArtifactBindingRecord::Type and a GPU kind. Unknown inputs return nullopt.
+std::optional<gpu::BindingKind> DecodeBindingKind(uint32_t wireCode) noexcept;
+std::optional<uint32_t> EncodeBindingKind(gpu::BindingKind kind) noexcept;
+
+// Schema 10, explicit little-endian encoding. No C++ object layout is persisted.
+// Record encoders check representable ranges; artifact validation checks semantic constraints.
+// Input/output spans must match the record size. Failure leaves output unchanged.
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactEntryRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactEntryRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactEntryRecord& output) noexcept;
+
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactBindingRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactBindingRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactBindingRecord& output) noexcept;
+
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactTypeRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactTypeRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactTypeRecord& output) noexcept;
+
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactRootConstantRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactRootConstantRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactRootConstantRecord& output) noexcept;
+
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactVertexInputRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactVertexInputRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactVertexInputRecord& output) noexcept;
+
+uint32_t GetShaderMetadataRecordSize(const ShaderArtifactSamplerRecord& record) noexcept;
+bool EncodeShaderMetadataRecord(const ShaderArtifactSamplerRecord& record, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactSamplerRecord& output) noexcept;
+
+bool EncodeShaderMetadataEnvelope(const WireMetadataEnvelope& envelope, std::span<byte> output) noexcept;
+bool DecodeShaderMetadataEnvelope(std::span<const byte> input, WireMetadataEnvelope& output) noexcept;
+
+bool ValidateWireMetadataEnvelope(std::span<const byte> blob, ShaderTarget expectedTarget, const GpuArtifactHash& expectedGpuArtifact) noexcept;
 
 }  // namespace radray::shader

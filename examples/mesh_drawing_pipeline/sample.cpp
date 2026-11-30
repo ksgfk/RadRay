@@ -17,12 +17,14 @@
 // 构建和运行入口见 docs/guide/build-test.md 的 Mesh Drawing Pipeline 教学样例。
 
 namespace radray::examples::mesh_drawing {
-int RunSample(render::RenderBackend backend, const std::filesystem::path& shaderDirectory,
-              const std::filesystem::path& output, uint32_t slotCount, uint32_t frameCount) {
-    if (slotCount == 0 || frameCount < 2) return 2;
+int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirectory,
+              const std::filesystem::path& output, uint32_t slotCount, uint32_t frameCount, bool hotReload) {
+    if (slotCount == 0 || frameCount < (hotReload ? 3u : 2u)) return 2;
     if (!PrepareOutputDirectory(output)) return 2;
     GpuResources gpu;
-    if (!gpu.Initialize(backend, shaderDirectory)) return 3;
+    std::optional<shader::Client> compiler;
+    if (hotReload) compiler.emplace();
+    if (!gpu.Initialize(backend, shaderDirectory, compiler ? &*compiler : nullptr)) return 3;
 
     // 步骤 1：准备一份立方体几何，再把索引分成两个 Section。
     // 为什么：submesh 是索引范围与材质槽，所有立方体和 Section 都能共享同一份顶点缓冲。
@@ -42,49 +44,41 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     if (!gpu.PrepareGeometry(std::as_bytes(std::span{vertices}), indices)) return 3;
 
     VertexInput vertexInput;
-    vertexInput.Layouts.push_back({0, sizeof(vertices[0]), render::VertexStepMode::Vertex});
-    vertexInput.Layouts.push_back({1, sizeof(InstanceData), render::VertexStepMode::Instance});
-    vertexInput.Attributes.push_back({0, 0, "POSITION", 0, render::VertexFormat::FLOAT32X3, 0});
+    vertexInput.Layouts.push_back({0, sizeof(vertices[0]), gpu::VertexStepMode::Vertex});
+    vertexInput.Layouts.push_back({1, sizeof(InstanceData), gpu::VertexStepMode::Instance});
+    vertexInput.Attributes.push_back({0, 0, "POSITION", 0, gpu::VertexFormat::FLOAT32X3});
     for (uint32_t column = 0; column < 4; ++column) {
-        vertexInput.Attributes.push_back({1, column * 16, "INST_COL", column, render::VertexFormat::FLOAT32X4, column + 1});
+        vertexInput.Attributes.push_back({1, column * 16, "INST_COL", column, gpu::VertexFormat::FLOAT32X4});
     }
     VertexInputStream stream;
     stream.Buffer = gpu.VertexBuffer.Get();
     stream.Size = sizeof(vertices);
     vertexInput.Streams.push_back(stream);
-    if (!gpu.CreatePipelines(vertexInput, gpu.OpaqueResource) ||
-        !gpu.CreatePipelines(vertexInput, gpu.TwoSidedResource) ||
-        !gpu.CreatePipelines(vertexInput, gpu.TransparentResource)) return 3;
+    if (!gpu.CreatePipelines(vertexInput, gpu.OpaqueMaterial) ||
+        !gpu.CreatePipelines(vertexInput, gpu.TwoSidedMaterial) ||
+        !gpu.CreatePipelines(vertexInput, gpu.TransparentMaterial)) return 3;
     RADRAY_INFO_LOG("步骤 1：一份顶点/索引缓冲，两个 Section，已准备 Depth/Color/Outline/Transparent 所需 PSO");
 
-    // 步骤 M2：声明材质参数默认值，再创建只覆盖参数的 MaterialInstance。
-    // 为什么：蓝色和绿色可以共享 shader 与固定性质，改变颜色无需复制几何或重新创建 PSO。
-    // UE5 对照：Engine/Public/Materials/Material.h 的 UMaterial；MaterialInstance.h 的 UMaterialInstance；
-    // MaterialInstanceDynamic.h 的 UMaterialInstanceDynamic::SetScalarParameterValue。
-    // 本例简化：无 UObject/材质图/多层父实例；双面描边和透明各由独立 Resource 表达，参数不改变 shader 变体。
-    const array<MaterialParameter, 2> declarations{{{"BaseColor", array<float, 4>{0.72f, 0.25f, 0.09f, 1}},
-                                                    {"Brightness", 1.0f}}};
-    const auto opaqueMaterial = Material::Create(gpu.OpaqueResource, declarations);
-    const auto twoSidedMaterial = Material::Create(gpu.TwoSidedResource, declarations);
-    const auto transparentMaterial = Material::Create(gpu.TransparentResource, declarations);
-    if (!opaqueMaterial || !twoSidedMaterial || !transparentMaterial) return 4;
-    const auto baseColorIndex = opaqueMaterial->FindParameter("BaseColor");
-    const auto brightnessIndex = opaqueMaterial->FindParameter("Brightness");
+    const auto opaqueMaterial = gpu.OpaqueMaterial.GetHandle();
+    const auto twoSidedMaterial = gpu.TwoSidedMaterial.GetHandle();
+    const auto transparentMaterial = gpu.TransparentMaterial.GetHandle();
+    const auto baseColorIndex = gpu.Assets->Get(opaqueMaterial)->FindParameter("BaseColor");
+    const auto brightnessIndex = gpu.Assets->Get(opaqueMaterial)->FindParameter("Brightness");
     if (!baseColorIndex || !brightnessIndex) return 4;
     const MaterialParameterIndices parameters{*baseColorIndex, *brightnessIndex};
     array<MaterialInstance, 8> instances{
-        MaterialInstance{*opaqueMaterial}, MaterialInstance{*opaqueMaterial},
-        MaterialInstance{*opaqueMaterial}, MaterialInstance{*opaqueMaterial},
-        MaterialInstance{*twoSidedMaterial}, MaterialInstance{*twoSidedMaterial},
-        MaterialInstance{*transparentMaterial}, MaterialInstance{*transparentMaterial}};
-    if (!instances[1].SetParameter(parameters.BaseColor, array<float, 4>{0.12f, 0.58f, 0.88f, 1}) ||
-        !instances[2].SetParameter(parameters.BaseColor, array<float, 4>{0.18f, 0.68f, 0.30f, 1}) ||
-        !instances[3].SetParameter(parameters.BaseColor, array<float, 4>{0.55f, 0.90f, 0.18f, 1}) ||
-        !instances[4].SetParameter(parameters.BaseColor, array<float, 4>{0.54f, 0.24f, 0.75f, 1}) ||
-        !instances[5].SetParameter(parameters.BaseColor, array<float, 4>{0.92f, 0.42f, 0.62f, 1}) ||
-        !instances[6].SetParameter(parameters.BaseColor, array<float, 4>{0.08f, 0.70f, 1.0f, 0.38f}) ||
-        !instances[7].SetParameter(parameters.BaseColor, array<float, 4>{0.25f, 0.90f, 1.0f, 0.48f}) ||
-        !instances[2].SetParameter(parameters.Brightness, 0.5f)) return 4;
+        MaterialInstance{opaqueMaterial}, MaterialInstance{opaqueMaterial},
+        MaterialInstance{opaqueMaterial}, MaterialInstance{opaqueMaterial},
+        MaterialInstance{twoSidedMaterial}, MaterialInstance{twoSidedMaterial},
+        MaterialInstance{transparentMaterial}, MaterialInstance{transparentMaterial}};
+    if (!instances[1].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.12f, 0.58f, 0.88f, 1}) ||
+        !instances[2].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.18f, 0.68f, 0.30f, 1}) ||
+        !instances[3].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.55f, 0.90f, 0.18f, 1}) ||
+        !instances[4].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.54f, 0.24f, 0.75f, 1}) ||
+        !instances[5].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.92f, 0.42f, 0.62f, 1}) ||
+        !instances[6].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.08f, 0.70f, 1.0f, 0.38f}) ||
+        !instances[7].SetParameter(*gpu.Assets, parameters.BaseColor, array<float, 4>{0.25f, 0.90f, 1.0f, 0.48f}) ||
+        !instances[2].SetParameter(*gpu.Assets, parameters.Brightness, 0.5f)) return 4;
 
     // 步骤 2：登记五个 Primitive，给每个 Section 对应的 Batch 设置样例 Pass 参与规则。
     // 为什么：候选物体可以相同，Pass 接受的 Batch 却不同；同一 Primitive 的不同 Section 也可以走不同路径。
@@ -93,10 +87,10 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     // Engine/Private/StaticMeshSceneProxy.cpp 的 GetMeshElement / DrawStaticElements 把 Section 组织为 Batch。
     // 本例简化：BatchPassPolicy 单独保存在样例中；Scene 只拥有 Proxy，用户材质和实例在外部存活。
     Scene scene;
-    array<MaterialHandle, 8> materials;
+    array<MaterialProxyHandle, 8> materials;
     for (size_t index = 0; index < materials.size(); ++index) {
         MaterialRenderProxy proxy;
-        proxy.Update(instances[index]);
+        proxy.Update(*gpu.Assets, instances[index]);
         materials[index] = scene.AddMaterial(std::move(proxy));
     }
 
@@ -149,7 +143,7 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     PassContext pass{projection * view,
                      {0, 0, float(gpu.Width), float(gpu.Height), 0, 1},
                      {0, 0, gpu.Width, gpu.Height}};
-    if (backend == render::RenderBackend::Vulkan) {
+    if (backend == gpu::GpuBackend::Vulkan) {
         pass.ViewportRect.Y = float(gpu.Height);
         pass.ViewportRect.Height = -float(gpu.Height);
     }
@@ -161,7 +155,10 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     auto scheduler = FrameScheduler::Create(*gpu.Device, std::move(pipeline), slotCount);
     if (!scheduler) return 3;
     RADRAY_INFO_LOG("多槽帧循环：{} 个 Slot，连续渲染 {} 帧；Frame 1 更新绿色材质，结束后保存最后一帧", slotCount, frameCount);
-    scheduler->RunFrame(scene);
+    drawing->SetInput(scene);
+    scene.SyncCachedMeshDrawCommands(drawing->GetMeshPassRegistrations());
+    scheduler->RunFrame();
+    drawing->ClearInput();
 
     vector<array<std::optional<MeshDrawCommand>, 4>> originalCommands;
     MaterialConstants originalGreen;
@@ -181,15 +178,18 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     if (originalGreen.Color != array<float, 4>{0.09f, 0.34f, 0.15f, 1.0f}) return 4;
     // 步骤 M3：只更新绿色侧面的 Proxy；Scene 只标脏引用该材质的 Batch。
     // UE5 对照：材质渲染代理更新使相关静态 MeshDrawCommand 失效；视图常量不进入缓存。
-    if (!instances[2].SetParameter(parameters.Brightness, 1.0f)) return 4;
+    if (!instances[2].SetParameter(*gpu.Assets, parameters.Brightness, 1.0f)) return 4;
     RADRAY_INFO_LOG("材质同步前：实例 Brightness={}，Proxy 仍为 {}",
-                    std::get<float>(*instances[2].GetParameter(parameters.Brightness)),
+                    std::get<float>(*instances[2].GetParameter(*gpu.Assets, parameters.Brightness)),
                     std::get<float>(*(*scene.GetMaterial(materials[2])).GetParameter(parameters.Brightness)));
     MaterialRenderProxy editedProxy;
-    editedProxy.Update(instances[2]);
+    editedProxy.Update(*gpu.Assets, instances[2]);
     if (!scene.UpdateMaterial(materials[2], std::move(editedProxy))) return 4;
-    RADRAY_INFO_LOG("材质同步后：{} 个 Batch 标脏，八个实例共享三份 Resource 和六个 PSO", scene.GetDirtyBatches().size());
-    scheduler->RunFrame(scene);
+    RADRAY_INFO_LOG("材质同步后：{} 个 Batch 标脏，八个实例共享三份 MaterialAsset 和六个 PSO", scene.GetDirtyBatches().size());
+    drawing->SetInput(scene);
+    scene.SyncCachedMeshDrawCommands(drawing->GetMeshPassRegistrations());
+    scheduler->RunFrame();
+    drawing->ClearInput();
     if (scene.HasDirtyBatches()) return 4;
     size_t rebuiltBatches = 0;
     for (size_t index = 0; index < policies.size(); ++index) {
@@ -220,31 +220,94 @@ int RunSample(render::RenderBackend backend, const std::filesystem::path& shader
     RADRAY_INFO_LOG("增量缓存验证：仅绿色材质的 {} 个 Batch 重建，其余 {} 个 Batch 的驻留状态索引保持不变", rebuiltBatches, policies.size() - rebuiltBatches);
     RADRAY_INFO_LOG("命令颜色验证：绿色材质 Brightness 从 0.5 更新为 1.0，缓存 PushConstants 的 RGB 已翻倍，alpha 保持不变");
 
+    array<uint32_t, 8> proxyRevisions{};
+    for (size_t i = 0; i < instances.size(); ++i) proxyRevisions[i] = gpu.Assets->GetRevision(instances[i].GetMaterial().Untyped());
+    bool published = false;
     for (uint32_t frame = 2; frame < frameCount; ++frame) {
-        scheduler->RunFrame(scene);
+        auto& slot = scheduler->BeginFrame();
+        std::optional<AssetTransaction> pending;
+        if (frame == 2 && compiler) {
+            const auto uri = Uri::TryCreate("virtual://shaders/cube.hlsl");
+            if (!uri) return 3;
+            auto next = gpu.CompileCube(*compiler, *uri, true);
+            if (next.Succeeded()) {
+                pending.emplace(*gpu.Assets);
+                pending->StageReplace(gpu.Shader, std::move(*next.Value));
+            } else {
+                RADRAY_ERR_LOG("{}", next.Diagnostics);
+            }
+        }
+        AssetCommitResult commit;
+        if (pending || gpu.Assets->HasPendingGarbage()) {
+            auto* retired = slot.Emplace<AssetGarbageBatch>();
+            gpu.Assets->CollectGarbage(*retired);
+            if (pending) {
+                commit = gpu.Assets->Commit(std::move(*pending), *retired);
+                published = commit.Succeeded;
+                if (!published) RADRAY_ERR_LOG("{}", commit.Diagnostic);
+            }
+        }
+        if (!SyncMaterialProxies(*gpu.Assets, scene, instances, materials, proxyRevisions)) return 4;
+        gpu.SyncPipelines(vertexInput, commit.Events, scene, materials, slot);
+        drawing->SetInput(scene);
+        scene.SyncCachedMeshDrawCommands(drawing->GetMeshPassRegistrations());
+        scheduler->RunFrame();
+        drawing->ClearInput();
     }
     scheduler->WaitIdle();
-    if (!drawing->SaveImage((frameCount - 1) % slotCount, output)) return 6;
+    auto image = drawing->ReadImage((frameCount - 1) % slotCount);
+    if (!image || !image->WritePNG({output.string(), false})) return 6;
+    RADRAY_INFO_LOG("PNG 已写入：{}", output.string());
+    if (hotReload) {
+        if (!published) return 3;
+        const auto shaderRevision = gpu.Assets->GetRevision(gpu.Shader.Untyped());
+        for (const auto& pipelines : gpu.Pipelines) {
+            if (!pipelines.Color || pipelines.AppliedShaderRevision != shaderRevision ||
+                pipelines.AppliedMaterialRevision != gpu.Assets->GetRevision(pipelines.Material.Untyped())) {
+                RADRAY_ERR_LOG("热替换验收失败：最后一帧材质 {} 的 PSO 尚未追平已提交版本", pipelines.Material);
+                return 3;
+            }
+        }
+    }
+    // Slot 1 still contains the last pre-publication frame until it is reused.
+    if (published && frameCount - 2 < slotCount) {
+        const auto before = drawing->ReadImage(1);
+        if (!before || before->GetSize() != image->GetSize()) return 6;
+        size_t swapped = 0;
+        for (size_t i = 0; i < image->GetSize(); i += 4) {
+            const auto* oldColor = before->Data.get() + i;
+            const auto* newColor = image->Data.get() + i;
+            if (oldColor[0] != oldColor[2] && oldColor[0] == newColor[2] && oldColor[2] == newColor[0] &&
+                oldColor[1] == newColor[1] && oldColor[3] == newColor[3]) ++swapped;
+        }
+        RADRAY_INFO_LOG("热替换前后帧读回：{} 个像素交换红蓝通道", swapped);
+        if (!swapped) return 6;
+    }
     RADRAY_INFO_LOG("多槽帧循环完成：{} 帧、{} 个 Slot，所有在途帧已完成并重置录制存储", frameCount, slotCount);
     return 0;
 }
 
 int SampleMain(int argc, char** argv) {
 #if defined(_WIN32)
-    auto backend = render::RenderBackend::D3D12;
+    auto backend = gpu::GpuBackend::D3D12;
 #else
-    auto backend = render::RenderBackend::Vulkan;
+    auto backend = gpu::GpuBackend::Vulkan;
 #endif
     const std::filesystem::path root{RADRAY_SAMPLE_ROOT};
     auto shaderDirectory = root / "build/mesh_drawing_pipeline/shaders";
     std::filesystem::path output;
     uint32_t slotCount = 2;
     uint32_t frameCount = 6;
+    bool hotReload = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option{argv[i]};
+        if (option == "--hot-reload") {
+            hotReload = true;
+            continue;
+        }
         if (option == "--help" || option == "-h") {
             fmt::print(
-                "用法：radray_mesh_drawing_sample [--backend d3d12|vulkan] [--shader-dir 目录] [--output 图片.png] [--slots 槽数] [--frames 帧数]\n"
+                "用法：radray_mesh_drawing_sample [--backend d3d12|vulkan] [--shader-dir 目录] [--output 图片.png] [--slots 槽数] [--frames 帧数] [--hot-reload]\n"
                 "默认双槽六帧；槽数必须大于 0，帧数至少为 2。先运行 examples/mesh_drawing_pipeline/compile_shaders.py。\n");
             return 0;
         }
@@ -259,9 +322,9 @@ int SampleMain(int argc, char** argv) {
         const std::string_view value{argv[i]};
         if (option == "--backend") {
             if (value == "d3d12")
-                backend = render::RenderBackend::D3D12;
+                backend = gpu::GpuBackend::D3D12;
             else if (value == "vulkan")
-                backend = render::RenderBackend::Vulkan;
+                backend = gpu::GpuBackend::Vulkan;
             else {
                 RADRAY_ERR_LOG("不支持的 backend={}，可选 d3d12 或 vulkan", value);
                 return 2;
@@ -284,9 +347,9 @@ int SampleMain(int argc, char** argv) {
     }
     if (output.empty()) {
         output = root / "build/mesh_drawing_pipeline" /
-                 (backend == render::RenderBackend::Vulkan ? "vulkan.png" : "d3d12.png");
+                 (backend == gpu::GpuBackend::Vulkan ? "vulkan.png" : "d3d12.png");
     }
-    return RunSample(backend, shaderDirectory, output, slotCount, frameCount);
+    return RunSample(backend, shaderDirectory, output, slotCount, frameCount, hotReload);
 }
 
 }  // namespace radray::examples::mesh_drawing

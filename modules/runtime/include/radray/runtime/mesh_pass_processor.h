@@ -1,11 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <span>
 
+#include <radray/runtime/scene_handle.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
-#include <radray/render/rhi.h>
+#include <radray/gpu/types.h>
 #include <radray/runtime/material.h>
 #include <radray/runtime/mesh_batch.h>
 #include <radray/runtime/mesh_draw_command.h>
@@ -24,7 +26,7 @@ struct MeshBatchContext {
 };
 
 struct MeshDrawCommandSharedState {
-    render::GraphicsPipelineState* Pipeline;
+    gpu::GraphicsPipelineState* Pipeline;
     uint8_t StencilReference{0};
     std::optional<uint32_t> CustomStateSortKey{};
     std::span<const MeshShaderParameterBinding> ParameterSets{};
@@ -38,7 +40,7 @@ public:
     virtual ~MeshPassDrawListContext() noexcept = default;
 
     virtual MeshDrawCommandBindingStorage& GetBindingStorage() noexcept = 0;
-    bool HasValidatedElements(const MeshBatch& batch) const noexcept { return _validatedBatch.Get() == &batch; }
+    bool HasValidatedElements(const MeshBatch& batch) const noexcept;
 
     // 从已组装完成的 initializer 转移绑定引用所有权，并结合主元素默认实例范围与 stateSortKey 发布命令。
     // primaryElementIndex 必须对应 initializer.ValidElementMask 的最低有效位；不重写几何字段。
@@ -80,7 +82,7 @@ public:
     void FinalizeVisibleCommands() noexcept;
     void Clear() noexcept;
     void SetSortMode(MeshPassSortMode mode) noexcept;
-    MeshPassSortMode GetSortMode() const noexcept { return _sortMode; }
+    MeshPassSortMode GetSortMode() const noexcept;
 
     // FinalizeVisibleCommands 之后至 Clear 之前，不得调整大小、预留容量、删除元素或替换存储。
     vector<MeshDrawCommand> Commands;

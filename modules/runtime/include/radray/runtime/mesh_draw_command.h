@@ -2,14 +2,17 @@
 
 // 命令构建与资源生命周期见 docs/architecture/runtime.md。
 
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
 
+#include <radray/nullable.h>
+#include <radray/types.h>
 #include <radray/inline_vector.h>
-#include <radray/sparse_set.h>
-#include <radray/render/rhi.h>
+#include <radray/gpu/types.h>
+#include <radray/runtime/mesh_batch.h>
 #include <radray/runtime/vertex_input.h>
 
 namespace radray {
@@ -28,8 +31,8 @@ public:
 
 struct MeshShaderParameterBinding {
     uint32_t GroupIndex{0};
-    Nullable<render::ShaderParameterSet*> ParameterSet{nullptr};
-    InlineVector<render::ShaderParameterDynamicOffset, 2> DynamicOffsets;
+    Nullable<gpu::ShaderParameterSet*> ParameterSet{nullptr};
+    InlineVector<gpu::ShaderParameterDynamicOffset, 2> DynamicOffsets;
 };
 
 struct MeshPushConstantBinding {
@@ -49,7 +52,7 @@ class MeshDrawCommandBindingStorage;
 struct VisibleMeshDrawCommand;
 
 struct MeshDrawElement {
-    render::IndexBufferView IndexBuffer{};
+    gpu::IndexBufferView IndexBuffer{};
     uint32_t IndexCount{0};
     uint32_t FirstIndex{0};
     int32_t VertexOffset{0};
@@ -74,8 +77,8 @@ constexpr uint64_t ComposeMeshDrawSortKey(MeshPassSortMode mode, uint32_t stateS
 
 // 副本借用绑定；仅所有者可以释放其持有的引用。
 struct alignas(64) MeshDrawCommand {
-    Nullable<render::GraphicsPipelineState*> Pipeline{nullptr};
-    render::IndexBufferView IndexBuffer{};
+    Nullable<gpu::GraphicsPipelineState*> Pipeline{nullptr};
+    gpu::IndexBufferView IndexBuffer{};
     Nullable<const MeshDrawCommandBindingStorage*> BindingStorage{nullptr};
     uint32_t IndexCount{0};
     uint32_t FirstIndex{0};
@@ -94,9 +97,16 @@ static_assert(sizeof(MeshDrawCommand) == 64 && alignof(MeshDrawCommand) == 64);
 
 using MeshParameterSetBindings = InlineVector<MeshShaderParameterBinding, 2>;
 
+struct MeshVertexStreamLayout {
+    uint32_t Binding{0};
+    uint32_t ArrayStride{0};
+    gpu::VertexStepMode StepMode{gpu::VertexStepMode::Vertex};
+};
+
 // 命令构建数据；Store 复制字节、偏移与元素，并对顶点绑定排序。
 struct MeshDrawCommandBindings {
-    InlineVector<render::VertexBufferBinding, 4> VertexBuffers;
+    InlineVector<gpu::VertexBufferBinding, 4> VertexBuffers;
+    InlineVector<MeshVertexStreamLayout, 4> VertexStreamLayouts;
     MeshParameterSetBindings ParameterSets;
     std::optional<MeshPushConstantCommandBinding> PushConstants{};
     std::optional<uint32_t> InstanceStreamBinding{};
@@ -109,7 +119,9 @@ struct MeshDrawCommandBindings {
 
 struct MeshVertexBufferBindings {
     // 按 Binding 严格递增保存；不得将主顶点流从此数组中拆出。
-    InlineVector<render::VertexBufferBinding, 4> Bindings;
+    InlineVector<gpu::VertexBufferBinding, 4> Bindings;
+    // 按 Binding 严格递增保存各顶点/实例输入流的步长与步进模式，用于无索引绘制容量校验。
+    InlineVector<MeshVertexStreamLayout, 4> StreamLayouts;
     std::optional<uint32_t> InstanceStreamBinding{};
 };
 
@@ -122,7 +134,9 @@ struct MeshDrawCommandElements {
     InlineVector<MeshDrawElement, 6> ExtraElements;
     InlineVector<MeshDrawElementInstances, 7> ElementInstances;
     uint32_t ContiguousMergeMask{0};
+    uint32_t ValidatedExtraMask{0};
     bool AllElementsSharePrimaryIndexBuffer{false};
+    bool StructureValid{false};
 };
 
 template <typename T>
@@ -147,16 +161,16 @@ public:
     Nullable<const MeshVertexBufferBindings*> GetVertexBuffers(uint32_t index) const noexcept;
     Nullable<const MeshDrawCommandElements*> GetExtraElements(uint32_t index) const noexcept;
     Nullable<const MeshDrawCommandPayload*> GetPayload(uint32_t index) const noexcept;
-    uint32_t GetStateSortKey(const MeshDrawCommand& command);
-    size_t GetVertexBufferCount() const noexcept { return _vertices.Entries.size() - _vertices.Free.size(); }
-    size_t GetPayloadCount() const noexcept { return _payloads.Entries.size() - _payloads.Free.size(); }
-    size_t GetExtraElementsCount() const noexcept { return _elements.size() - _freeElements.size(); }
+    uint32_t GetStateSortKey(const MeshDrawCommand& command) const noexcept;
+    size_t GetVertexBufferCount() const noexcept;
+    size_t GetPayloadCount() const noexcept;
+    size_t GetExtraElementsCount() const noexcept;
 
 private:
     friend class MeshPassProcessor;
     friend class CachedPassMeshDrawList;
     void Reserve(uint32_t commands);
-    static bool ValidateConstruction(const MeshDrawCommand& command, const MeshDrawCommandBindings& bindings, const VisibleMeshDrawCommand& visible, bool validateElements) noexcept;
+    static bool ValidateConstruction(const MeshDrawCommand& command, const MeshDrawCommandBindings& bindings, const VisibleMeshDrawCommand& visible, bool validateElements, bool allowDeferredInstanceStream) noexcept;
 
     template <typename T>
     struct Pool {
@@ -168,7 +182,6 @@ private:
     Pool<MeshDrawCommandPayload> _payloads;
     vector<std::optional<MeshDrawCommandElements>> _elements;
     vector<uint32_t> _freeElements;
-    unordered_map<render::GraphicsPipelineState*, uint32_t> _pipelineBuckets;
 };
 
 struct PassBatchCacheSlot {
@@ -186,11 +199,11 @@ public:
     CachedPassMeshDrawList& operator=(CachedPassMeshDrawList&& other) noexcept;
     CachedPassMeshDrawList(const CachedPassMeshDrawList&) = delete;
     CachedPassMeshDrawList& operator=(const CachedPassMeshDrawList&) = delete;
-    std::span<const MeshDrawCommand> GetCommands() const noexcept { return _commands; }
-    const MeshDrawCommandBindingStorage& GetBindings() const noexcept { return _bindings; }
+    std::span<const MeshDrawCommand> GetCommands() const noexcept;
+    const MeshDrawCommandBindingStorage& GetBindings() const noexcept;
     Nullable<const PassBatchCacheSlot*> GetBatchSlot(uint32_t batchIndex) const noexcept;
     Nullable<const MeshDrawCommand*> GetCommand(uint32_t batchIndex) const noexcept;
-    MeshPassSortMode GetSortMode() const noexcept { return _sortMode; }
+    MeshPassSortMode GetSortMode() const noexcept;
 
 private:
     friend class Scene;
@@ -225,10 +238,40 @@ static_assert(sizeof(VisibleMeshDrawCommand) == 32 && std::is_trivially_copyable
 struct MeshPassSubmitArgs {
     std::span<const MeshShaderParameterBinding> ParameterSets{};
     // 仅可填充或替换命令已声明的实例流绑定槽。
-    std::optional<render::VertexBufferBinding> InstanceStream{};
+    std::optional<gpu::VertexBufferBinding> InstanceStream{};
+};
+
+struct RDGBufferSlice {
+    Nullable<gpu::Buffer*> Buffer{nullptr};
+    uint64_t Offset{0};
+    uint64_t Size{0};
+};
+
+struct MeshPassIndirectDrawCounts {
+    uint32_t IndexedArgumentCount{0};
+    uint32_t NonIndexedArgumentCount{0};
+};
+
+struct MeshPassIndirectBatch {
+    uint32_t CommandIndex{0};  // 指向代表本批次 PSO / VB / IB / Payload 状态的首条 VisibleMeshDrawCommand
+    bool Indexed{true};
+    gpu::IndexBufferView IndexBuffer{};
+    uint32_t FirstArgument{0};  // 相对于 IndexedArguments 或 NonIndexedArguments 的起始下标
+    uint32_t ArgumentCount{0};
+    bool HasNonZeroFirstInstance{false};
+};
+
+class PreparedMeshPassIndirectDraws {
+public:
+    vector<MeshPassIndirectBatch> Batches;
+    vector<gpu::DrawIndexedIndirectArguments> IndexedArguments;
+    vector<gpu::DrawIndirectArguments> NonIndexedArguments;
+
+    void Clear() noexcept;
 };
 
 bool ValidateVertexInput(const VertexInput& input, bool allowDeferredInstanceStream = false) noexcept;
+bool ValidateMeshBatchElements(const MeshBatch& batch, bool allowDeferredInstanceStream = false) noexcept;
 bool ValidateMeshDrawCommand(const MeshDrawCommand& command, const MeshDrawCommandBindings& bindings,
                              const VisibleMeshDrawCommand& visibleCommand = {},
                              const MeshPassSubmitArgs& submitArgs = {}) noexcept;
@@ -239,8 +282,29 @@ bool ValidateMeshDrawCommand(const MeshDrawCommand& command, const MeshDrawComma
 // Debug 预检整个列表；Release 依赖命令与提交参数已经过校验。
 // 本次调用内复用已绑定状态；失败时须丢弃可能仅完成部分录制的命令。
 // Pass 边界、视口、裁剪与提交由调用方负责。
-bool SubmitMeshDrawCommands(render::GraphicsCommandEncoder& encoder,
+bool SubmitMeshDrawCommands(gpu::GraphicsCommandEncoder& encoder,
                             std::span<const VisibleMeshDrawCommand> visibleCommands,
                             const MeshPassSubmitArgs& submitArgs = {}) noexcept;
+
+// 与 SubmitMeshDrawCommands 共用元素展开、实例数覆盖与连续单实例合并规则；
+// 遇空命令指针或掩码/附加元素结构不一致时返回 false。
+bool CountMeshPassIndirectDraws(std::span<const VisibleMeshDrawCommand> visibleCommands,
+                                MeshPassIndirectDrawCounts& out) noexcept;
+
+// 入口无条件清空 out；相邻且 PSO / StencilReference / (BindingStorage, VertexBuffersIndex) /
+// (BindingStorage, PayloadIndex) / 绘制类型与 IndexBufferView 完全一致的展开元素合并为同一批次。
+bool BuildMeshPassIndirectDraws(std::span<const VisibleMeshDrawCommand> visibleCommands,
+                                PreparedMeshPassIndirectDraws& out);
+
+// 在下发第一条编码器绑定/绘制前一次性完成全部预检（含全部批次 CPU 下标与间接批次 GPU 切片范围）；
+// 任一预检失败返回 false 且编码器保持 0 绑定 0 绘制。
+// 录制中途 SetPushConstants 失败时立即返回 false，调用方须丢弃可能仅完成部分录制的命令缓冲。
+bool SubmitMeshPassIndirectDraws(gpu::GraphicsCommandEncoder& encoder,
+                                 std::span<const VisibleMeshDrawCommand> visibleCommands,
+                                 const PreparedMeshPassIndirectDraws& prepared,
+                                 RDGBufferSlice indexedArgBuffer,
+                                 RDGBufferSlice nonIndexedArgBuffer,
+                                 const gpu::GpuDeviceCapabilities& capabilities,
+                                 const MeshPassSubmitArgs& submitArgs = {}) noexcept;
 
 }  // namespace radray

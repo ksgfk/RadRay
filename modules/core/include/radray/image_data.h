@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <span>
 #include <string_view>
 #include <optional>
@@ -33,7 +34,7 @@ enum class ImageFormat {
 
 class PNGLoadSettings {
 public:
-    std::optional<uint32_t> AddAlphaIfRGB;
+    std::optional<uint32_t> AddAlphaIfRGB{};
     bool IsFlipY{false};
 };
 
@@ -45,7 +46,7 @@ public:
 
 class JPEGLoadSettings {
 public:
-    std::optional<uint32_t> AddAlphaIfRGB;
+    std::optional<uint32_t> AddAlphaIfRGB{};
     bool IsFlipY{false};
 };
 
@@ -57,7 +58,7 @@ struct PixelCompareResult {
     uint8_t ActualValue{0};
     uint8_t ExpectedValue{0};
 
-    bool IsMatch() const noexcept { return MismatchCount == 0; }
+    bool IsMatch() const noexcept;
 };
 
 class ImageData {

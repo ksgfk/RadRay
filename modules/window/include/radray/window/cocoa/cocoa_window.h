@@ -2,6 +2,14 @@
 
 #ifdef RADRAY_PLATFORM_MACOS
 
+#include <string_view>
+
+#include <Eigen/Core>
+#include <sigslot/signal.hpp>
+
+#include <radray/nullable.h>
+#include <radray/types.h>
+#include <radray/window/input.h>
 #include <radray/window/native_window.h>
 
 namespace radray {
@@ -29,7 +37,7 @@ public:
 
     bool IsValid() const noexcept override;
     void Destroy() noexcept override;
-    NativeWindowType GetType() const noexcept override { return NativeWindowType::CocoaNSWindow; }
+    NativeWindowType GetType() const noexcept override;
 
     void Show() noexcept override;
     void Show(NativeWindowShowMode mode) noexcept override;

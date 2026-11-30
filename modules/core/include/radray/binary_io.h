@@ -17,6 +17,7 @@ public:
     void ReserveAdditional(size_t size);
 
     void U8(uint8_t value);
+    void U16(uint16_t value);
     void U32(uint32_t value);
     void U64(uint64_t value);
     void Size32(size_t value);
@@ -27,9 +28,9 @@ public:
     void SizedBytes(std::span<const byte> value);
     void String(std::string_view value);
 
-    size_t GetSize() const noexcept { return _data.size(); }
-    bool IsEmpty() const noexcept { return _data.empty(); }
-    std::span<const byte> GetData() const noexcept { return _data; }
+    size_t GetSize() const noexcept;
+    bool IsEmpty() const noexcept;
+    std::span<const byte> GetData() const noexcept;
     vector<byte> TakeData() && noexcept;
 
 private:
@@ -41,6 +42,7 @@ public:
     explicit BinaryReader(std::span<const byte> data) noexcept;
 
     bool U8(uint8_t& value) noexcept;
+    bool U16(uint16_t& value) noexcept;
     bool U32(uint32_t& value) noexcept;
     bool U64(uint64_t& value) noexcept;
     bool I32(int32_t& value) noexcept;
@@ -50,8 +52,8 @@ public:
     bool SizedBytes(std::span<const byte>& value) noexcept;
     bool String(std::string_view& value) noexcept;
 
-    size_t Remaining() const noexcept { return _data.size() - _offset; }
-    bool AtEnd() const noexcept { return _offset == _data.size(); }
+    size_t Remaining() const noexcept;
+    bool AtEnd() const noexcept;
 
 private:
     std::span<const byte> _data;

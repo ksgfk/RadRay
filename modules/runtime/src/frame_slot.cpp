@@ -1,7 +1,7 @@
 #include <radray/runtime/frame_slot.h>
 
-#include <algorithm>
 #include <limits>
+#include <utility>
 
 #include <radray/logger.h>
 #include <radray/profiler.h>
@@ -17,7 +17,10 @@ void MeshPassFrameDrawList::SetSortMode(MeshPassSortMode mode) noexcept {
 }
 
 MeshPassFrameDrawList::MeshPassFrameDrawList(MeshPassFrameDrawList&& other) noexcept
-    : VisibleCommands(std::move(other.VisibleCommands)), DynamicContext(std::move(other.DynamicContext)), _scratchCommands(std::move(other._scratchCommands)) {
+    : VisibleCommands(std::move(other.VisibleCommands)),
+      DynamicContext(std::move(other.DynamicContext)),
+      IndirectDraws(std::move(other.IndirectDraws)),
+      _scratchCommands(std::move(other._scratchCommands)) {
     DynamicContext.BindVisibleCommands(VisibleCommands);
 }
 
@@ -25,6 +28,7 @@ MeshPassFrameDrawList& MeshPassFrameDrawList::operator=(MeshPassFrameDrawList&& 
     if (this != &other) {
         VisibleCommands = std::move(other.VisibleCommands);
         DynamicContext = std::move(other.DynamicContext);
+        IndirectDraws = std::move(other.IndirectDraws);
         _scratchCommands = std::move(other._scratchCommands);
         DynamicContext.BindVisibleCommands(VisibleCommands);
     }
@@ -47,9 +51,21 @@ void MeshPassFrameDrawList::SortVisibleCommands() {
         }
         return;
     }
-    _scratchCommands.resize(VisibleCommands.size());
     uint64_t differing = 0;
-    for (const auto& command : VisibleCommands) differing |= command.SortKey ^ VisibleCommands.front().SortKey;
+    bool sorted = true;
+    for (size_t i = 1; i < VisibleCommands.size(); ++i) {
+        differing |= VisibleCommands[i].SortKey ^ VisibleCommands[0].SortKey;
+        sorted &= VisibleCommands[i - 1].SortKey <= VisibleCommands[i].SortKey;
+    }
+    if (sorted) return;
+    uint32_t activePasses = 0;
+    for (uint32_t shift = 0; shift < 64; shift += 8) {
+        if (((differing >> shift) & 255) != 0) ++activePasses;
+    }
+    if ((activePasses & 1u) != 0 && _scratchCommands.capacity() < VisibleCommands.capacity()) {
+        _scratchCommands.reserve(VisibleCommands.capacity());
+    }
+    _scratchCommands.resize(VisibleCommands.size());
     auto source = VisibleCommands.data();
     auto destination = _scratchCommands.data();
     for (uint32_t shift = 0; shift < 64; shift += 8) {
@@ -65,44 +81,47 @@ void MeshPassFrameDrawList::SortVisibleCommands() {
         for (size_t i = 0; i < VisibleCommands.size(); ++i) destination[offsets[(source[i].SortKey >> shift) & 255]++] = source[i];
         std::swap(source, destination);
     }
-    if (source != VisibleCommands.data()) std::copy_n(source, VisibleCommands.size(), VisibleCommands.data());
+    if (source != VisibleCommands.data()) VisibleCommands.swap(_scratchCommands);
 }
 
-bool MeshPassFrameDrawList::Submit(render::GraphicsCommandEncoder& encoder, const MeshPassSubmitArgs& submitArgs) noexcept {
-    DynamicContext.FinalizeVisibleCommands();
+bool MeshPassFrameDrawList::Submit(gpu::GraphicsCommandEncoder& encoder, const MeshPassSubmitArgs& submitArgs) const noexcept {
     return SubmitMeshDrawCommands(encoder, VisibleCommands, submitArgs);
 }
 
 void MeshPassFrameDrawList::Clear() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.Clear");
     VisibleCommands.clear();
+    IndirectDraws.Clear();
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.ClearDynamic");
         DynamicContext.Clear();
     }
 }
 
-Nullable<unique_ptr<FrameSlot>> FrameSlot::Create(DeviceContext& device, uint32_t index) {
+Nullable<unique_ptr<FrameSlot>> FrameSlot::Create(DeviceContext& device, uint32_t index, Nullable<std::pmr::memory_resource*> memoryUpstream) {
     auto allocator = device.GetDevice().CreateCommandAllocator(&device.GetQueue());
     if (!allocator) {
         RADRAY_ERR_LOG("FrameSlot: cannot create command allocator");
         return nullptr;
     }
-    return unique_ptr<FrameSlot>{new FrameSlot{device, index, allocator.Release()}};
+    return unique_ptr<FrameSlot>{new FrameSlot{device, index, allocator.Release(), memoryUpstream}};
 }
 
-FrameSlot::FrameSlot(DeviceContext& device, uint32_t index, unique_ptr<render::CommandAllocator> allocator) noexcept
-    : _device(device), _allocator(std::move(allocator)), _index(index) {}
+FrameSlot::FrameSlot(DeviceContext& device, uint32_t index, unique_ptr<gpu::CommandAllocator> allocator, Nullable<std::pmr::memory_resource*> memoryUpstream)
+    : _device(device), _allocator(std::move(allocator)), _parameterSets(device.GetDevice()),
+      _memoryUpstream(memoryUpstream ? *memoryUpstream : _memoryHeap),
+      _scratchPool(std::pmr::pool_options{.max_blocks_per_chunk = 4096, .largest_required_pool_block = 64 * 1024}, &_scratchUpstream), _index(index) {}
 
 FrameSlot::~FrameSlot() noexcept {
     ResetCommandStorage();
-    ResetRetiredResources();
     ResetFrameData();
+    _memory.reset();
+    if (_initialBuffer) _memoryUpstream.deallocate(_initialBuffer.Get(), _initialCapacity, alignof(std::max_align_t));
 }
 
-render::Device& FrameSlot::GetDevice() noexcept { return _device.GetDevice(); }
+gpu::Device& FrameSlot::GetDevice() noexcept { return _device.GetDevice(); }
 
-render::CommandQueue& FrameSlot::GetQueue() noexcept { return _device.GetQueue(); }
+gpu::CommandQueue& FrameSlot::GetQueue() noexcept { return _device.GetQueue(); }
 
 uint32_t FrameSlot::GetIndex() const noexcept { return _index; }
 
@@ -114,9 +133,46 @@ MeshPassFrameDrawList& FrameSlot::GetPassDrawList(MeshPassId pass) {
     return _passDrawLists[pass.Value];
 }
 
-ObjectArena& FrameSlot::GetArena() noexcept { return _arena; }
+const MeshPassFrameDrawList& FrameSlot::GetPassDrawList(MeshPassId pass) const noexcept {
+    if (pass.Value >= _passDrawLists.size()) RADRAY_ABORT("FrameSlot: no prepared draw list");
+    return _passDrawLists[pass.Value];
+}
 
-Nullable<render::CommandBuffer*> FrameSlot::AcquireCommandBuffer() {
+FrameSlot::CountingResource::CountingResource(std::pmr::memory_resource& upstream) noexcept : _upstream(upstream) {}
+
+void* FrameSlot::CountingResource::do_allocate(size_t bytes, size_t alignment) {
+    auto* result = _upstream.allocate(bytes, alignment);
+    ++Counts.Calls;
+    Counts.Bytes += bytes;
+    return result;
+}
+
+void FrameSlot::CountingResource::do_deallocate(void* data, size_t bytes, size_t alignment) {
+    _upstream.deallocate(data, bytes, alignment);
+}
+
+bool FrameSlot::CountingResource::do_is_equal(const std::pmr::memory_resource& other) const noexcept {
+    return this == &other;
+}
+
+FrameSlot::MemoryUsage FrameSlot::GetMemoryUsage() const noexcept {
+    return {_initialBytes, _linearUpstream.Counts, _scratchUpstream.Counts};
+}
+
+std::pmr::memory_resource& FrameSlot::GetMemoryResource() {
+    if (!_memory) {
+        auto* buffer = _memoryUpstream.allocate(_initialCapacity, alignof(std::max_align_t));
+        auto cleanup = MakeScopeGuard([&]() noexcept { _memoryUpstream.deallocate(buffer, _initialCapacity, alignof(std::max_align_t)); });
+        _memory.emplace(buffer, _initialCapacity, &_linearUpstream);
+        _initialBuffer = buffer;
+        _initialBytes = _initialCapacity;
+        cleanup.Dismiss();
+    }
+    return *_memory;
+}
+std::pmr::memory_resource& FrameSlot::GetScratchMemoryResource() noexcept { return _scratchPool; }
+
+Nullable<gpu::CommandBuffer*> FrameSlot::AcquireCommandBuffer() {
     RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.AcquireCommandBuffer");
     if (_nextCommandIndex == _commands.size()) {
         RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.CreateCommandBuffer");
@@ -130,27 +186,44 @@ Nullable<render::CommandBuffer*> FrameSlot::AcquireCommandBuffer() {
     return _commands[_nextCommandIndex++].get();
 }
 
+Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout, std::span<const TransientParameterBinding> bindings) {
+    return _parameterSets.AcquireParameterSet(layout, bindings);
+}
+
+Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
+    return _parameterSets.AcquireUninitializedParameterSet(layout);
+}
+
 void FrameSlot::ResetCommandStorage() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.ResetCommandStorage");
     _allocator->Reset();
+    _parameterSets.BeginFrame();
     _nextCommandIndex = 0;
-}
-
-void FrameSlot::ResetRetiredResources() noexcept {
-    RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.ResetRetiredResources");
-    _retiredArena.Reset();
 }
 
 void FrameSlot::ResetFrameData() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.ResetFrameData");
 #if RADRAY_IS_DEBUG
+    RADRAY_ASSERT(_constructionDepth == 0);
     _inFrameCallback = false;
 #endif
     for (auto& drawList : _passDrawLists) drawList.Clear();
     {
-        RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.ResetArena");
-        _arena.Reset();
+        RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.DestroyObjects");
+        while (_objects) {
+            auto* object = _objects.Get();
+            _objects = object->Previous;
+            object->Destroy(object);
+        }
     }
+    _initialBytes = 0;
+    _linearUpstream.Counts = {};
+    _scratchUpstream.Counts = {};
+    if (_memory) _memory.emplace(_initialBuffer.Get(), _initialCapacity, &_linearUpstream);
+}
+
+MeshPassSortMode MeshPassFrameDrawList::GetSortMode() const noexcept {
+    return DynamicContext.GetSortMode();
 }
 
 }  // namespace radray
