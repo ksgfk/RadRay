@@ -41,7 +41,7 @@ class XcbWindow final : public LinuxWindow {
     void OnEvent(const xcb_generic_event_t& event);
 
 public:
-    explicit XcbWindow(const X11WindowCreateDescriptor& desc);
+    explicit XcbWindow(const XcbWindowCreateDescriptor& desc);
     ~XcbWindow() noexcept override;
     void Destroy() noexcept override;
     NativeWindowType GetType() const noexcept override;
@@ -61,6 +61,6 @@ public:
     std::optional<string> GetClipboardText() override;
 };
 
-Nullable<unique_ptr<NativeWindow>> CreateXcbWindow(const X11WindowCreateDescriptor& desc) noexcept;
+Nullable<unique_ptr<NativeWindow>> CreateXcbWindow(const XcbWindowCreateDescriptor& desc) noexcept;
 
 }  // namespace radray

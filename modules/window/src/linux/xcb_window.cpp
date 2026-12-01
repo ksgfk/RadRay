@@ -204,7 +204,7 @@ void XcbWindow::OnEvent(const xcb_generic_event_t& event) {
     }
 }
 
-XcbWindow::XcbWindow(const X11WindowCreateDescriptor& desc) : LinuxWindow(desc.Width, desc.Height) {
+XcbWindow::XcbWindow(const XcbWindowCreateDescriptor& desc) : LinuxWindow(desc.Width, desc.Height) {
     int screenIndex{};
     _position = {desc.X, desc.Y};
     _connection = xcb_connect(nullptr, &screenIndex);
@@ -240,7 +240,7 @@ XcbWindow::XcbWindow(const X11WindowCreateDescriptor& desc) : LinuxWindow(desc.W
         _keymap = xkb_x11_keymap_new_from_device(_context, _connection, device, XKB_KEYMAP_COMPILE_NO_FLAGS);
         if (_keymap) _keyboard = xkb_x11_state_new_from_device(_keymap, _connection, device);
     }
-    _surface = NativeWindowHandle{NativeWindowType::X11, _connection, reinterpret_cast<void*>(static_cast<uintptr_t>(_id))};
+    _surface = NativeWindowHandle{NativeWindowType::Xcb, _connection, reinterpret_cast<void*>(static_cast<uintptr_t>(_id))};
     SetTitle(desc.Title);
     if (!desc.Decorated) SetDecorated(false);
     if (!desc.Resizable) {
@@ -275,7 +275,7 @@ void XcbWindow::Destroy() noexcept {
     _connection = nullptr;
 }
 
-NativeWindowType XcbWindow::GetType() const noexcept { return NativeWindowType::X11; }
+NativeWindowType XcbWindow::GetType() const noexcept { return NativeWindowType::Xcb; }
 
 int XcbWindow::FileDescriptor() const noexcept { return xcb_get_file_descriptor(_connection); }
 
@@ -382,12 +382,12 @@ std::optional<string> XcbWindow::GetClipboardText() {
     return result;
 }
 
-Nullable<unique_ptr<NativeWindow>> CreateXcbWindow(const X11WindowCreateDescriptor& desc) noexcept {
+Nullable<unique_ptr<NativeWindow>> CreateXcbWindow(const XcbWindowCreateDescriptor& desc) noexcept {
     if (desc.Width <= 0 || desc.Width > std::numeric_limits<uint16_t>::max() ||
         desc.Height <= 0 || desc.Height > std::numeric_limits<uint16_t>::max() ||
         desc.X < std::numeric_limits<int16_t>::min() || desc.X > std::numeric_limits<int16_t>::max() ||
         desc.Y < std::numeric_limits<int16_t>::min() || desc.Y > std::numeric_limits<int16_t>::max()) {
-        RADRAY_ERR_LOG("X11 window dimensions or coordinates are out of range");
+        RADRAY_ERR_LOG("XCB window dimensions or coordinates are out of range");
         return nullptr;
     }
     auto window = make_unique<XcbWindow>(desc);

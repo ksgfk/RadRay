@@ -41,6 +41,32 @@ TEST(TextEncodingTest, RejectsMalformedUtf8) {
     }
 }
 
+TEST(TextEncodingTest, ChecksFourByteScalarsAtEveryAlignment) {
+    for (size_t offset = 0; offset < 64; ++offset) {
+        SCOPED_TRACE(offset);
+        string text(offset, 'a');
+        text.append("\xf4\x8f\xbf\xbf");
+        text.append(64, 'a');
+        EXPECT_TRUE(IsValidUtf8(text));
+
+        text[offset + 4] = '\x80';
+        EXPECT_FALSE(IsValidUtf8(text));
+    }
+}
+
+TEST(TextEncodingTest, RejectsMissingContinuationAtEndOrBeforeAscii) {
+    string text(31, 'a');
+    text.push_back('\xf0');
+    EXPECT_FALSE(IsValidUtf8(text));
+    EXPECT_EQ(ToWideChar(text), std::nullopt);
+
+    text.append(32, 'a');
+    EXPECT_FALSE(IsValidUtf8(text));
+    text.append("\x90\x80\x80");
+    EXPECT_FALSE(IsValidUtf8(text));
+    EXPECT_EQ(ToWideChar(text), std::nullopt);
+}
+
 TEST(TextEncodingTest, RejectsInvalidWideScalars) {
     EXPECT_EQ(ToMultiByte(wstring(1, static_cast<wchar_t>(0xD800))), std::nullopt);
     EXPECT_EQ(ToMultiByte(wstring(1, static_cast<wchar_t>(0xDC00))), std::nullopt);

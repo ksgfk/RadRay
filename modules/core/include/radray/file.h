@@ -28,4 +28,11 @@ bool WriteBinaryFile(const std::filesystem::path& filepath, std::span<const byte
 /// 用于以运行时目录为基准定位随程序部署的资源（例如 shaderlib include 根目录）。
 std::filesystem::path GetExecutableDirectory() noexcept;
 
+std::optional<std::filesystem::path> Utf8ToPath(std::string_view utf8Text) noexcept;
+std::optional<string> PathToUtf8(const std::filesystem::path& path) noexcept;
+
+// Locates the executable or shared library containing this copy of RadRay core.
+std::filesystem::path GetCurrentModulePath() noexcept;
+std::filesystem::path GetCurrentModuleDirectory() noexcept;
+
 }  // namespace radray

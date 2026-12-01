@@ -537,7 +537,8 @@ enum class NativeSurfaceType : int32_t {
     Unknown,
     Win32,
     Metal,
-    X11,
+    Xcb,
+    Xlib,
     Wayland
 };
 
@@ -1567,6 +1568,7 @@ public:
 
     virtual Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept = 0;
 
+    /// The native surface must satisfy the presentation preconditions of SwapChain.
     virtual Nullable<unique_ptr<SwapChain>> CreateSwapChain(const SwapChainDescriptor& desc) noexcept = 0;
 
     virtual Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept = 0;
@@ -1760,6 +1762,9 @@ public:
     // Zero checks once. A finite wait that expires reports Timeout.
     virtual FenceStatus WaitForStatus(uint64_t value, uint64_t timeoutNs) noexcept = 0;
 
+    // Host timeline signal. Serialize signals to the same fence and never decrease the value.
+    virtual bool Signal(uint64_t value) noexcept = 0;
+
     virtual uint64_t GetCompletedValue() const noexcept = 0;
 
     virtual void Wait(uint64_t value) noexcept = 0;
@@ -1772,6 +1777,12 @@ public:
     GpuObjectTags GetTag() const noexcept final;
 };
 
+/// The caller serializes acquire, present, and recreate on the same swapchain.
+/// Create, acquire, present, and recreate require a live surface that is ready
+/// for presentation with nonzero extent. The window must be shown and not minimized.
+/// For the first Wayland present, the surface must be configured and ready to map.
+/// Before hiding, unmapping, minimizing, resizing, or destroying the surface,
+/// stop acquiring frames, finish the outstanding frame, and drain submitted work.
 class SwapChain : public GpuObject {
 public:
     virtual ~SwapChain() noexcept = default;

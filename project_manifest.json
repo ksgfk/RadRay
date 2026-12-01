@@ -2,21 +2,21 @@
     "Artifacts": [
         {
             "Name": "radray_dxc",
-            "Version": "1.9.2609.radray.4",
+            "Version": "1.9.2609.radray.5",
             "Url": "https://github.com/ksgfk/dxc-autobuild/releases/download/latest/dxc-{Platform}-{Arch}-{Version}.zip",
             "EnforceHash": true,
             "Triplets": [
                 {
                     "Platform": "linux",
                     "Arch": "x64",
-                    "Hash": "ac3d922a129f155c7f31d3b08fe4e68a8960a0879920087a8432794155f5b983",
+                    "Hash": "38bb40a494113b0acb7ae133255d50e9bfd8a85904d0a35151152c09dae23572",
                     "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "lib/libdxcompiler.so", "lib/libdxil.so"],
                     "Executables": ["bin/dxc"]
                 },
                 {
                     "Platform": "windows",
                     "Arch": "x64",
-                    "Hash": "38002769a8bf8e9de38fd149916f13205ee23ff40d57e2791ad4c1bd270f3081",
+                    "Hash": "0e879b3d23064734a78ac05641c2f4bb20f7807e14a3863d00dc4703d8a13438",
                     "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "bin/dxc.exe", "bin/dxcompiler.dll", "bin/dxil.dll"]
                 }
             ]

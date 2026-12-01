@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -477,6 +478,7 @@ void RegisterAcquires(std::string_view version) {
 }  // namespace radray
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     using namespace radray;
     benchmark::RegisterBenchmark("TransientParameterPool/SparseAfterPeak65536/BeginFrame/PerEntryClear",
                                  [](benchmark::State& s) { RunSparseAfterPeak<TransientParameterSetPool>(s, false); })

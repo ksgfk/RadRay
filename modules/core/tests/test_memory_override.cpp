@@ -1,49 +1,78 @@
 #include <cstdlib>
-#include <cstring>
-
-#include <malloc.h>
-#include <mimalloc.h>
-
+#include <new>
 #include <gtest/gtest.h>
-
+#include <mimalloc.h>
+#include <radray/memory.h>
+#include <radray/dynamic_library.h>
+#include <radray/file.h>
+#ifdef _WIN32
+#include <radray/platform/win32_headers.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#include <fstream>
+#endif
 #include <radray/types.h>
 
 namespace radray {
+TEST(MimallocOwnershipTest, OnlyExplicitAllocatorsUsePrivateHeap) {
+    void* crt = std::malloc(128);
+    void* object = ::operator new(128);
+    void* block = Malloc(128);
+    void* aligned = AlignedAlloc(64, 128);
+    HeapMemoryResource resource;
+    void* pmr = resource.allocate(128);
+    EXPECT_FALSE(mi_any_heap_contains(crt));
+    EXPECT_FALSE(mi_any_heap_contains(object));
+    EXPECT_TRUE(mi_any_heap_contains(block));
+    EXPECT_TRUE(mi_any_heap_contains(aligned));
+    EXPECT_TRUE(mi_any_heap_contains(pmr));
+    EXPECT_TRUE(mi_any_heap_contains(vector<int>(128).data()));
+    EXPECT_TRUE(mi_any_heap_contains(string(128, 'x').data()));
+    std::free(crt);
+    ::operator delete(object);
+    Free(block);
+    AlignedFree(aligned);
+    resource.deallocate(pmr, 128);
+}
+#if defined(_WIN32) || defined(__linux__)
 namespace {
-
-TEST(MimallocOverrideTest, CrtAllocationsUseMimalloc) {
-    const unique_ptr<void, decltype(&std::free)> plain{std::malloc(128), &std::free};
-    const unique_ptr<void, decltype(&_aligned_free)> aligned{_aligned_malloc(128, 64), &_aligned_free};
-
-    EXPECT_TRUE(mi_any_heap_contains(plain.get()));
-    EXPECT_TRUE(mi_any_heap_contains(aligned.get()));
+uint64_t VirtualBytes() {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION region{};
+    uintptr_t addr = 0;
+    uint64_t bytes = 0;
+    while (VirtualQuery(reinterpret_cast<const void*>(addr), &region, sizeof(region))) {
+        if (region.State != MEM_FREE) bytes += region.RegionSize;
+        addr += region.RegionSize;
+    }
+    return bytes;
+#else
+    uint64_t pages{};
+    std::ifstream("/proc/self/statm") >> pages;
+    return pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+#endif
 }
-
-TEST(MimallocOverrideTest, CrtReallocPreservesDataInMimalloc) {
-    void* block = std::calloc(8, 32);
-    ASSERT_NE(block, nullptr);
-    std::memset(block, 0x5a, 256);
-
-    void* resized = std::realloc(block, 512);
-    ASSERT_NE(resized, nullptr);
-    const unique_ptr<void, decltype(&std::free)> owner{resized, &std::free};
-
-    EXPECT_TRUE(mi_any_heap_contains(resized));
-    EXPECT_EQ(static_cast<const unsigned char*>(resized)[255], 0x5a);
-}
-
-TEST(MimallocOverrideTest, OperatorNewUsesMimalloc) {
-    struct alignas(64) Aligned {
-        array<byte, 64> Bytes{};
-    };
-    const auto object = make_unique<int>(42);
-    const auto aligned = make_unique<Aligned>();
-    const vector<int> values(128, 7);
-
-    EXPECT_TRUE(mi_any_heap_contains(object.get()));
-    EXPECT_TRUE(mi_any_heap_contains(aligned.get()));
-    EXPECT_TRUE(mi_any_heap_contains(values.data()));
-}
-
 }  // namespace
+
+TEST(MimallocOwnershipTest, RepeatedModuleUnloadReleasesPrivateArenas) {
+    const auto path = PathToUtf8(GetExecutableDirectory() / RADRAY_ALLOCATOR_FIXTURE);
+    ASSERT_TRUE(path);
+    {
+        DynamicLibrary warm{*path};
+        ASSERT_TRUE(warm.IsValid());
+    }
+    const auto baseline = VirtualBytes();
+    ASSERT_GT(baseline, 0u);
+    for (int i = 0; i < 110; ++i) {
+        DynamicLibrary module{*path};
+        ASSERT_TRUE(module.IsValid());
+        if (i % 2) {
+            auto probe = module.GetFunction<bool (*)()>("RadRayAllocatorFixture");
+            ASSERT_NE(probe, nullptr);
+            ASSERT_TRUE(probe());
+        }
+    }
+    EXPECT_LE(VirtualBytes(), baseline + 64ull * 1024 * 1024);
+}
+#endif
 }  // namespace radray

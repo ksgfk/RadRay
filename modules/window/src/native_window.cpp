@@ -12,7 +12,7 @@
 #ifdef RADRAY_PLATFORM_LINUX
 #include "linux/linux_event_pump.h"
 #endif
-#ifdef RADRAY_ENABLE_X11
+#ifdef RADRAY_ENABLE_XCB
 #include "linux/xcb_window.h"
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND
@@ -61,11 +61,11 @@ Nullable<unique_ptr<NativeWindow>> NativeWindow::Create(const NativeWindowCreate
                 RADRAY_ERR_LOG("CocoaWindow disable");
                 return nullptr;
 #endif
-            } else if constexpr (std::is_same_v<T, X11WindowCreateDescriptor>) {
-#ifdef RADRAY_ENABLE_X11
+            } else if constexpr (std::is_same_v<T, XcbWindowCreateDescriptor>) {
+#ifdef RADRAY_ENABLE_XCB
                 return CreateXcbWindow(specificDesc);
 #else
-                RADRAY_ERR_LOG("X11 window support is disabled");
+                RADRAY_ERR_LOG("XCB window support is disabled");
                 return nullptr;
 #endif
             } else {
@@ -124,7 +124,7 @@ bool NativeWindowHandle::IsValid() const noexcept {
         case NativeWindowType::Win32HWND: return Handle != nullptr;
         case NativeWindowType::CocoaNSWindow:
         case NativeWindowType::Wayland: return Display != nullptr && Handle != nullptr;
-        case NativeWindowType::X11:
+        case NativeWindowType::Xcb:
             return Display != nullptr && Handle != nullptr &&
                    reinterpret_cast<uintptr_t>(Handle) <= std::numeric_limits<uint32_t>::max();
         default: return false;

@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
@@ -897,6 +898,7 @@ void RunSceneGather(benchmark::State& state, bool byPrimitives, bool& failed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     bool memoryProbe = false;
     int arguments = 1;
     for (int i = 1; i < argc; ++i) {

@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include "sample.h"
 
 #include <numbers>
@@ -355,5 +356,6 @@ int SampleMain(int argc, char** argv) {
 }  // namespace radray::examples::mesh_drawing
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     return radray::examples::mesh_drawing::SampleMain(argc, argv);
 }

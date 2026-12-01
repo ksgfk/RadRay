@@ -1,6 +1,6 @@
 # RadRay
 
-C++20 实时渲染器。D3D12 + Vulkan 后端，Windows 提供两个后端，Linux 使用 Vulkan，可独立启用 X11 与 Wayland，也支持无头构建，macOS 走 Vulkan-on-Metal。
+C++20 实时渲染器。Windows 提供 D3D12 和 Vulkan 后端，Linux 使用 Vulkan，提供 XCB 和 Wayland 窗口，支持外部 Xlib 表面和无头构建。macOS 使用 Vulkan-on-Metal。
 
 ## 文档
 
@@ -34,8 +34,7 @@ ctest --preset win-x64-debug
 ```
 
 二进制在 `build/windows-x64-msvc/Debug/_build/<Config>/`。
-需要将 RadRay 静态链接进 native DLL 并启用 mimalloc 静态覆盖时，使用独立的
-[`-staticcrt` 构建路线](docs/guide/build-test.md#静态-crt-与-mimalloc)。
+动态库宿主的链接和运行环境见[构建与测试](docs/guide/build-test.md#嵌入共享库)。
 
 ## License
 

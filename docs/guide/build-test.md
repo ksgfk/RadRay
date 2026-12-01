@@ -14,15 +14,15 @@ Ubuntu 26.04 使用 GCC 15 或 Clang 21、Ninja 和 CMake 3.31 或更高版本�
 `linux-x64-debug` 和 `linux-x64-release`，Clang 预设为 `linux-x64-debug-clang` 和
 `linux-x64-release-clang`。两种工具链分别生成依赖包，主工程和依赖使用同一三元组与配置。
 
-Linux 默认启用 `RADRAY_ENABLE_X11` 与 `RADRAY_ENABLE_WAYLAND`。构建 window 需要 xkbcommon。
-X11 窗口另需 XCB 与 xkbcommon-x11，Wayland 窗口另需 Wayland 客户端、xdg-shell 协议文件与
-`wayland-scanner`。Vulkan 只在构建时使用已启用协议的系统头，运行需要 loader 和驱动，
-测试可启用验证层。以下命令准备两种协议的依赖，并用 GCC 构建 Debug 和 Release。
+Linux 默认启用 `RADRAY_ENABLE_XCB`、`RADRAY_ENABLE_XLIB` 与 `RADRAY_ENABLE_WAYLAND`。构建 window 需要 xkbcommon。
+XCB 窗口另需 `xcb` 与 `xkbcommon-x11`，Wayland 窗口另需 `wayland-client`、xdg-shell 协议文件与
+`wayland-scanner`。Vulkan WSI 按开关分别查找 `xcb`、`x11` 或 `wayland-client` 的头文件。
+Vulkan 运行需要 loader 和驱动，测试可启用验证层。以下命令准备全部桌面依赖，并用 GCC 构建 Debug 和 Release。
 
 ```bash
 sudo apt-get update
 sudo apt-get install build-essential clang git cmake ninja-build python3 pkg-config \
-  libxcb1-dev libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
+  libx11-dev libxcb1-dev libxkbcommon-x11-dev libxkbcommon-dev libwayland-dev wayland-protocols \
   libvulkan1 mesa-vulkan-drivers vulkan-tools vulkan-validationlayers
 python3 tools/fetch_third_party.py restore
 python3 tools/fetch_sdks.py restore
@@ -42,26 +42,33 @@ done
 切换到 Clang 时，依赖准备使用 `--triplet linux-x64-clang`，fixture 构建目录使用
 `build/linux-x64-clang/<Debug|Release>`，且 configure、build 和 test 均使用带 `-clang` 的预设。
 
-可以在独立目录中使用相同的依赖包验证单协议与无头配置。
+可以在独立目录中使用相同的 RadRay 依赖包验证单后端与无头配置。
 
 ```bash
-cmake --preset linux-x64-debug -B build/linux-x11 -DRADRAY_ENABLE_WAYLAND=OFF
-cmake --preset linux-x64-debug -B build/linux-wayland -DRADRAY_ENABLE_X11=OFF
+cmake --preset linux-x64-debug -B build/linux-xcb \
+  -DRADRAY_ENABLE_XLIB=OFF -DRADRAY_ENABLE_WAYLAND=OFF
+cmake --preset linux-x64-debug -B build/linux-wayland \
+  -DRADRAY_ENABLE_XCB=OFF -DRADRAY_ENABLE_XLIB=OFF
+cmake --preset linux-x64-debug -B build/linux-xlib \
+  -DRADRAY_BUILD_WINDOW=OFF -DRADRAY_ENABLE_XCB=OFF -DRADRAY_ENABLE_WAYLAND=OFF
 cmake --preset linux-x64-debug -B build/linux-headless \
-  -DRADRAY_BUILD_WINDOW=OFF -DRADRAY_ENABLE_X11=OFF -DRADRAY_ENABLE_WAYLAND=OFF
+  -DRADRAY_BUILD_WINDOW=OFF -DRADRAY_ENABLE_XCB=OFF -DRADRAY_ENABLE_XLIB=OFF -DRADRAY_ENABLE_WAYLAND=OFF
 cmake --build build/linux-headless --parallel 6
 env -u DISPLAY -u WAYLAND_DISPLAY RADRAY_TEST_REQUIRED_BACKENDS=vulkan \
   ctest --test-dir build/linux-headless --output-on-failure
 ```
 
-无头配置可省略全部桌面开发包。若保持 `RADRAY_BUILD_WINDOW=ON` 并关闭两个协议，CMake 配置会报错。
-单协议配置只发现对应的窗口和呈现测试。
+关闭三个 WSI 开关的无头配置可省略全部桌面开发包。仅启用 Xlib 时需要设置 `RADRAY_BUILD_WINDOW=OFF`，
+由外部宿主提供 Xlib 表面。启用 `RADRAY_BUILD_WINDOW` 至少需要开启 XCB 或 Wayland。
 
-X11 测试连接 `DISPLAY`，Wayland 测试连接 `WAYLAND_DISPLAY`。WSLg 会提供这两个端点。下列命令分别选择两个协议，然后在移除显示变量的进程中运行离屏样例。热重载的双槽三帧模式同时校验材质更新前后的像素。
+XCB 和 Xlib 测试连接 `DISPLAY`，Wayland 测试连接 `WAYLAND_DISPLAY`。WSLg 会提供这两个端点。
+Xlib 呈现用例通过 XCB 创建窗口，因此同时要求开启 XCB 和 Xlib。下列命令选择各桌面用例，
+然后在移除显示变量的进程中运行离屏样例。热重载的双槽三帧模式同时校验材质更新前后的像素。
 
 ```bash
 export RADRAY_TEST_REQUIRED_BACKENDS=vulkan
-ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation)Test.*X11'
+ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump(Native)?|Presentation)Test.*Xcb'
+ctest --preset linux-x64-debug --no-tests=error -R 'LinuxPresentationTest.*Xlib'
 ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation)Test.*Wayland'
 python3 examples/mesh_drawing_pipeline/compile_shaders.py
 sample=build/linux-x64-gcc/Debug/_build/Debug/radray_mesh_drawing_sample
@@ -111,7 +118,6 @@ python tools/fetch_third_party.py restore --apply
 Windows MSVC 使用 `windows-x64-msvc` 与 Ninja，ClangCL 使用 `windows-x64-clangcl` 与
 Visual Studio 18 2026。Linux 使用 `linux-x64-gcc` 或 `linux-x64-clang` 与 Ninja，macOS 使用 `macos-arm64-appleclang` 与 Ninja。每个目录只对应一种配置，
 ClangCL 预设也将 `CMAKE_CONFIGURATION_TYPES` 限定为 Debug 或 Release。旧构建目录不自动迁移或删除。
-Windows 另外提供四组 `-staticcrt` 预设与两种独立三元组，见下文[静态 CRT 与 mimalloc](#静态-crt-与-mimalloc)。
 
 ```powershell
 python tools/build_third_party.py build --triplet windows-x64-clangcl --config Debug --parallel 8
@@ -126,25 +132,13 @@ ctest --preset win-x64-debug-clangcl
 
 ### 开发时加载运行库
 
-Windows `/MD[d]` 构建的可执行文件启动时加载 mimalloc DLL（`SDKs/mimalloc/<三元组>/<配置>/bin`，
-Debug 为 `mimalloc-debug.dll`）。在线 shader 编译在构造 client 时加载 DXC fork DLL
-（`SDKs/radray_dxc/extracted/bin`）。构建不复制 DLL，程序从启动环境的 `PATH` 查找它们。
+构建 `RadRay::shader` 时，`RADRAY_BUILD_SHADER_WORKER=ON` 会生成 `radray_shader_worker`。将可执行文件放在宿主模块同目录，或在 `ClientOptions::WorkerExecutablePath` 指定其路径。worker 从自身目录或系统动态库搜索路径加载 DXC，也可通过 `CompilerLibraryPath` 指定配套库。
 
-Windows configure preset 把这两个目录加到子进程 `PATH` 前端，三元组与配置由 preset 环境变量
-`RADRAY_PRESET_TRIPLET`、`RADRAY_PRESET_CONFIG` 决定。关联的 build/test preset 默认继承该环境，
-覆盖构建期测试发现和 CTest。VS Code 调试配置见[开发环境](dev-env.md#launchjson)。
-
-`cmake --build <目录>`、`ctest --test-dir <目录>`、直接运行 exe 和其他脚本不会读取 preset 环境。
-使用这些入口时，先在仓库根为当前 PowerShell dot-source 环境脚本，三元组与配置须和构建目录一致：
+Windows 预设把 `SDKs/radray_dxc/extracted/bin` 加入子进程的 `PATH`。手动启动程序时可在仓库根执行以下命令。Linux 开发运行使用上文的 `LD_LIBRARY_PATH`。
 
 ```powershell
 . tools/dev_env.ps1 -Triplet windows-x64-clangcl -Config Debug
 ```
-
-脚本只修改当前终端及其子进程的 `PATH`；重复执行会替换上次加入的 SDK 路径，切换配置不会叠加。
-缺少 DLL 时 exe 以 `0xC0000135`（STATUS_DLL_NOT_FOUND）退出，构建期 GTest discovery 也会因此失败。
-`CMAKE_PREFIX_PATH`、包 `_DIR` 和 `RADRAY_DXC_ROOT` 只决定 CMake 找包；改用其他 DXC 包时，
-启动环境也应指向该包的 bin。exe 同目录的 `dxcompiler.dll`、`dxil.dll` 副本会优先于 `PATH`，应显式移除。
 
 ### 手动准备依赖包
 
@@ -155,9 +149,7 @@ python tools/build_third_party.py build --triplet windows-x64-msvc --config Rele
 python tools/build_third_party.py build --triplet windows-x64-msvc --config Debug --clean
 ```
 
-脚本接受上述四种三元组、两个 Windows `-staticcrt` 三元组和 Debug/Release，不读取 preset，不接受工程 `-D` 或任意 toolchain。
-Windows MSVC 需要 x64 开发终端；ClangCL 使用 VS 2026 的 ClangCL toolset；macOS 使用系统
-AppleClang 并指定 arm64。原 Windows 三元组使用动态 CRT（`/MD`、`/MDd`）；`-staticcrt` 三元组在两种配置中均使用 `/MT`。C++ 最低要求为 C++20。
+准备脚本接受五种仓库三元组以及 Debug、Release 配置。Windows MSVC 使用 x64 开发终端，ClangCL 使用 VS 2026 工具集。Windows 的 Debug 使用 /MDd，Release 使用 /MD。macOS 使用系统 AppleClang 和 arm64。最低 C++ 版本为 C++20。
 
 默认准备依赖目录表中该平台的全部库，包含 GTest、Benchmark 和 Tracy；macOS 与 Linux 排除两个 DirectX 库。
 工程 tests、profiler、backend 等开关只影响主工程消费，不影响准备列表与路径。manifest 中目前未使用的
@@ -176,7 +168,7 @@ configure/build/install，由 CMake 增量构建；不维护 hash、ready 状态
 旧 hash 目录不自动清理。
 失败即停止，日志保存在对应 build 目录；不向同一包、三元组和模式并发写入。
 
-需要编译的包默认静态；Windows 动态 CRT 三元组的 mimalloc 同时准备动态库与静态库。保留
+需要编译的包默认静态。构建配置保留
 spdlog 外部 fmt 与 Windows 宽字符、与三元组一致的 GTest CRT、Tracy on-demand
 等必要配置。优先使用上游安装规则；IJG libjpeg 与 stdexec 使用 `cmake/dependencies/` 的离线适配，
 不修改源码、不下载额外工具。libjpeg 适配器保留 `FindJPEG` 识别 Debug 所需的 `d` 后缀，
@@ -189,105 +181,13 @@ spdlog 外部 fmt 与 Windows 宽字符、与三元组一致的 GTest CRT、Trac
 
 使用其他包时需自行保证 CRT、架构和编译选项兼容；Windows spdlog 必须以宽字符支持编译。
 
-### Windows 动态 CRT 与 mimalloc
+### 嵌入共享库
 
-Windows `/MD[d]` 下，启用 `RADRAY_ENABLE_MIMALLOC` 时 core 链接上游动态库 target `mimalloc`，
-并通过源码 target 和安装导出传递该依赖；`CMAKE_MSVC_RUNTIME_LIBRARY` 未设置时按 CMake 的
-动态 CRT 默认值选择。显式空值不能确定 CRT ABI，需要指定非空 CRT 值。复杂或混合静态/动态 CRT
-的生成器表达式要求依赖包同时提供 `mimalloc` 和 `mimalloc-static`，链接时按配置选择对应 target。
-静态 CRT 与非 Windows 平台仍使用下节的静态链接路径，mimalloc 开关不修改 CRT 设置。
-
-依赖准备脚本对动态 CRT 三元组开启 `MI_BUILD_SHARED`、`MI_OVERRIDE` 和 `MI_WIN_REDIRECT`。
-上游构建 `mimalloc.dll`（Debug 为 `mimalloc-debug.dll`），并将自带的 x64 `mimalloc-redirect.dll`
-复制、安装到该 SDK 包的 `bin/`；该准备阶段不向应用输出目录部署运行库。已有的纯静态 mimalloc
-包需要按更新后的配方重新准备，例如：
+Windows 工程与全部依赖使用动态 CRT。Linux 静态目标使用 PIC，GCC 以 `-fno-gnu-unique` 编译，mimalloc 使用 `LOCAL_DYNAMIC` TLS。将 `RadRay::core` 链入共享库或模块即可使用其私有分配器。分配边界、卸载和 profiler 启停见 [Core 基础设施](../architecture/core-facilities.md)。
 
 ```powershell
-python tools/build_third_party.py build --triplet windows-x64-clangcl --config Debug --only mimalloc --clean
+ctest --preset win-x64-debug-clangcl -R MimallocOwnershipTest
 ```
-
-redirect 要求 mimalloc DLL 先于 `ucrtbase(d).dll` 初始化，即位于最终可执行文件导入表的前部。
-链接器按符号解析顺序排列导入的 DLL；gpu_impl、runtime 等链接 D3D12/DXGI 的程序中 mimalloc 会被排到后面，
-启动时报告 `mimalloc-redirect.dll seems to be initialized after ucrtbase.dll` 并退回普通 malloc。
-仓库自有可执行文件（测试、benchmark、示例、shader CLI 与 fixture generator）在 `radray_set_build_path`
-后调用 `cmake/RuntimeLibrary.cmake` 的 `radray_load_mimalloc_early(<target>)`：`/MD[d]` 且启用 mimalloc 时
-链接 `/INCLUDE:mi_version`，让 mimalloc DLL 排在导入表首位；其他 CRT、平台或关闭 mimalloc 时不做任何事。
-新增链接 core 的可执行文件时同样调用它。可用 `dumpbin /dependents <exe>` 确认第一项是 mimalloc DLL。
-
-RadRay 不复制或安装这两个外部 DLL，也不向库目标的使用者传递 `/INCLUDE`。外部宿主负责 DLL 搜索路径、
-部署和导入顺序，可在自己的可执行文件上使用同样的链接选项。动态覆盖只有在 DLL 成功加载且 redirect
-生效后才会接管经动态 CRT 发起的分配；不能仅凭链接声明断言进程已覆盖。可通过 `mi_is_redirected()` 或
-`MIMALLOC_VERBOSE=1`（输出 `malloc is redirected`）检查状态。见
-[mimalloc 3.5.3 Windows 动态覆盖说明](https://github.com/microsoft/mimalloc/blob/v3.5.3/readme.md#dynamic-override-on-windows)。
-
-运行时的 DLL 搜索路径见[开发时加载运行库](#开发时加载运行库)。
-
-### 静态 CRT 与 mimalloc
-
-Windows 静态 CRT 路线使用独立的三元组、构建目录和 SDK 前缀，不覆盖既有动态 CRT 包：
-
-| 编译器 | 依赖三元组 | configure/build/test preset |
-|---|---|---|
-| MSVC | `windows-x64-msvc-staticcrt` | `win-x64-debug-staticcrt`、`win-x64-release-staticcrt` |
-| ClangCL | `windows-x64-clangcl-staticcrt` | `win-x64-debug-clangcl-staticcrt`、`win-x64-release-clangcl-staticcrt` |
-
-静态 CRT 路线的 Debug 和 Release 均设置 `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`，即 `/MT`。
-mimalloc 3.5.3 的 Windows 静态覆盖要求使用 Release CRT，不能把 `/MTd` 当作同等支持的覆盖路径。
-Debug 仍按 Debug 配置编译，保留调试信息、低优化、断言和 `RADRAY_IS_DEBUG`；mimalloc 也使用
-Debug 构建的内部检查。该路线不启用 Debug CRT，由 `/MTd` 隐含的 `_DEBUG` 和 STL Debug iterator
-检查也不启用；工程不手动改写 `_ITERATOR_DEBUG_LEVEL`。需要原来的 Debug CRT 行为时使用原动态
-CRT 三元组。[mimalloc 3.5.3 静态覆盖说明](https://github.com/microsoft/mimalloc/blob/v3.5.3/readme.md#static-override)
-
-以下命令由开发者显式执行；首先按前文恢复第三方源码和所需 SDK：
-
-```powershell
-python tools/build_third_party.py build --triplet windows-x64-msvc-staticcrt --config Release --parallel 8
-cmake --preset win-x64-release-staticcrt
-cmake --build --preset win-x64-release-staticcrt --parallel 8
-ctest --preset win-x64-release-staticcrt
-```
-
-调试配置需要单独准备 Debug 包：
-
-```powershell
-python tools/build_third_party.py build --triplet windows-x64-msvc-staticcrt --config Debug --parallel 8
-cmake --preset win-x64-debug-staticcrt
-cmake --build --preset win-x64-debug-staticcrt --parallel 8
-ctest --preset win-x64-debug-staticcrt
-```
-
-ClangCL 使用表中的对应名称。不要把原有 `/MD[d]` 构建目录改成 `/MT` 后继续使用缓存包。
-`cmake/RuntimeLibrary.cmake` 在主工程和依赖准备时检查所选三元组与 CRT 是否一致；不匹配则停止，
-不会自动修改宿主的 CRT。显式包 `_DIR`、`CMAKE_PREFIX_PATH`、已有 imported target 或自备包仍由
-调用方保证 ABI 一致，目录隔离不能校验任意外部二进制的实际编译选项。
-
-`RADRAY_ENABLE_MIMALLOC=ON` 且使用静态链接路径时，core 将 `mimalloc-static` 以 `LINK_LIBRARY:WHOLE_ARCHIVE`
-传递到最终 exe/DLL。在 `/MT` 下，上游标准 C 分配函数和 C++ `new/delete` 替换会参与最终链接；
-同一映像内静态依赖的标准分配调用通过这些符号进入 mimalloc。
-core 按链接依赖提供 override 的约定消费 mimalloc，不包含 `mimalloc-new-delete.h` 或额外定义
-全局 `new/delete`。Windows `/MD[d]` 使用前节的动态库接入，不依赖这组静态覆盖符号。
-RadRay 的 `memory.cpp` 分配接口及启用的 Vulkan 分配回调直接调用 `mi_*`，不依赖 CRT 符号覆盖。
-普通及对齐分配的配对约定见 [Core 基础设施](../architecture/core-facilities.md#容器别名)。
-
-静态覆盖只针对最终映像内这些标准分配入口；系统/驱动内部、GPU 显存和直接使用系统内存 API 的
-分配不在覆盖范围。对象和内存由分配它的模块配对释放，不跨 DLL 使用另一套 CRT 的 `free/delete`。
-Windows `/MT` 下 mimalloc 默认以 C++ 编译并自带 `new/delete`，宿主不得再包含
-`mimalloc-new-delete.h` 或另定义同名替换。
-
-`test_inline_vector` 自己替换 `new/delete` 以计数，只编译容器测试与现有 `logger.cpp`，链接
-fmt、spdlog 和 GTest，不链接 core 的 mimalloc 依赖。其余 core 测试仍链接完整 core；静态 CRT
-且启用 mimalloc 时加入 `MimallocOverrideTest` suite，检查标准 C 分配及 realloc 数据保留、RadRay
-分配、对齐分配、C++ 对象/数组和标准容器的 mimalloc 归属。构建完成后可单独执行：
-
-```powershell
-ctest --preset win-x64-release-staticcrt -R MimallocOverrideTest
-```
-
-`MemoryTest` 在所有配置下验证 RadRay 普通/对齐分配的数据、对齐与配对释放；启用 mimalloc 时
-额外使用 `mi_any_heap_contains` 检查归属，包括 `/MD[d]` 构建，不以全局 CRT 覆盖为前提。
-
-`MemoryTest` 只验证 RadRay 分配接口；静态 CRT 和最终 DLL 的标准分配覆盖仍需使用
-`MimallocOverrideTest` 及目标映像分别验证。
 
 ### 编译契约与优化
 
@@ -332,7 +232,8 @@ cmake --preset win-x64-debug -B build_clangd -DCMAKE_UNITY_BUILD=OFF
 | `RADRAY_BUILD_RUNTIME` | ON；要求 gpu_impl 和 shader，缺失依赖时自动 OFF |
 | `RADRAY_ENABLE_D3D12` | Windows 且 gpu_impl 开启时默认 ON |
 | `RADRAY_ENABLE_VULKAN` | gpu_impl 开启时默认 ON |
-| `RADRAY_ENABLE_X11`、`RADRAY_ENABLE_WAYLAND` | Linux 上独立控制对应窗口实现与 Vulkan WSI，默认均为 ON |
+| `RADRAY_ENABLE_XCB`、`RADRAY_ENABLE_WAYLAND` | Linux 上独立控制对应窗口实现与 Vulkan WSI，默认均为 ON |
+| `RADRAY_ENABLE_XLIB` | Linux 上控制外部 Xlib 表面的 Vulkan WSI，默认 ON |
 | `RADRAY_BUILD_SHADER` | ON；编译、解码、类型树、布局和反射；构建需要 DXC fork 头文件包 |
 | `RADRAY_BUILD_SHADER_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
 | `RADRAY_BUILD_SHADER_REFLECTOR_TOOLS` | 顶层且 shader 开启时 ON；子工程 OFF；要求 shader |
@@ -379,12 +280,7 @@ target_link_libraries(my_app PRIVATE RadRay::gpu_impl RadRay::window)
 ```
 
 子工程默认关闭 tests、benchmarks、shader CLI 和编译数据库辅助目标；compiler、Tracy、
-mimalloc、图像支持与 window/render/backend 维持功能默认。使用已有 `RADRAY_*` 开关显式
-覆盖；普通变量与缓存设置均受支持。mimalloc 的链接依赖和 Tracy 会传递到最终程序；静态路径
-保留 mimalloc override 的 whole-archive，Windows 动态 CRT 路径使用 `mimalloc` 动态库 target。
-宿主不需要时应显式关闭 `RADRAY_ENABLE_MIMALLOC` / `RADRAY_ENABLE_PROFILER`；动态库运行环境
-由宿主管理，见[Windows 动态 CRT 与 mimalloc](#windows-动态-crt-与-mimalloc)。
-examples 默认仍开启，上面的宿主示例显式关闭它；关闭 gpu_impl/runtime/libpng 时也必须关闭 examples。
+mimalloc、图像支持与 window/render/backend 维持各自默认值。宿主可通过 `RADRAY_*` 开关选择功能。启用时，静态 mimalloc 和 Tracy 通过 core 的链接接口传播到最终目标。
 
 宿主的 `BUILD_SHARED_LIBS`、安装和包发现配置不会被 RadRay 强制覆盖；RadRay 自有库保持
 静态库。其产物默认在自己的 binary subtree，`RADRAY_BUILD_PATH` 可改写，宿主产物目录
@@ -465,7 +361,8 @@ ctest --preset win-x64-debug-clangcl
 
 | 目标 | suite |
 |---|---|
-| `test_radray_core` | `BuddyAllocatorTest`、`FirstFitAllocatorTest`、`BasicMathTest`、`BinaryIoTest`、`ChannelTest`、`ManualCoroutineSchedulerTest`、`TaskScopeTest`、`AwaitWithStopTokenTest`、`GetCoroutineStopTokenTest`、`EnumFlagsTest`、`FileTest`、`FormatTest`、`GuidTest`、`HashTest`、`ImageDataTest`、`IntrusivePtrTest`、`IntrusivePtrDeathTest`、`JsonTest`、`JsonSerializerTest`、`JsonDeserializerTest`、`MemoryTest`、`NullableTest`、`RuntimeTypeIdTest`、`ScopeGuardTest`、`SparseSetTest`、`BestFitAllocator`、`StructuredBufferTest`、`TextEncodingTest`、`UtilityTest`、`WavefrontObjTest`、`XmlTest`；libpng 开启时另有 `PngTest`、`PngTest/PngRoundTripTest`；静态 CRT 且启用 mimalloc 时另有 `MimallocOverrideTest` |
+| `test_radray_core` | `BuddyAllocatorTest`、`FirstFitAllocatorTest`、`BasicMathTest`、`BinaryIoTest`、`ChannelTest`、`ManualCoroutineSchedulerTest`、`TaskScopeTest`、`AwaitWithStopTokenTest`、`GetCoroutineStopTokenTest`、`EnumFlagsTest`、`FileTest`、`FormatTest`、`GuidTest`、`HashTest`、`ImageDataTest`、`IntrusivePtrTest`、`IntrusivePtrDeathTest`、`JsonTest`、`JsonSerializerTest`、`JsonDeserializerTest`、`MemoryTest`、`NullableTest`、`RuntimeTypeIdTest`、`ScopeGuardTest`、`SparseSetTest`、`BestFitAllocator`、`StructuredBufferTest`、`TextEncodingTest`、`UtilityTest`、`WavefrontObjTest`、`XmlTest`；libpng 开启时另有 `PngTest`、`PngTest/PngRoundTripTest` |
+| `test_radray_allocator_host` | 启用 mimalloc 时验证分配器所有权、模块加载及卸载后的虚拟内存回收 |
 | `test_inline_vector` | `InlineVectorTest` |
 | `test_radray_shader` | `RadRayShaderDiagnostics`、`RadRayShaderContract`、`RadRayShaderArtifact`（不依赖 compiler） |
 | `test_radray_shader`（同一程序内的编译能力用例） | `RadRayShaderCompilerClient`、`RadRayContractDiscovery`、`RadRayDxcMetadata`、`RadRayShaderLibPass` |
@@ -798,7 +695,7 @@ cmake --build --preset win-x64-release-clangcl --target radray_mesh_drawing_samp
 
 [预编译脚本](../../examples/mesh_drawing_pipeline/compile_shaders.py) 默认使用
 当前宿主默认三元组 Debug 构建目录内的两个 CLI，可用 `--triplet` 选择其他宿主三元组，或用 `--tools-dir` 指定目录。
-先加载开发环境以提供 DXC/mimalloc 运行库；脚本显式完成编译、反射和完整产物替换，CMake 不自动执行。
+先加载开发环境以提供 worker 的 DXC 运行库；脚本显式完成编译、反射和完整产物替换，CMake 不自动执行。
 样例默认从 `cube.index.json` 加载 `cube.layout.bin` 与当前后端的独立 stage 字节码，不加载 DXC，按后端签名解析顶点 Location。
 使用 `--hot-reload --frames 3` 可运行内存编译路径。样例从 cube HLSL 生成两个版本，在第三帧开始时发布交换红蓝通道的像素 Shader，并按版本重建各材质的 PSO。最后一帧所有材质须追平已提交版本。使用双槽三帧时还会读回替换前后的图像，校验像素红蓝通道互换。该模式需要 DXC 运行库和源码树中的 shaderlib。
 

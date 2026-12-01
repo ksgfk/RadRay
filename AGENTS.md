@@ -34,6 +34,7 @@ C++20 实时渲染器，D3D12 + Vulkan 后端。
 - 普通 STL 容器使用 `radray/types.h` 的别名；PMR 容器直接使用 `std::pmr`，不在 `radray` 或 `types.h` 中另设别名；协程使用 `radray/coroutine.h` 的别名，不直接用 `exec::task` / `stdexec::*`。
 - 可空接口指针使用 `Nullable<T>`，裸指针表示非空；Debug 判断使用 `RADRAY_IS_DEBUG`。
 - 字符串格式化使用 `fmt`，先查已有 formatter；标志枚举使用 `enum_flags.h` 的 `EnumFlags<T>`、`is_flags<T>`、`format_as`。
+- 将 core 链入动态库的宿主在加载器锁外启停 profiler，销毁借用资源后再卸载。运行时着色器编译所需的 worker 随宿主部署。
 - 性能插桩只用 `radray/profiler.h` 的 `RADRAY_PROFILE_*` 宏，不直接 include `tracy/*`；仅 gpu_impl 后端为 GPU 时间戳例外。
 - 不重命名已有枚举成员，它们被 `magic_enum` 与序列化消费；需要改名时新增成员并显式迁移数据。
 - 新增或引入使用全局变量、全局 `static` 变量或函数内 `static` 共享状态前，必须先询问用户并获得同意，不得直接使用。

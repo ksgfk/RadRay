@@ -12,13 +12,13 @@ target lanes，将已解码 artifact 合并为拥有型布局。runtime 的 Shad
 布局与参数 ABI、稳定槽位、原生兼容性和共享策略由调用方负责，见 [RHI 绑定模型](render-rhi.md#绑定模型)。
 
 当前 metadata schema 为 10，decoder 拒绝其他 schema 版本。
-RadRay DXC package 为 `1.9.2609.radray.4`（基于 upstream `v1.9.2609`），extension ABI 为 5，
-wire 的 `kShaderToolchainIdentity` 为 `0x0000000001090216`。`project_manifest.json` 按 `EnforceHash` 固定正式发布归档的 hash。
+RadRay DXC package 为 `1.9.2609.radray.5`（基于 upstream `v1.9.2609`），extension ABI 为 6，
+wire 的 `kShaderToolchainIdentity` 为 `0x0000000001090217`。`project_manifest.json` 按 `EnforceHash` 固定正式发布归档的 hash。
 
 正式 SDK 是独立构建并安装的 RadRay DXC fork package。
 `radrayshader` / `RadRay::shader` 统一提供编译契约、DXC client、artifact 解码、类型树、布局和家族反射，
 公共 API 位于 `radray::shader`。唯一自有直接依赖是纯头文件 `RadRay::gpu`，通过它使用 core。
-DXC SDK 只用于私有实现编译，构造 client 时动态加载；解码、反射和 runtime 资产加载不调用 DXC。
+DXC SDK 用于构建独立的编译 worker。client 启动 worker 并通过匿名管道发送请求。解码、反射和 runtime 资产加载可独立使用。
 `RadRay::gpu_impl` 接收原始 stage 字节码与显式布局，不依赖 shader。runtime 依赖 shader 与 gpu_impl，
 负责 GPU 资产与布局注册表。布局 ABI、稳定槽位和共享策略仍由调用方负责。
 
@@ -302,12 +302,14 @@ gpu_impl 测试覆盖手写显式布局和双后端真实 compute PSO、dispatch
 runtime 要求 gpu_impl 与 shader；examples 要求 runtime。gpu 随 core 提供，没有独立构建开关。
 
 compiler 配置通过 `find_package(RadRayDXC CONFIG REQUIRED GLOBAL COMPONENTS Headers)`
-检查版本 `1.9.2609.radray.4` 和 `RadRayDXC::Headers` 提供的 `dxc/dxcapi_radrayext.h`。
+检查版本 `1.9.2609.radray.5` 和 `RadRayDXC::Headers` 提供的 `dxc/dxcapi_radrayext.h`。
 设置仓库依赖三元组时，查找提示为 `SDKs/radray_dxc/extracted`，也可用 `RADRAY_DXC_ROOT` 指定包。
 `tools/fetch_sdks.py restore` 负责 manifest 的版本锁定与 SHA-256 校验；主工程不自动恢复或构建依赖。
 
-client 默认用裸名 `dxcompiler` 动态加载，先尝试 exe 同目录，再走系统动态库搜索路径。
-缺少匹配的运行库时，`Client::IsAvailable()` 返回 false，解码、布局与离线反射仍可使用。
+每个 `Client` 启动一个驻留的 `radray_shader_worker`，默认从当前模块目录定位，可由 `ClientOptions` 提供 worker 与编译器库路径。worker 加载 DXC，握手后同一实例串行处理发现、编译和导入请求。断开连接会使实例失效；析构关闭管道并回收进程。Windows 用 Job Object 约束子进程寿命。
+
+`Client::ImportSpirv` 接收阶段、字节码、入口名和可选顶点语义映射。fork 以 Vulkan 1.2 校验并提取选定入口的资源，拒绝 `SPV_GOOGLE_*` 扩展，复用编译通道的多阶段合并与 Schema 10 编码。宿主可将返回的 SPIR-V lane 解码后与 DXIL 一起交给 `ReflectShaderFamily`。未映射的顶点输入采用 TEXCOORD 和 location。
+
 Linux x64 通过 ELF 加载 `libdxcompiler.so`，SDK 的 `lib/` 同时提供 `libdxil.so`。Linux preset 在构建与测试时设置 `LD_LIBRARY_PATH`，Windows preset 设置 `PATH`。Linux 的 ZIP restore 保留 `bin/dxc` 的执行权限。归档文件名、版本与 SHA-256 见仓库根的 `project_manifest.json`。IDE 和手动运行入口见[开发时加载运行库](../guide/build-test.md#开发时加载运行库)。
 
 client handshake 校验 RadRay extension 的 ABI、schema、工具链主次版本 1.9 及非零工具链身份；

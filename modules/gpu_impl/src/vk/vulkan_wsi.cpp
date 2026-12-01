@@ -11,9 +11,17 @@
 #include <radray/platform/win32_headers.h>
 #include <vulkan/vulkan_win32.h>
 #endif
-#ifdef RADRAY_ENABLE_X11
+#ifdef RADRAY_ENABLE_XCB
 #include <xcb/xcb.h>
 #include <vulkan/vulkan_xcb.h>
+#endif
+#ifdef RADRAY_ENABLE_XLIB
+#include <X11/Xlib.h>
+#include <vulkan/vulkan_xlib.h>
+#undef None
+#undef Status
+#undef Success
+#undef Bool
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND
 #include <wayland-client.h>
@@ -35,8 +43,11 @@ const char* GetPlatformExtension(NativeSurfaceType type) noexcept {
 #ifdef RADRAY_PLATFORM_MACOS
         case NativeSurfaceType::Metal: return VK_EXT_METAL_SURFACE_EXTENSION_NAME;
 #endif
-#ifdef RADRAY_ENABLE_X11
-        case NativeSurfaceType::X11: return VK_KHR_XCB_SURFACE_EXTENSION_NAME;
+#ifdef RADRAY_ENABLE_XCB
+        case NativeSurfaceType::Xcb: return VK_KHR_XCB_SURFACE_EXTENSION_NAME;
+#endif
+#ifdef RADRAY_ENABLE_XLIB
+        case NativeSurfaceType::Xlib: return VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND
         case NativeSurfaceType::Wayland: return VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
@@ -61,7 +72,7 @@ vector<const char*> GetSupportedVulkanSurfaceExtensions(std::span<const VkExtens
     };
     vector<const char*> result;
     if (!supported(VK_KHR_SURFACE_EXTENSION_NAME)) return result;
-    for (auto type : {NativeSurfaceType::Win32, NativeSurfaceType::Metal, NativeSurfaceType::X11, NativeSurfaceType::Wayland}) {
+    for (auto type : {NativeSurfaceType::Win32, NativeSurfaceType::Metal, NativeSurfaceType::Xcb, NativeSurfaceType::Xlib, NativeSurfaceType::Wayland}) {
         if (const char* extension = GetPlatformExtension(type); extension && supported(extension))
             result.push_back(extension);
     }
@@ -88,12 +99,19 @@ VkResult CreateVulkanSurface([[maybe_unused]] VkInstance instance, std::span<con
 #ifdef RADRAY_PLATFORM_MACOS
         case NativeSurfaceType::Metal: return CreateMacOSMetalSurface(instance, native.Handle, allocator, surface);
 #endif
-#ifdef RADRAY_ENABLE_X11
-        case NativeSurfaceType::X11: {
+#ifdef RADRAY_ENABLE_XCB
+        case NativeSurfaceType::Xcb: {
             const VkXcbSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR, nullptr, 0,
                                                  static_cast<xcb_connection_t*>(const_cast<void*>(native.Display)),
                                                  static_cast<xcb_window_t>(reinterpret_cast<uintptr_t>(native.Handle))};
             return CreateSurface<PFN_vkCreateXcbSurfaceKHR>(instance, "vkCreateXcbSurfaceKHR", info, allocator, surface);
+        }
+#endif
+#ifdef RADRAY_ENABLE_XLIB
+        case NativeSurfaceType::Xlib: {
+            const VkXlibSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR, nullptr, 0,
+                                                  static_cast<::Display*>(const_cast<void*>(native.Display)), static_cast<::Window>(reinterpret_cast<uintptr_t>(native.Handle))};
+            return CreateSurface<PFN_vkCreateXlibSurfaceKHR>(instance, "vkCreateXlibSurfaceKHR", info, allocator, surface);
         }
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND

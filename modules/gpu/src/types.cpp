@@ -577,9 +577,10 @@ bool NativeSurfaceHandle::IsValid() const noexcept {
     switch (Type) {
         case NativeSurfaceType::Win32:
         case NativeSurfaceType::Metal: return Handle != nullptr;
-        case NativeSurfaceType::X11:
+        case NativeSurfaceType::Xcb:
             return Display != nullptr && Handle != nullptr &&
                    reinterpret_cast<uintptr_t>(Handle) <= std::numeric_limits<uint32_t>::max();
+        case NativeSurfaceType::Xlib:
         case NativeSurfaceType::Wayland: return Display != nullptr && Handle != nullptr;
         default: return false;
     }

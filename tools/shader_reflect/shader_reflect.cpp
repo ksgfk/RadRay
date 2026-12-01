@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include "shader_reflect.h"
 
 #include <algorithm>
@@ -231,5 +232,8 @@ int RunShaderReflect(int argc, char** argv) {
 }  // namespace radray::shader
 
 #if !defined(RADRAY_SHADER_REFLECT_NO_MAIN)
-int main(int argc, char** argv) { return radray::shader::RunShaderReflect(argc, argv); }
+int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
+    return radray::shader::RunShaderReflect(argc, argv);
+}
 #endif

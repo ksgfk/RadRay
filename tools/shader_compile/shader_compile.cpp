@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <radray/shader/shader_compiler_contract.h>
 #include <algorithm>
 #include <cctype>
@@ -169,6 +170,7 @@ void PrintDiagnostics(std::string_view diagnostics) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     const std::optional<Arguments> args = ParseArguments(argc, argv);
     if (!args.has_value()) {
         return 1;

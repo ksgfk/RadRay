@@ -21,7 +21,7 @@ enum class NativeWindowType {
     UNKNOWN,
     Win32HWND,
     CocoaNSWindow,
-    X11,
+    Xcb,
     Wayland
 };
 
@@ -94,7 +94,7 @@ struct CocoaWindowCreateDescriptor {
     bool InputPassthrough{false};
 };
 
-struct X11WindowCreateDescriptor {
+struct XcbWindowCreateDescriptor {
     std::string_view Title{};
     int32_t Width{0};
     int32_t Height{0};
@@ -119,7 +119,7 @@ struct WaylandWindowCreateDescriptor {
     bool Decorated{true};
 };
 
-using NativeWindowCreateDescriptor = std::variant<Win32WindowCreateDescriptor, CocoaWindowCreateDescriptor, X11WindowCreateDescriptor, WaylandWindowCreateDescriptor>;
+using NativeWindowCreateDescriptor = std::variant<Win32WindowCreateDescriptor, CocoaWindowCreateDescriptor, XcbWindowCreateDescriptor, WaylandWindowCreateDescriptor>;
 
 struct NativeWindowHandle {
     NativeWindowType Type{NativeWindowType::UNKNOWN};

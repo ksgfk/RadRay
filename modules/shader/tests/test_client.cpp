@@ -1,9 +1,16 @@
 #include <radray/shader/client.h>
+#include <radray/shader/shader_reflector.h>
 
 #include "compiler_test_utils.h"
 #include "dxc_test_environment.h"
 
+#include <cstring>
 #include <gtest/gtest.h>
+#include <radray/file.h>
+#ifdef __linux__
+#include <csignal>
+#include <fstream>
+#endif
 
 namespace radray::shader {
 namespace {
@@ -49,6 +56,110 @@ DiscoveryResult Discover(const Client& client, std::string_view source, std::spa
     return client.DiscoverSourceContract(
         shader::SourceContractRequest{.SourceName = "client/discover.hlsl", .RootSource = ToBytes(source), .Defines = {}, .Targets = shader::ShaderTargetMask::All},
         includePaths);
+}
+
+TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvInWorkerAndPreservesHostState) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+#ifdef __linux__
+    struct sigaction before[3]{};
+    constexpr int signals[]{SIGSEGV, SIGBUS, SIGFPE};
+    for (size_t i = 0; i < 3; ++i) ASSERT_EQ(sigaction(signals[i], nullptr, &before[i]), 0);
+#endif
+    Client client;
+    ASSERT_TRUE(client.IsAvailable());
+    CompileVariantRequest request;
+    request.SourceName = "isolation.hlsl";
+    constexpr std::string_view source = R"hlsl(
+struct Element { float4 Value; };
+struct Params { float4x4 Transform; Element Entries[2]; };
+[[vk::binding(0, 0)]] ConstantBuffer<Params> Constants : register(b0);
+#ifdef __spirv__
+struct PushData { float4 Offset; };
+[[vk::push_constant]] ConstantBuffer<PushData> Push : register(b1);
+#endif
+[shader("vertex")]
+float4 VSMain(float3 position : POSITION) : SV_Position {
+    float4 result = mul(Constants.Transform, float4(position, 1.0)) + Constants.Entries[1].Value;
+#ifdef __spirv__
+    result += Push.Offset;
+#endif
+    return result;
+}
+)hlsl";
+    request.RootSource = ToBytes(source);
+    request.Targets = ShaderTargetMask::All;
+    ASSERT_TRUE(Discover(client, source).Succeeded());
+    auto compiled = client.CompileVariant(request, {});
+    ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
+    const auto& stage = compiled.Value->back().Stages.front();
+    SpirvImportRequest input{{{stage.Stage, stage.EntryPoint, stage.Bytecode}}, {{0, "POSITION", 0}}};
+    auto imported = client.ImportSpirv(input);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    EXPECT_EQ(imported.Value->Bytecode, stage.Bytecode);
+    EXPECT_EQ(imported.Value->Stages.front().EntryPoint, stage.EntryPoint);
+    const auto options = [](const CompileTargetLane& lane) {
+        WireMetadataEnvelope envelope{};
+        DecodeShaderMetadataEnvelope(std::span{lane.Metadata}.first(sizeof(envelope)), envelope);
+        return ShaderArtifactDecodeOptions{lane.Target, envelope.GpuArtifact, kShaderToolchainIdentity};
+    };
+    const auto& dxLane = compiled.Value->front();
+    auto dx = DecodeDxilShaderArtifact(dxLane.Metadata, options(dxLane));
+    auto vk = DecodeSpirvShaderArtifact(imported.Value->Metadata, options(*imported.Value));
+    ASSERT_TRUE(dx.Succeeded()) << dx.Diagnostics;
+    ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
+    ShaderVariantArtifacts variant{"Default", &*dx.Value, &*vk.Value};
+    auto family = ReflectShaderFamily(std::span{&variant, 1}, {.AllowTargetOnlyBindings = true});
+    ASSERT_TRUE(family.Succeeded()) << family.Diagnostics;
+    ASSERT_EQ(family.Value->SharedLayout.PushConstants.size(), 1u);
+    ASSERT_EQ(family.Value->Variants.front().SPIRV->VertexInputs.size(), 1u);
+    EXPECT_EQ(family.Value->Variants.front().SPIRV->VertexInputs.front().Semantic, "POSITION");
+
+    // Insert a standard OpExtension after the declared capabilities.
+    auto extended = stage.Bytecode;
+    size_t at = 20;
+    while (at + 4 <= extended.size()) {
+        uint32_t head{};
+        std::memcpy(&head, extended.data() + at, 4);
+        if ((head & 0xffffu) != 17u) break;  // OpCapability
+        at += size_t(head >> 16) * 4;
+    }
+    constexpr char extension[] = "SPV_GOOGLE_hlsl_functionality1";
+    constexpr uint32_t words = 1 + (sizeof(extension) + 3) / 4;
+    const uint32_t opcode = (words << 16) | 10u;  // OpExtension
+    vector<byte> declaration(words * 4);
+    std::memcpy(declaration.data(), &opcode, 4);
+    std::memcpy(declaration.data() + 4, extension, sizeof(extension));
+    extended.insert(extended.begin() + at, declaration.begin(), declaration.end());
+    auto forbidden = input;
+    forbidden.Stages[0].Bytecode = extended;
+    auto denied = client.ImportSpirv(forbidden);
+    EXPECT_FALSE(denied.Succeeded());
+    EXPECT_NE(denied.Diagnostics.find("SPV_GOOGLE"), string::npos);
+    auto invalid = input;
+    invalid.Stages[0].Bytecode = invalid.Stages[0].Bytecode.first(8);
+    EXPECT_FALSE(client.ImportSpirv(invalid).Succeeded());
+    EXPECT_TRUE(client.IsAvailable());
+#ifdef __linux__
+    std::ifstream processMaps{"/proc/self/maps"};
+    ASSERT_TRUE(processMaps);
+    for (std::string mapping; std::getline(processMaps, mapping);)
+        ASSERT_EQ(mapping.find("libdxcompiler.so"), std::string::npos) << mapping;
+    for (size_t i = 0; i < 3; ++i) {
+        struct sigaction after{};
+        ASSERT_EQ(sigaction(signals[i], nullptr, &after), 0);
+        EXPECT_EQ(after.sa_sigaction, before[i].sa_sigaction);
+    }
+#endif
+}
+
+TEST(RadRayShaderCompilerClient, WorkerDisconnectInvalidatesClient) {
+    Client client{ClientOptions{.WorkerExecutablePath = GetExecutableDirectory() / RADRAY_DISCONNECT_WORKER}};
+    ASSERT_TRUE(client.IsAvailable());
+    auto result = Discover(client, kVertexOnlySource);
+    EXPECT_FALSE(result.Succeeded());
+    EXPECT_FALSE(result.Diagnostics.empty());
+    EXPECT_FALSE(client.IsAvailable());
+    EXPECT_FALSE(client.GetToolchainIdentity());
 }
 
 // --- Loading ---

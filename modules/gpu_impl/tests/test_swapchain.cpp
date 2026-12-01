@@ -194,6 +194,13 @@ INSTANTIATE_TEST_SUITE_P(Backends, SwapChainBackBufferTest, testing::ValuesIn(te
 
 #ifdef RADRAY_TEST_LINUX_WINDOW
 #include <radray/window/native_window.h>
+#if defined(RADRAY_ENABLE_XCB) && defined(RADRAY_ENABLE_XLIB)
+#include <X11/Xlib.h>
+#undef None
+#undef Success
+#undef Status
+#undef Bool
+#endif
 #include <initializer_list>
 #include <ostream>
 #include <string>
@@ -201,33 +208,35 @@ INSTANTIATE_TEST_SUITE_P(Backends, SwapChainBackBufferTest, testing::ValuesIn(te
 #include <thread>
 #include <chrono>
 
-namespace radray {
-
-void PrintTo(NativeWindowType type, std::ostream* out) { *out << format_as(type); }
-
-}  // namespace radray
-
 namespace radray::gpu {
 namespace {
-class LinuxPresentationTest : public test::GpuTest, public testing::WithParamInterface<NativeWindowType> {};
+class LinuxPresentationTest : public test::GpuTest, public testing::WithParamInterface<NativeSurfaceType> {};
 
 TEST_P(LinuxPresentationTest, PresentsAndRecreatesOnSelectedProtocol) {
-    const bool x11 = GetParam() == NativeWindowType::X11;
-    if (!std::getenv(x11 ? "DISPLAY" : "WAYLAND_DISPLAY")) GTEST_SKIP() << "Display unavailable";
+    const bool usesXcbWindow = GetParam() != NativeSurfaceType::Wayland;
+    if (!std::getenv(usesXcbWindow ? "DISPLAY" : "WAYLAND_DISPLAY")) GTEST_SKIP() << "Display unavailable";
     auto* device = OpenDevice(GpuBackend::Vulkan).Get();
     if (!device) return;
-    const NativeWindowCreateDescriptor desc = x11
-        ? NativeWindowCreateDescriptor{X11WindowCreateDescriptor{.Title = "RadRay WSI", .Width = 160, .Height = 120, .Resizable = true}}
+    const NativeWindowCreateDescriptor desc = usesXcbWindow
+        ? NativeWindowCreateDescriptor{XcbWindowCreateDescriptor{.Title = "RadRay WSI", .Width = 160, .Height = 120, .Resizable = true}}
         : NativeWindowCreateDescriptor{WaylandWindowCreateDescriptor{.Title = "RadRay WSI", .Width = 160, .Height = 120, .Resizable = true}};
     auto window = NativeWindow::Create(desc).Release();
     ASSERT_TRUE(window);
-    ASSERT_EQ(window->GetType(), GetParam());
+    ASSERT_EQ(window->GetType(), usesXcbWindow ? NativeWindowType::Xcb : NativeWindowType::Wayland);
     auto pump = NativeEventPump::Create(window->GetType()).Release();
     ASSERT_TRUE(pump && pump->Register(window.get()));
     auto& queue = test::DirectQueue(*device);
     const auto native = window->GetNativeHandler();
     ASSERT_TRUE(native.IsValid());
-    const NativeSurfaceHandle surface{x11 ? NativeSurfaceType::X11 : NativeSurfaceType::Wayland, native.Display, native.Handle};
+    NativeSurfaceHandle surface{GetParam(), native.Display, native.Handle};
+#if defined(RADRAY_ENABLE_XCB) && defined(RADRAY_ENABLE_XLIB)
+    unique_ptr<::Display, decltype(&XCloseDisplay)> display{nullptr, &XCloseDisplay};
+    if (GetParam() == NativeSurfaceType::Xlib) {
+        display.reset(XOpenDisplay(nullptr));
+        ASSERT_TRUE(display);
+        surface.Display = display.get();
+    }
+#endif
     auto chain = device->CreateSwapChain({.PresentQueue = &queue, .Surface = surface, .Width = 160, .Height = 120, .BackBufferCount = 3, .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Release();
     ASSERT_TRUE(chain);
     EXPECT_EQ(chain->GetDesc().Surface, surface);
@@ -259,15 +268,18 @@ TEST_P(LinuxPresentationTest, PresentsAndRecreatesOnSelectedProtocol) {
     ASSERT_NO_FATAL_FAILURE(present());
 }
 INSTANTIATE_TEST_SUITE_P(Protocols, LinuxPresentationTest,
-                         testing::ValuesIn(std::initializer_list<NativeWindowType>{
-#ifdef RADRAY_ENABLE_X11
-                             NativeWindowType::X11,
+                         testing::ValuesIn(std::initializer_list<NativeSurfaceType>{
+#ifdef RADRAY_ENABLE_XCB
+                             NativeSurfaceType::Xcb,
+#endif
+#if defined(RADRAY_ENABLE_XCB) && defined(RADRAY_ENABLE_XLIB)
+                             NativeSurfaceType::Xlib,
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND
-                             NativeWindowType::Wayland,
+                             NativeSurfaceType::Wayland,
 #endif
                          }),
-                         [](const testing::TestParamInfo<NativeWindowType>& param) { return std::string(format_as(param.param)); });
+                         [](const testing::TestParamInfo<NativeSurfaceType>& param) { return std::string(format_as(param.param)); });
 }  // namespace
 }  // namespace radray::gpu
 #endif

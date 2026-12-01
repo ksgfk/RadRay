@@ -103,6 +103,18 @@ TEST(D3D12DeviceLoss, WaitRejectsCachedValueOnFirstAndSubsequentLoss) {
 
 class DeviceTest : public test::BackendTest {};
 
+TEST_P(DeviceTest, HostSignalReleasesSubmittedQueueWait) {
+    auto& device = GetDevice();
+    auto gate = device.CreateFence().Unwrap();
+    auto complete = device.CreateFence().Unwrap();
+    const FenceWaitDescriptor waits[]{{gate.get(), 1, PipelineStage::TopOfPipe}};
+    const FenceSignalDescriptor signals[]{{complete.get(), 1}};
+    ASSERT_TRUE(test::DirectQueue(device).Submit({.WaitFences = waits, .SignalFences = signals}));
+    EXPECT_EQ(complete->WaitForStatus(1, 0), FenceStatus::NotReady);
+    ASSERT_TRUE(gate->Signal(1));
+    EXPECT_EQ(complete->WaitForStatus(1, 5'000'000'000), FenceStatus::Completed);
+}
+
 TEST_P(DeviceTest, RejectsEmptyAndUnknownFenceWaitStages) {
     auto& device = GetDevice();
     auto fence = device.CreateFence().Unwrap();

@@ -126,7 +126,7 @@ RAII 包装类使用表达职责的名称，例如 `ScopeGuard`、`TaskScope`；
 测试源码放 `modules/<module>/tests/test_<topic>.cpp`。同一模块的这些源文件链进一个可执行文件
 （`test_radray_core`、`test_radray_gpu_impl`、`test_radray_shader`），
 `gtest_main` 和被测库只链接一次。CTest 仍按每个 `TEST()` 启动进程。只有不能和其它用例共享进程映像的测试另开 exe：
-目前是 `test_inline_vector`，它替换全局 `operator new` / `operator delete`。`EXPECT_DEATH` / `EXPECT_EXIT`
+`test_inline_vector` 替换全局 `operator new` / `operator delete`，`test_radray_allocator_host` 在无后台 profiler 的宿主中测量动态库卸载后的地址空间。`EXPECT_DEATH` / `EXPECT_EXIT`
 已经在子进程里跑断言，不因此再拆可执行文件。
 
 测什么、怎样组织用例以及 TDD 流程见[编写测试](testing.md)。测试观测遵守 [AGENTS.md](../../AGENTS.md)
@@ -134,16 +134,14 @@ RAII 包装类使用表达职责的名称，例如 `ScopeGuard`、`TaskScope`；
 
 ```cmake
 add_executable(test_radray_core test_foo.cpp test_bar.cpp)
-target_link_libraries(test_radray_core PRIVATE radraycore GTest::gtest_main)
+target_link_libraries(test_radray_core PRIVATE radraycore radray_gtest_main)
 radray_default_compile_flags(test_radray_core)
 radray_optimize_flags_binary(test_radray_core)
 radray_set_build_path(test_radray_core)
-radray_load_mimalloc_early(test_radray_core)
 gtest_discover_tests(test_radray_core)
 ```
 
-链接 core 的可执行文件都调用 `radray_load_mimalloc_early`，原因见
-[Windows 动态 CRT 与 mimalloc](build-test.md#windows-动态-crt-与-mimalloc)；不链接 core 的 `test_inline_vector` 不调用。
+普通测试入口通过 `radray_gtest_main` 管理 profiler 生命周期。
 
 顶层开启测试时加载 CMake `GoogleTest` 模块，各模块直接调用官方接口注册。
 `gtest_discover_tests` 枚举可执行文件中的用例；发现模式见[构建与测试](build-test.md#测试)。

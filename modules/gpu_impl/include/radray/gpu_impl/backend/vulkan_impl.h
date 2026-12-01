@@ -703,6 +703,7 @@ public:
 
     void SetDebugName(std::string_view name) noexcept override;
 
+    bool Signal(uint64_t value) noexcept override;
     uint64_t GetCompletedValue() const noexcept override;
 
     void Wait(uint64_t value) noexcept override;
@@ -732,6 +733,7 @@ public:
 
     void Destroy() noexcept override;
 
+    bool Signal(uint64_t value) noexcept;
     uint64_t GetCompletedValue() const noexcept;
     mutable std::atomic<uint64_t> _lastCompletedValue{0};
 

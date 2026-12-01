@@ -129,8 +129,8 @@ void LinuxEventPump::WaitEvents(uint32_t timeout) noexcept {
 
 Nullable<unique_ptr<NativeEventPump>> CreateLinuxEventPump(NativeWindowType type, NativeEventDelivery delivery) noexcept {
     switch (type) {
-#ifdef RADRAY_ENABLE_X11
-        case NativeWindowType::X11: break;
+#ifdef RADRAY_ENABLE_XCB
+        case NativeWindowType::Xcb: break;
 #endif
 #ifdef RADRAY_ENABLE_WAYLAND
         case NativeWindowType::Wayland: break;

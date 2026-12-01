@@ -169,12 +169,12 @@
     "requires": [],
     "options": {
       "MI_BUILD_OBJECT": "OFF",
-      "MI_BUILD_SHARED": "${RADRAY_SHARED_CRT}",
+      "MI_BUILD_SHARED": "OFF",
       "MI_BUILD_STATIC": "ON",
       "MI_BUILD_TESTS": "OFF",
       "MI_XMALLOC": "ON",
-      "MI_OVERRIDE": "ON",
-      "MI_WIN_REDIRECT": "${RADRAY_SHARED_CRT}",
+      "MI_OVERRIDE": "OFF",
+      "MI_WIN_REDIRECT": "OFF",
       "MI_OPT_ARCH": "OFF",
       "MI_INSTALL_TOPLEVEL": "ON"
     },
@@ -193,6 +193,7 @@
     "options": {
       "TRACY_ENABLE": "ON",
       "TRACY_ON_DEMAND": "ON",
+      "TRACY_MANUAL_LIFETIME": "ON",
       "TRACY_STATIC": "ON",
       "TRACY_ONLY_LOCALHOST": "ON",
       "TRACY_NO_BROADCAST": "ON",

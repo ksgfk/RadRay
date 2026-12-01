@@ -2533,6 +2533,7 @@ namespace {
 
 class PlanFence final : public Fence {
 public:
+    bool Signal(uint64_t) noexcept override { return false; }
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
     void SetDebugName(std::string_view) noexcept override {}

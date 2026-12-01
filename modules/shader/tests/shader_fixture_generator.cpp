@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <radray/shader/client.h>
 
 #include <algorithm>
@@ -62,6 +63,7 @@ bool WriteArtifact(
 }  // namespace
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     if (argc != 2) {
         std::cerr << "usage: radray_shader_fixture_generator <output-directory>\n";
         return 1;

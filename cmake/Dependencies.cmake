@@ -4,7 +4,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/RuntimeLibrary.cmake")
 function(radray_configure_dependencies)
     set(VOLK_PULL_IN_VULKAN OFF)
     if (RADRAY_DEPENDENCY_TRIPLET)
-        if (NOT RADRAY_DEPENDENCY_TRIPLET MATCHES "^(windows-x64-(msvc|clangcl)(-staticcrt)?|macos-arm64-appleclang|linux-x64-(gcc|clang))$")
+        if (NOT RADRAY_DEPENDENCY_TRIPLET MATCHES "^(windows-x64-(msvc|clangcl)|macos-arm64-appleclang|linux-x64-(gcc|clang))$")
             message(FATAL_ERROR "Unsupported RADRAY_DEPENDENCY_TRIPLET: ${RADRAY_DEPENDENCY_TRIPLET}")
         endif()
         if (NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|Release)$" OR

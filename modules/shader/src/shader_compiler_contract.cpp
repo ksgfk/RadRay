@@ -570,6 +570,32 @@ DiagnosticResult<vector<byte>> EncodeCanonicalCompileVariantRequest(const Compil
     return {std::move(writer).TakeData(), {}};
 }
 
+DiagnosticResult<vector<byte>> EncodeSpirvImportRequest(const SpirvImportRequest& request) {
+    if (request.Stages.empty() || request.Stages.size() > 2 || request.VertexSemantics.size() > 4096)
+        return {std::nullopt, "invalid SPIR-V stage or semantic count"};
+    BinaryWriter writer;
+    writer.U32(0x56505352u);
+    writer.U16(1);
+    writer.U8(static_cast<uint8_t>(request.Stages.size()));
+    writer.U8(0);
+    writer.Size32(request.VertexSemantics.size());
+    for (const auto& mapping : request.VertexSemantics) {
+        if (mapping.Semantic.empty() || mapping.Semantic.size() > UINT32_MAX) return {std::nullopt, "invalid vertex semantic"};
+        writer.U32(mapping.Location);
+        writer.U32(mapping.SemanticIndex);
+        writer.String(mapping.Semantic);
+    }
+    for (const auto& stage : request.Stages) {
+        if (stage.Bytecode.empty() || stage.Bytecode.size() > UINT32_MAX || stage.EntryPoint.size() > UINT32_MAX)
+            return {std::nullopt, "invalid SPIR-V stage input"};
+        writer.U8(static_cast<uint8_t>(stage.Stage));
+        writer.String(stage.EntryPoint);
+        writer.Size32(stage.Bytecode.size());
+        writer.Bytes(stage.Bytecode);
+    }
+    return {std::move(writer).TakeData(), {}};
+}
+
 DiagnosticResult<vector<byte>> EncodeSourceContractRequest(const SourceContractRequest& request) {
     if (const auto error = CheckRequest(request); !error.empty()) return {std::nullopt, string{error}};
     if (request.RootSource.empty()) return {std::nullopt, "RootSource must not be empty"};

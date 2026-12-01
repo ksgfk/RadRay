@@ -10,12 +10,15 @@ add_executable(test_radray_shader
     test_shaderlib_passes.cpp
     test_shader_reflector.cpp
     test_shader_layout.cpp)
-target_link_libraries(test_radray_shader PRIVATE RadRay::shader GTest::gtest_main)
+target_link_libraries(test_radray_shader PRIVATE RadRay::shader radray_gtest_main)
 target_compile_definitions(test_radray_shader PRIVATE RADRAY_PROJECT_DIR="${RADRAY_SOURCE_ROOT}")
+add_executable(radray_disconnecting_worker disconnecting_worker.cpp)
+radray_set_build_path(radray_disconnecting_worker)
+add_dependencies(test_radray_shader radray_disconnecting_worker)
+target_compile_definitions(test_radray_shader PRIVATE RADRAY_DISCONNECT_WORKER="$<TARGET_FILE_NAME:radray_disconnecting_worker>")
 radray_default_compile_flags(test_radray_shader)
 radray_optimize_flags_binary(test_radray_shader)
 radray_set_build_path(test_radray_shader)
-radray_load_mimalloc_early(test_radray_shader)
 radray_use_test_shaders(test_radray_shader)
 if (RADRAY_BUILD_SHADER_REFLECTOR_TOOLS)
     target_sources(test_radray_shader PRIVATE test_shader_reflect_cli.cpp ../../../tools/shader_reflect/shader_reflect.cpp)
@@ -28,4 +31,3 @@ target_compile_definitions(radray_shader_fixture_generator PRIVATE RADRAY_PROJEC
 target_link_libraries(radray_shader_fixture_generator PRIVATE RadRay::shader)
 radray_default_compile_flags(radray_shader_fixture_generator)
 radray_set_build_path(radray_shader_fixture_generator)
-radray_load_mimalloc_early(radray_shader_fixture_generator)

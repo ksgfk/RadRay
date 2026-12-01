@@ -4241,6 +4241,10 @@ void FenceVulkan::SetDebugName(std::string_view name) noexcept {
     _device->SetObjectName(radray::format("FenceTimeline_{}", name), _fence->_semaphore);
 }
 
+bool FenceVulkan::Signal(uint64_t value) noexcept {
+    return _fence->Signal(value);
+}
+
 uint64_t FenceVulkan::GetCompletedValue() const noexcept {
     return _fence->GetCompletedValue();
 }
@@ -4294,6 +4298,18 @@ void TimelineSemaphoreVulkan::DestroyImpl() noexcept {
         _device->DestroyNative(_semaphore, _device->_ftb.vkDestroySemaphore);
         _semaphore = VK_NULL_HANDLE;
     }
+}
+
+bool TimelineSemaphoreVulkan::Signal(uint64_t value) noexcept {
+    if (_device->IsDeviceLost()) return false;
+    const auto completed = GetCompletedValue();
+    if (value <= completed) return value == completed && !_device->IsDeviceLost();
+    const VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, _semaphore, value};
+    const auto vr = _device->_ftb.vkSignalSemaphore(_device->_device, &info);
+    if (vr == VK_SUCCESS) return true;
+    _device->MarkDeviceLost(vr, "vkSignalSemaphore");
+    RADRAY_ERR_LOG("vkSignalSemaphore failed: {}", vr);
+    return false;
 }
 
 uint64_t TimelineSemaphoreVulkan::GetCompletedValue() const noexcept {

@@ -38,6 +38,21 @@ target_compile_definitions(radraycore PUBLIC
     $<$<BOOL:${RADRAY_ENABLE_PROFILER}>:RADRAY_ENABLE_PROFILER>
     $<$<BOOL:${RADRAY_ENABLE_LIBPNG}>:RADRAY_ENABLE_PNG>
     $<$<BOOL:${RADRAY_ENABLE_LIBJPEG}>:RADRAY_ENABLE_JPEG>)
+if (NOT WIN32)
+    # Consumers instantiate C++ templates in their own image as well.
+    target_compile_options(radraycore INTERFACE "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fno-gnu-unique>")
+endif()
+if (RADRAY_ENABLE_MIMALLOC)
+    set(shared_image "$<OR:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>,$<STREQUAL:$<TARGET_PROPERTY:TYPE>,MODULE_LIBRARY>>")
+    if (MSVC)
+        target_link_options(radraycore INTERFACE "$<${shared_image}:/INCLUDE:radray_module_allocator>")
+    elseif(APPLE)
+        target_link_options(radraycore INTERFACE "$<${shared_image}:LINKER:-u,_radray_module_allocator>")
+    else()
+        target_link_options(radraycore INTERFACE "$<${shared_image}:LINKER:-u,radray_module_allocator>"
+            "$<${shared_image}:LINKER:--exclude-libs,$<TARGET_FILE_NAME:mimalloc-static>>")
+    endif()
+endif()
 radray_default_compile_flags(radraycore)
 radray_optimize_flags_library(radraycore)
 radray_set_build_path(radraycore)

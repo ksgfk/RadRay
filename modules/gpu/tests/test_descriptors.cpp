@@ -30,12 +30,15 @@ TEST(GpuContract, NativeSurfaceHandleValidatesProtocolPayload) {
     EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Metal, nullptr, &object}).IsValid());
     EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Wayland, &display, &object}).IsValid());
     EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Wayland, nullptr, &object}).IsValid());
-    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, window}).IsValid());
-    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, nullptr}).IsValid());
-    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, nullptr, window}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Xcb, &display, window}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Xcb, &display, nullptr}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Xcb, nullptr, window}).IsValid());
+    EXPECT_TRUE((NativeSurfaceHandle{NativeSurfaceType::Xlib, &display, window}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Xlib, &display, nullptr}).IsValid());
+    EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Xlib, nullptr, window}).IsValid());
     if constexpr (sizeof(uintptr_t) > sizeof(uint32_t)) {
         const auto highWindow = reinterpret_cast<const void*>(static_cast<uintptr_t>(uint64_t{1} << 32));
-        EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::X11, &display, highWindow}).IsValid());
+        EXPECT_FALSE((NativeSurfaceHandle{NativeSurfaceType::Xcb, &display, highWindow}).IsValid());
     }
 }
 }  // namespace radray::gpu

@@ -345,6 +345,14 @@ public:
     using ValidatedObject::ValidatedObject;
     std::mutex SignalMutex;
     uint64_t LastSignal{0};
+    bool Signal(uint64_t value) noexcept override {
+        if (!Ready("Signal")) return false;
+        std::lock_guard lock{SignalMutex};
+        if (value < Real()->GetCompletedValue()) return Context->Reject("Signal", "fence timeline value would decrease");
+        if (!Real()->Signal(value)) return false;
+        LastSignal = std::max(LastSignal, value);
+        return true;
+    }
     FenceStatus WaitForStatus(uint64_t value, uint64_t timeoutNs) noexcept override {
         if (!Ready("WaitForStatus")) Context->Fatal("WaitForStatus", "cannot wait on a destroyed fence");
         return Real()->WaitForStatus(value, timeoutNs);

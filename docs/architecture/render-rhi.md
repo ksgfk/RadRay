@@ -218,7 +218,7 @@ APP producer 延迟创建时用应用消息初始化。DXGI 容量配置保留�
 `SubmitAndWait` helper 提交后同步等待；局部 GPU 资源的使用仍须在自身析构前结束，不能依赖稍后的 `TearDown()`。
 实际 suite 与后端跳过规则见[gpu_impl 测试](../guide/build-test.md#gpu_impl-测试)。
 
-#### Fence 等待与不可呈现窗口
+#### Fence 等待与呈现同步
 
 Fence 查询把 `std::numeric_limits<uint64_t>::max()` 视为设备移除，禁止上层将其比较为成功完成。
 `WaitForStatus(value, timeoutNs)` 对明确的时间线目标进行等待。已完成返回 Completed，零时长查询未达返回 NotReady，有限等待到期返回 Timeout。设备丢失优先返回 DeviceLost，此后 `GetCompletedValue()` 保留最后观测到的真实完成值。`Wait(value)` 等待最多 30 秒，健康设备超时终止进程，设备丢失时直接返回。
@@ -227,13 +227,7 @@ Fence 查询把 `std::numeric_limits<uint64_t>::max()` 视为设备移除，禁�
 
 Vulkan 集中在原生对象释放、分配回滚与池重置入口处理已锁存的设备丢失。清理前串行完成一次设备级 idle，各线程共享排空结果。
 这些检查在检测到错误的边界终止，避免继续发布成功的 flight 完成通知；不提供设备恢复。
-D3D12 flip-model 不能对已最小化、已隐藏、已销毁或客户区为 0 的 HWND 提交 GPU 写入，也不能
-对其调用 `Present`：驱动会以 `DXGI_ERROR_ACCESS_DENIED` 移除设备。Acquire 在这种 HWND 上
-返回 `RetryLater`。Present 遇到不可呈现窗口时跳过 DXGI Present 并消费 token，
-返回 RetryLater，不等待 present queue；提交完成仍须实际 fence
-证明。正常 Present 使用 [DXGI_PRESENT_DO_NOT_WAIT](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-present)，
-DXGI_ERROR_WAS_STILL_DRAWING 返回 RetryLater，保留未排入呈现的 readiness；不会当成 device loss。
-当前调用方自行负责停止旧 surface 的录制、等待已提交使用及呈现结束，并释放旧引用后再修改窗口或交换链。
+D3D12 flip-model 的表面状态由宿主按[原生表面契约](#原生表面)管理。GPU 提交完成须通过 fence 或队列等待确认。
 不要在 Win32 钩子或 WndProc 内阻塞等待依赖消息泵推进的渲染线程。
 
 ## 区域纹理上传
@@ -904,6 +898,8 @@ Vulkan Sync1 将每个等待的阶段按信号量顺序传入 `VkSubmitInfo::pWa
 
 D3D12 将每项 fence 等待或信号转成队列级 Wait / Signal。DXGI 通过 frame-latency waitable object 管理获取，返回帧的两个交换链同步指针均为空。
 
+`Fence::Signal(value)` 在 CPU 端推进同一时间线，可唤醒已提交的队列等待。主机与队列的发信次序由调用方协调，值不能倒退。
+
 `Fence` 在 D3D12 使用 `ID3D12Fence` 和 Win32 事件池，
 在 Vulkan 是 timeline semaphore；设备创建时显式检查 `timelineSemaphore`，不支持则创建失败。
 
@@ -937,9 +933,10 @@ surface 的 `maxImageCount == 0` 表示没有上限，只应用最小值限制�
 
 每次创建或重建先用 `vkGetPhysicalDeviceSurfaceSupportKHR` 检查指定 present queue 的实际 family。
 surface 未固定 extent 时将请求尺寸限制在 min/max 范围内；固定时使用 `currentExtent`。
-零 extent（例如最小化）不调用 `vkCreateSwapchainKHR`：首次创建返回空值，重建返回 false，
+解析到零 extent 时跳过 `vkCreateSwapchainKHR`。首次创建返回空值，重建返回 false，
 保留尚未退休的旧链并让 Acquire 返回 RequireRecreate，待窗口恢复后重试。
 
+有效交换链的 Acquire 直接调用 `vkAcquireNextImageKHR`，表面能力查询只在创建或重建期间进行。
 Acquire 的 `TIMEOUT` / `NOT_READY` / `OUT_OF_DATE` 不产生 frame 或完成证明；`SUBOPTIMAL`
 返回 Suboptimal 和有效 frame，调用方仍须提交并 Present。Present 的 `SUCCESS` / `SUBOPTIMAL` 可提供后继呈现证明；
 `OUT_OF_DATE` / `SURFACE_LOST` 的排队等待仍保活，不能作为这种证明。Present OOM 不假定
@@ -964,14 +961,12 @@ semaphore wait 已排队，消费 RHI token 后禁止继续 acquire，必须重�
 `DiscardAcquiredFrame` 是显式的非呈现终结：调用者先丢弃未提交的 backbuffer 命令并等待已提交工作。
 D3D12 消费 outstanding frame，返回既有 result 的 Success，之后必须 Recreate 或关闭；
 Vulkan 在设备丢失后通过 `DiscardAcquiredFrame` 注销已获取的 token 并返回 DeviceLost。健康 Vulkan 设备调用此接口会立即 ABORT。
-D3D12 Recreate 在 ResizeBuffers 或刷新后备缓冲失败时返回 false。帧数组为空时 AcquireNext 返回 RequireRecreate，设备丢失则返回 DeviceLost。
-D3D12 Present 的不可呈现 HWND/实际 DXGI_STATUS_OCCLUDED 分支返回 RetryLater，并已消费该帧，
-不能把它统计成实际可见呈现。Vulkan Present 的 RequireRecreate / Error 同样消费帧，不保留重试 token。
 
-D3D12 记录已经取得但尚未通过实际 Present 使用的 frame-latency readiness。
-显式撤销、ResizeBuffers 或隐藏窗口跳过 Present 不会消费这个 readiness；下一次合法
-acquire 复用它，实际 Present 成功后才重新等待。否则连续撤销/重配会重复消耗 waitable
-object 的信号并永久 RetryLater。调用方仍须在撤销/重配前排空 GPU，不能借此绕过在途资源维护。
+D3D12 Recreate 在 ResizeBuffers 或刷新后备缓冲失败时返回 false。帧数组为空时 AcquireNext 返回 RequireRecreate，设备丢失则返回 DeviceLost。
+D3D12 使用 `DXGI_PRESENT_DO_NOT_WAIT` 调用原生 Present。`DXGI_ERROR_WAS_STILL_DRAWING` 和
+`DXGI_STATUS_OCCLUDED` 映射为 `RetryLater`，已获取的帧被消费，已取得的 frame-latency readiness 保留。
+显式撤销与 ResizeBuffers 也保留该 readiness，供下次 AcquireNext 复用。成功入队呈现后清除标记，下次获取重新等待
+frame-latency waitable object。Vulkan Present 的 `RequireRecreate` 和 `Error` 同样消费帧。
 
 ## 视口：两个后端都原样透传
 
@@ -1091,11 +1086,20 @@ barrier → 编码器 → swapchain → 各对象类的收尾实现。
 
 `SwapChainDescriptor::Surface` 按值保存 `NativeSurfaceHandle`。调用方可从 RadRay 窗口或第三方窗口库填入
 `Type`、`Display` 和 `Handle`，并保持底层对象存活至交换链释放。D3D12 要求 `Win32` 和有效 HWND。
-Vulkan 支持 `Win32`、`Metal`、`X11` 与 `Wayland`。其中 `Metal` 需要 CAMetalLayer，
-`X11` 需要 XCB connection 和编码为指针值的非零 32 位 window ID，`Wayland` 需要 display 和 surface。
+
+宿主串行调用同一交换链的 acquire、present 和 recreate。创建、获取、呈现和重建均要求表面有效、宽高非零，
+窗口已显示且处于非最小化状态。Wayland 首次呈现前，表面应已完成 configure，可由首帧挂载缓冲并完成映射。
+隐藏、最小化、取消映射、调整尺寸或销毁表面前，宿主应停止获取新帧，终结已获取帧并排空已提交的 GPU 和呈现工作。
+Wayland 等由客户端决定表面尺寸的协议在缩放或重新映射后，由宿主使用有效尺寸调用 `Recreate`，再恢复获取和呈现。
+
+Vulkan 支持 `Win32`、`Metal`、`Xcb`、`Xlib` 与 `Wayland`。`Metal` 需要 CAMetalLayer。
+`Xcb` 使用 `xcb_connection_t*` 和编码为指针值的非零 `xcb_window_t`。`Xlib` 使用外部宿主提供的
+`Display*` 与编码为指针值的 `Window`。`Wayland` 使用 `wl_display*` 和 `wl_surface*`。
 `window` 与 `gpu` 各自声明句柄描述，应用负责在两种描述间转换。
 
-Vulkan 的平台 WSI 头只在后端实现中使用。实例启用编译期选中且驱动支持的表面扩展，
+Vulkan 的平台 WSI 头只在后端实现中使用。Linux 的 XCB、Xlib 与 Wayland 分别对应
+`VK_KHR_xcb_surface`、`VK_KHR_xlib_surface` 与 `VK_KHR_wayland_surface`。
+实例启用编译期选中且驱动支持的表面扩展，
 至少有一种可用表面时同时启用 `VK_KHR_surface`。设备在实例启用了表面扩展且物理设备支持
 `VK_KHR_swapchain` 时启用交换链。离屏设备可以独立执行提交与读回。
 

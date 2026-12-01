@@ -21,7 +21,7 @@ def source_hash(root):
              root / "modules/core/src/hash.cpp",
              root / "modules/shader/tests/shader_fixture_generator.cpp",
              root / "project_manifest.json"]
-    for directory in ("shaderlib", "modules/shader/include", "modules/shader/src", "modules/gpu/include",
+    for directory in ("shaderlib", "tools/shader_worker", "modules/shader/include", "modules/shader/src", "modules/gpu/include",
                       "modules/shader/tests/data", "modules/gpu_impl/tests/data", "modules/runtime/tests/data"):
         files.extend(path for path in (root / directory).rglob("*")
                      if path.suffix in (".h", ".cpp", ".hlsl", ".hlsli"))

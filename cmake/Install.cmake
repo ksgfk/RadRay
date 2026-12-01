@@ -36,6 +36,7 @@ file(GLOB_RECURSE implementation_files CONFIGURE_DEPENDS
     "${RADRAY_SOURCE_ROOT}/modules/*/src/*.h"
     "${RADRAY_SOURCE_ROOT}/modules/*/src/*.m"
     "${RADRAY_SOURCE_ROOT}/modules/*/src/*.mm"
+    "${RADRAY_SOURCE_ROOT}/tools/shader_worker/*.cpp"
     "${RADRAY_SOURCE_ROOT}/tools/shader_compile/*.cpp"
     "${RADRAY_SOURCE_ROOT}/tools/shader_reflect/*.cpp"
     "${RADRAY_SOURCE_ROOT}/tools/shader_reflect/*.h"
@@ -50,6 +51,9 @@ endforeach()
 string(SHA256 RADRAY_INSTALL_IDENTITY "${identity}")
 configure_file("${CMAKE_CURRENT_LIST_DIR}/InstallGuard.cmake.in" "${RADRAY_BINARY_ROOT}/InstallGuard.cmake" @ONLY)
 install(SCRIPT "${RADRAY_BINARY_ROOT}/InstallGuard.cmake")
+if (TARGET radray_shader_worker)
+    install(TARGETS radray_shader_worker RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}/$<CONFIG>")
+endif()
 
 foreach(component IN LISTS RADRAY_AVAILABLE_COMPONENTS)
     set(RADRAY_FIND_${component} "")

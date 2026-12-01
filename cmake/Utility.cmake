@@ -79,6 +79,11 @@ function(radray_optimize_flags_binary target)
 endfunction()
 
 function(radray_default_compile_flags target)
+    if (NOT WIN32)
+        set_property(TARGET ${target} PROPERTY POSITION_INDEPENDENT_CODE ON)
+        target_compile_options(${target} PRIVATE "$<$<COMPILE_LANG_AND_ID:C,GNU>:-fno-gnu-unique>"
+                                                 "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fno-gnu-unique>")
+    endif()
     if (WIN32)
         target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()

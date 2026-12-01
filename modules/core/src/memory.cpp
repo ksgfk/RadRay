@@ -11,6 +11,42 @@
 
 #ifdef RADRAY_ENABLE_MIMALLOC
 #include <mimalloc.h>
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include <radray/platform/win32_headers.h>
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+static int ConfigureAllocator() noexcept {
+    if (reinterpret_cast<HMODULE>(&__ImageBase) != GetModuleHandleW(nullptr))
+        mi_option_enable(mi_option_destroy_on_exit);
+    return 0;
+}
+#pragma section(".CRT$XIB", long, read)
+extern "C" __declspec(allocate(".CRT$XIB")) int (*const radray_module_allocator)() = ConfigureAllocator;
+#else
+#include <dlfcn.h>
+#ifdef RADRAY_PLATFORM_APPLE
+#include <mach-o/dyld.h>
+#else
+#include <link.h>
+#endif
+extern "C" __attribute__((constructor, visibility("hidden"))) void radray_module_allocator() noexcept {
+    Dl_info image{};
+    if (!dladdr(reinterpret_cast<const void*>(&radray_module_allocator), &image)) return;
+#ifdef RADRAY_PLATFORM_APPLE
+    const bool executable = image.dli_fbase == _dyld_get_image_header(0);
+#else
+    // The first ELF object is the main executable, including for non-PIE binaries.
+    const bool executable = dl_iterate_phdr([](dl_phdr_info* info, size_t, void* base) {
+                                for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+                                    const auto& ph = info->dlpi_phdr[i];
+                                    if (ph.p_type == PT_LOAD && info->dlpi_addr + ph.p_vaddr == reinterpret_cast<uintptr_t>(base)) return 1;
+                                }
+                                return 2;
+                            },
+                                            image.dli_fbase) == 1;
+#endif
+    if (!executable) mi_option_enable(mi_option_destroy_on_exit);
+}
+#endif
 #endif
 
 namespace radray {

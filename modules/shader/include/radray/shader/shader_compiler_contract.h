@@ -20,9 +20,9 @@ inline constexpr uint32_t kShaderDiscoveryWireMagic = 0x44524452u;  // "RDRD" in
 inline constexpr uint16_t kShaderDiscoveryWireSchemaVersion = 3;
 inline constexpr uint32_t kShaderContractWireMagic = 0x54434452u;  // "RDCT" in little-endian bytes.
 inline constexpr uint16_t kShaderContractWireSchemaVersion = 1;
-inline constexpr uint16_t kShaderCompilerAbiVersion = 5;
+inline constexpr uint16_t kShaderCompilerAbiVersion = 6;
 inline constexpr uint16_t kShaderMetadataSchemaVersion = 10;
-inline constexpr uint64_t kShaderToolchainIdentity = 0x0000000001090216ull;
+inline constexpr uint64_t kShaderToolchainIdentity = 0x0000000001090217ull;
 inline constexpr uint32_t kShaderNoType = 0xffffffffu;
 inline constexpr uint32_t kShaderNoSampler = 0xffffffffu;
 inline constexpr uint32_t kShaderTypeFlagRowMajor = 0x1u;
@@ -303,6 +303,25 @@ struct SourceContractRequest {
     ShaderTargetMask Targets{ShaderTargetMask::None};
     CompilePolicy Policy{};
 };
+
+struct SpirvStageInput {
+    ShaderStage Stage{};
+    string EntryPoint{};
+    std::span<const byte> Bytecode{};
+};
+
+struct SpirvVertexSemanticMapping {
+    uint32_t Location{};
+    string Semantic{};
+    uint32_t SemanticIndex{};
+};
+
+struct SpirvImportRequest {
+    vector<SpirvStageInput> Stages{};
+    vector<SpirvVertexSemanticMapping> VertexSemantics{};
+};
+
+DiagnosticResult<vector<byte>> EncodeSpirvImportRequest(const SpirvImportRequest& request);
 
 struct CompileVariantRequest {
     string SourceName;

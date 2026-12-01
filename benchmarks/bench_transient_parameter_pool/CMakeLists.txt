@@ -3,4 +3,3 @@ target_link_libraries(bench_transient_parameter_pool PRIVATE RadRay::runtime ben
 radray_default_compile_flags(bench_transient_parameter_pool)
 radray_optimize_flags_binary(bench_transient_parameter_pool)
 radray_set_build_path(bench_transient_parameter_pool)
-radray_load_mimalloc_early(bench_transient_parameter_pool)

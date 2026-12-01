@@ -143,17 +143,6 @@ static DXGI_FORMAT _SwapChainStorageFormat(TextureFormat format) noexcept {
     return MapType(format);
 }
 
-static bool _IsPresentableHwnd(HWND hwnd) noexcept {
-    if (hwnd == nullptr || ::IsWindow(hwnd) == 0 || ::IsIconic(hwnd) != 0 || ::IsWindowVisible(hwnd) == 0) {
-        return false;
-    }
-    RECT client{};
-    if (::GetClientRect(hwnd, &client) == 0) {
-        return false;
-    }
-    return client.right > client.left && client.bottom > client.top;
-}
-
 static bool _RefreshSwapChainBackBuffers(SwapChainD3D12* swapChain) noexcept {
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (HRESULT hr = swapChain->_swapchain->GetDesc1(&desc); FAILED(hr)) {
@@ -2769,6 +2758,17 @@ FenceStatus FenceD3D12::WaitWithEvents(
     }
 }
 
+bool FenceD3D12::Signal(uint64_t value) noexcept {
+    if (_device->IsDeviceLost()) return false;
+    const auto completed = GetCompletedValue();
+    if (value <= completed) return value == completed && !_device->IsDeviceLost();
+    const auto hr = _fence->Signal(value);
+    if (SUCCEEDED(hr)) return true;
+    _device->MarkDeviceLost(hr, "ID3D12Fence::Signal");
+    RADRAY_ERR_LOG("ID3D12Fence::Signal failed: {:#x}", static_cast<uint32_t>(hr));
+    return false;
+}
+
 uint64_t FenceD3D12::GetCompletedValue() const noexcept {
     auto previous = _lastCompletedValue.load();
     if (_device->IsDeviceLost()) return previous;
@@ -3743,12 +3743,6 @@ SwapChainAcquireResult SwapChainD3D12::AcquireNext(uint64_t timeoutMs) noexcept 
     if (_frameLatencyEvent == nullptr) {
         return result;
     }
-    const HWND hwnd = std::bit_cast<HWND>(_nativeSurface.Handle);
-    if (!_IsPresentableHwnd(hwnd)) {
-        result.Status = SwapChainStatus::RetryLater;
-        result.NativeStatusCode = static_cast<int64_t>(DXGI_STATUS_OCCLUDED);
-        return result;
-    }
     DWORD milliseconds;
     if (timeoutMs == std::numeric_limits<uint64_t>::max()) {
         milliseconds = INFINITE;
@@ -3757,8 +3751,7 @@ SwapChainAcquireResult SwapChainD3D12::AcquireNext(uint64_t timeoutMs) noexcept 
     } else {
         milliseconds = static_cast<DWORD>(timeoutMs);
     }
-    // A discarded/skipped frame did not enqueue DXGI Present. Keep its acquired
-    // readiness until a real Present, rather than consuming another wait slot.
+    // Reuse acquired readiness until a Present is enqueued.
     const DWORD waitResult = _frameLatencyReady ? WAIT_OBJECT_0 : ::WaitForSingleObjectEx(_frameLatencyEvent, milliseconds, false);
     if (waitResult == WAIT_OBJECT_0) {
         _frameLatencyReady = true;
@@ -3788,16 +3781,8 @@ SwapChainAcquireResult SwapChainD3D12::AcquireNext(uint64_t timeoutMs) noexcept 
 
 SwapChainPresentResult SwapChainD3D12::Present(SwapChainFrame frame) noexcept {
     auto diagnostics = MakeScopeGuard([&] { if (_device->_diagnostics) detail::FlushDiagnostics(_device->_diagnostics); });
-    SwapChainPresentResult result{};
     InvalidateFrame(frame);
     if (_device->IsDeviceLost()) return {.NativeStatusCode = _device->_device->GetDeviceRemovedReason(), .Status = SwapChainStatus::DeviceLost};
-    const HWND hwnd = std::bit_cast<HWND>(_nativeSurface.Handle);
-    if (!_IsPresentableHwnd(hwnd)) {
-        RADRAY_WARN_LOG("IDXGISwapChain::Present skipped: hwnd is not presentable");
-        result.NativeStatusCode = static_cast<int64_t>(DXGI_STATUS_OCCLUDED);
-        result.Status = SwapChainStatus::RetryLater;
-        return result;
-    }
     UINT syncInterval = 0;
     UINT presentFlags = DXGI_PRESENT_DO_NOT_WAIT;
     switch (_mode) {
@@ -3816,16 +3801,12 @@ SwapChainPresentResult SwapChainD3D12::Present(SwapChainFrame frame) noexcept {
         }
     }
     const HRESULT hr = _swapchain->Present(syncInterval, presentFlags);
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-        result.NativeStatusCode = static_cast<int64_t>(hr);
-        result.Status = SwapChainStatus::RetryLater;
-        return result;
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) {
+        return {.NativeStatusCode = hr, .Status = SwapChainStatus::RetryLater};
     }
     if (!_CheckD3D12Result(_device, hr, "IDXGISwapChain::Present")) return {.NativeStatusCode = hr, .Status = SwapChainStatus::DeviceLost};
-    result.NativeStatusCode = static_cast<int64_t>(hr);
-    result.Status = hr == DXGI_STATUS_OCCLUDED ? SwapChainStatus::RetryLater : SwapChainStatus::Success;
-    if (hr != DXGI_STATUS_OCCLUDED) _frameLatencyReady = false;
-    return result;
+    _frameLatencyReady = false;
+    return {.NativeStatusCode = hr, .Status = SwapChainStatus::Success};
 }
 
 SwapChainPresentResult SwapChainD3D12::DiscardAcquiredFrame(SwapChainFrame frame) noexcept {

@@ -18,6 +18,24 @@
 #include <cstring>
 #include <string_view>
 
+namespace radray {
+// Serialize startup/shutdown outside the loader lock, with instrumented threads stopped.
+void StartupProfiler() noexcept;
+void ShutdownProfiler() noexcept;
+bool IsProfilerStarted() noexcept;
+
+class ScopedProfiler {
+public:
+    ScopedProfiler() noexcept;
+    ~ScopedProfiler() noexcept;
+    ScopedProfiler(const ScopedProfiler&) = delete;
+    ScopedProfiler& operator=(const ScopedProfiler&) = delete;
+
+private:
+    bool _owner;
+};
+}  // namespace radray
+
 #ifdef RADRAY_ENABLE_PROFILER
 
 #include <tracy/Tracy.hpp>

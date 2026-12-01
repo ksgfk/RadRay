@@ -26,15 +26,13 @@ def run(command, cwd, log):
 
 def triplets():
     return ("windows-x64-msvc", "windows-x64-clangcl",
-            "windows-x64-msvc-staticcrt", "windows-x64-clangcl-staticcrt",
             "macos-arm64-appleclang", "linux-x64-gcc", "linux-x64-clang")
 
 
 def toolchain_arguments(triplet):
-    compiler_triplet = triplet.removesuffix("-staticcrt")
-    if compiler_triplet == "windows-x64-msvc":
+    if triplet == "windows-x64-msvc":
         args = ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
-    elif compiler_triplet == "windows-x64-clangcl":
+    elif triplet == "windows-x64-clangcl":
         args = ["-G", "Visual Studio 18 2026", "-A", "x64", "-T", "ClangCL"]
     elif triplet == "linux-x64-gcc":
         return ["-G", "Ninja", "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++"]
@@ -45,8 +43,7 @@ def toolchain_arguments(triplet):
                 "-DCMAKE_CXX_COMPILER=/usr/bin/clang++", "-DCMAKE_OSX_ARCHITECTURES=arm64"]
     else:
         fail(f"unsupported triplet: {triplet}")
-    # mimalloc's Windows static override requires the release CRT, including debug builds.
-    runtime = "MultiThreaded" if triplet.endswith("-staticcrt") else "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+    runtime = "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
     return [*args, f"-DCMAKE_MSVC_RUNTIME_LIBRARY={runtime}"]
 
 
@@ -112,7 +109,7 @@ def build_packages(root, catalog, selected, triplet, config, parallel, clean):
                     for dependency in closure(entry["requires"], catalog)]
         substitutions = {
             "${WIN32}": "ON" if triplet.startswith("windows-") else "OFF",
-            "${RADRAY_SHARED_CRT}": "ON" if triplet.startswith("windows-") and not triplet.endswith("-staticcrt") else "OFF",
+            "${RADRAY_SHARED_CRT}": "ON" if triplet.startswith("windows-") else "OFF",
         }
         options = {key: substitutions.get(value, value) for key, value in entry["options"].items()}
         run(["cmake", "-S", str(root / "cmake/dependencies"), "-B", str(build), *common,
@@ -159,8 +156,6 @@ def main():
               "linux-x64-clang": f"linux-x64-{args.config.lower()}-clang",
               "windows-x64-msvc": f"win-x64-{args.config.lower()}",
               "windows-x64-clangcl": f"win-x64-{args.config.lower()}-clangcl",
-              "windows-x64-msvc-staticcrt": f"win-x64-{args.config.lower()}-staticcrt",
-              "windows-x64-clangcl-staticcrt": f"win-x64-{args.config.lower()}-clangcl-staticcrt",
               "macos-arm64-appleclang": f"macos-arm64-{args.config.lower()}"}[args.triplet]
     print(f"Installed {len(selected)} dependencies for {args.triplet}/{args.config}.")
     print(f"Configure RadRay explicitly after preparing all required packages and SDKs: cmake --preset {preset}")

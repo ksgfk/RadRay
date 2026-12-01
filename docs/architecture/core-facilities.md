@@ -52,14 +52,9 @@ PMR 容器直接使用 `std::pmr::vector`、`std::pmr::map` 等标准名称，�
 PMR 容器普通复制构造选择默认资源，指定目标域时必须显式提供 allocator；赋值保留目标资源，
 不同资源间移动可能逐元素移动，不能 swap 分配器不相等的容器。
 
-`RADRAY_ENABLE_MIMALLOC`（默认 ON）在 Windows `/MD[d]` 下链接动态库 target `mimalloc`，
-在 `/MT` 和其他平台下通过 whole-archive 链接 `mimalloc-static`。
-标准分配的覆盖交给该依赖提供，core 不包含 `mimalloc-new-delete.h` 或自行定义全局 `new/delete`。
-Windows 动态覆盖由最终程序负责部署 DLL 和安排加载；RadRay 不自动复制或强制加载 DLL。
-具体配置、宿主约束与覆盖检查见[动态 CRT](../guide/build-test.md#windows-动态-crt-与-mimalloc)
-和[静态 CRT](../guide/build-test.md#静态-crt-与-mimalloc)。启用时，容器与字符串的堆分配
-通过 `mi_stl_allocator` 直接进入 mimalloc，不依赖 CRT 全局覆盖；开关会改变这些别名的类型，
-库与使用者必须保持配置一致。
+启用 `RADRAY_ENABLE_MIMALLOC` 时，core 链接 `mimalloc-static`。RadRay 容器和字符串通过 `mi_stl_allocator` 分配，标准 C 分配与全局 `operator new` 由宿主运行库处理。该开关影响容器类型，库和消费者须保持一致。core 链入动态库时在加载期开启 `mi_option_destroy_on_exit`，卸载时释放该模块的 mimalloc 页表与 arena。调用方须先停止线程并销毁借用该模块资源的对象。
+
+`file.h` 的 `Utf8ToPath` 和 `PathToUtf8` 校验 UTF-8 和内嵌 NUL。`GetCurrentModulePath` 与 `GetCurrentModuleDirectory` 定位包含 core 的模块。`thread.h` 的 `SetCurrentThreadName` 设置当前线程的系统名称。
 
 `memory.h` 的 `Malloc/Free`、`AlignedAlloc/AlignedFree` 在启用 mimalloc 时由 `memory.cpp`
 直接调用 `mi_malloc/mi_free`、`mi_malloc_aligned/mi_free`，不依赖 CRT 符号覆盖；Windows `/MD[d]`
@@ -195,6 +190,8 @@ auto* p = maybe.Unwrap();              // 为空则 throw NullableAccessExceptio
 
 `profiler.h` 是全仓库唯一的插桩入口，后端是 Tracy（`third_party/tracy`）；业务代码不 include `tracy/*`，
 只有 gpu_impl 后端为 GPU 时间戳直接使用 `TracyD3D12.hpp` / `TracyVulkan.hpp`。
+
+宿主在加载器锁外调用 `StartupProfiler()`，工作线程退出后调用 `ShutdownProfiler()`。独立进程入口可用 `ScopedProfiler` 配对管理。关闭 profiler 时启停均为空操作，`IsProfilerStarted()` 返回 false。
 `RADRAY_ENABLE_PROFILER` 未定义时所有宏展开为空。开关、viewer 与采样步骤见
 [性能测量](../guide/performance.md#性能采样tracy)。
 
@@ -437,7 +434,7 @@ CPU 测试位于 `modules/core/tests/test_basic_math.cpp` 的 `BasicMathTest`，
 | `test_json.cpp` | `JsonTest`、`JsonSerializerTest`、`JsonDeserializerTest` |
 | `test_logger.cpp` | `FormatTest` |
 | `test_memory.cpp` | `MemoryTest` |
-| `test_memory_override.cpp` | `MimallocOverrideTest`（仅 Windows 静态 CRT 且启用 mimalloc） |
+| `test_memory_override.cpp` | `MimallocOwnershipTest`（启用 mimalloc） |
 | `test_nullable.cpp` | `NullableTest` |
 | `test_runtime_type.cpp` | `RuntimeTypeIdTest` |
 | `test_scope_guard.cpp` | `ScopeGuardTest` |
