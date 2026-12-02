@@ -15,6 +15,34 @@ namespace radray::gpu {
 namespace {
 
 #if defined(RADRAY_ENABLE_D3D12)
+TEST(D3D12SwapChainRecovery, InvalidPresentReturnsRecreateWithTheNativeError) {
+    auto factory = d3d12::CreateDXGIFactory({}).Unwrap();
+    auto device = d3d12::CreateDevice({.Factory = factory.get()}).Unwrap();
+    const auto window = ::CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"RadRay DXGI present test",
+                                          WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+    ASSERT_NE(window, nullptr);
+    auto closeWindow = MakeScopeGuard([&] { ::DestroyWindow(window); });
+    ::ShowWindow(window, SW_SHOWNOACTIVATE);
+    auto& queue = test::DirectQueue(*device);
+    device->_isAllowTearing = false;
+    auto chain = device->CreateSwapChain({.PresentQueue = &queue, .Surface = {.Type = NativeSurfaceType::Win32, .Handle = window},
+        .Width = 64, .Height = 64, .BackBufferCount = 3, .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::Immediate}).Unwrap();
+    // Request tearing on a chain created without the flag to produce a real DXGI_ERROR_INVALID_CALL.
+    device->_isAllowTearing = true;
+    auto acquired = chain->AcquireNext(1000);
+    ASSERT_TRUE(acquired.Frame);
+    ASSERT_TRUE(queue.Submit({}));
+    const auto presented = chain->Present(std::move(*acquired.Frame));
+    EXPECT_EQ(presented.NativeStatusCode, DXGI_ERROR_INVALID_CALL);
+    EXPECT_EQ(presented.Status, SwapChainStatus::RequireRecreate);
+    const auto next = chain->AcquireNext(0);
+    EXPECT_EQ(next.Status, SwapChainStatus::RequireRecreate);
+    EXPECT_EQ(next.NativeStatusCode, DXGI_ERROR_INVALID_CALL);
+    EXPECT_FALSE(device->IsDeviceLost());
+    queue.Wait();
+    EXPECT_TRUE(chain->Recreate(64, 64, TextureFormat::BGRA8_UNORM, PresentMode::FIFO));
+}
+
 TEST(D3D12SwapChainRecovery, ResizeAndBackBufferRefreshFailuresLeaveARetriableChain) {
     auto factory = d3d12::CreateDXGIFactory({}).Unwrap();
     auto device = d3d12::CreateDevice({.Factory = factory.get()}).Unwrap();
@@ -59,6 +87,7 @@ TEST(D3D12SwapChainRecovery, ResizeAndBackBufferRefreshFailuresLeaveARetriableCh
     ASSERT_TRUE(resize());
     auto acquired = chain->AcquireNext(1000);
     ASSERT_TRUE(acquired.Frame);
+    ASSERT_TRUE(test::DirectQueue(*device).Submit({}));
     EXPECT_EQ(chain->Present(std::move(*acquired.Frame)).Status, SwapChainStatus::Success);
     test::DirectQueue(*device).Wait();
 }
@@ -96,13 +125,15 @@ protected:
         return bounds;
     }
 
-    void PresentWithFrameView() {
+    SwapChainDescriptor WindowSwapChainDesc(Device& device) const {
+        const auto bounds = ClientRect();
+        return {.PresentQueue = &test::DirectQueue(device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
+                .Width = uint32_t(bounds.right), .Height = uint32_t(bounds.bottom), .BackBufferCount = 3,
+                .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
+    }
+
+    void DrawAndPresent(SwapChainFrame frame, SwapChainPresentResult& presented) {
         auto& device = GetDevice();
-        PumpMessages();
-        auto acquired = _swapchain->AcquireNext(1000);
-        ASSERT_EQ(acquired.Status, SwapChainStatus::Success);
-        ASSERT_TRUE(acquired.Frame);
-        auto frame = std::move(*acquired.Frame);
         const auto desc = _swapchain->GetDesc();
         ASSERT_NE(frame.GetBackBuffer(), nullptr);
         EXPECT_EQ(frame.GetBackBuffer()->GetDesc().Width, desc.Width);
@@ -119,13 +150,24 @@ protected:
         SwapChainWaitDescriptor waits[]{{frame.GetWaitToDraw(), PipelineStage::ColorAttachment}};
         SwapChainSyncObject* signals[]{frame.GetReadyToPresent()};
         auto& queue = test::DirectQueue(device);
-        queue.Submit({.CmdBuffers = commands,
-                      .WaitToExecute = {waits, waits[0].Target ? 1u : 0u},
-                      .ReadyToPresent = {signals, signals[0] ? 1u : 0u}});
-        EXPECT_EQ(_swapchain->Present(std::move(frame)).Status, SwapChainStatus::Success);
+        const bool submitted = queue.Submit({.CmdBuffers = commands,
+                                             .WaitToExecute = {waits, waits[0].Target ? 1u : 0u},
+                                             .ReadyToPresent = {signals, signals[0] ? 1u : 0u}});
+        EXPECT_TRUE(submitted);
+        presented = submitted ? _swapchain->Present(std::move(frame)) : _swapchain->DiscardAcquiredFrame(std::move(frame));
         queue.Wait();
         recording.Allocator->Reset();
         view.reset();
+    }
+
+    void PresentWithFrameView() {
+        PumpMessages();
+        auto acquired = _swapchain->AcquireNext(1000);
+        ASSERT_TRUE(acquired.Frame);
+        EXPECT_EQ(acquired.Status, SwapChainStatus::Success);
+        SwapChainPresentResult presented{};
+        ASSERT_NO_FATAL_FAILURE(DrawAndPresent(std::move(*acquired.Frame), presented));
+        EXPECT_EQ(presented.Status, SwapChainStatus::Success);
     }
 
     HWND _window{nullptr};
@@ -136,28 +178,87 @@ TEST_P(SwapChainBackBufferTest, FrameViewsSurviveSubmissionAndRecreate) {
     auto& device = GetDevice();
     EXPECT_NE(device.GetCapabilities().Detail.VendorId, 0u);
     EXPECT_FALSE(device.GetCapabilities().Detail.DriverVersion.empty());
-    const auto bounds = ClientRect();
-    _swapchain = device.CreateSwapChain({.PresentQueue = &test::DirectQueue(device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                        .Width = uint32_t(bounds.right), .Height = uint32_t(bounds.bottom), .BackBufferCount = 3,
-                                        .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Unwrap();
+    _swapchain = device.CreateSwapChain(WindowSwapChainDesc(device)).Unwrap();
     ASSERT_FALSE(HasFatalFailure());
     for (int frame = 0; frame < 3; ++frame) PresentWithFrameView();
 
-    ASSERT_TRUE(::SetWindowPos(_window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    auto acquired = _swapchain->AcquireNext(1000);
+    ASSERT_TRUE(acquired.Frame);
+    EXPECT_TRUE(::SetWindowPos(_window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
     PumpMessages();
+    SwapChainPresentResult presented{};
+    ASSERT_NO_FATAL_FAILURE(DrawAndPresent(std::move(*acquired.Frame), presented));
+    EXPECT_NE(presented.Status, SwapChainStatus::DeviceLost);
     const auto resized = ClientRect();
     ASSERT_TRUE(_swapchain->Recreate(uint32_t(resized.right), uint32_t(resized.bottom), TextureFormat::BGRA8_UNORM, PresentMode::FIFO));
     ASSERT_FALSE(HasFatalFailure());
     for (int frame = 0; frame < 3; ++frame) PresentWithFrameView();
 }
 
+TEST_P(SwapChainBackBufferTest, MinimizingAfterAcquireStillAllowsSubmitAndPresent) {
+    auto& device = GetDevice();
+    const auto desc = WindowSwapChainDesc(device);
+    _swapchain = device.CreateSwapChain(desc).Unwrap();
+    auto acquired = _swapchain->AcquireNext(1000);
+    ASSERT_TRUE(acquired.Frame);
+    ::ShowWindow(_window, SW_MINIMIZE);
+    PumpMessages();
+    EXPECT_TRUE(::IsIconic(_window));
+
+    SwapChainPresentResult presented{};
+    ASSERT_NO_FATAL_FAILURE(DrawAndPresent(std::move(*acquired.Frame), presented));
+    EXPECT_NE(presented.Status, SwapChainStatus::DeviceLost);
+    EXPECT_FALSE(device.IsDeviceLost());
+    ::ShowWindow(_window, SW_RESTORE);
+    PumpMessages();
+    ASSERT_TRUE(_swapchain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
+    PresentWithFrameView();
+}
+
+TEST_P(SwapChainBackBufferTest, DiscardBeforeSubmitAllowsRecreateAndPresent) {
+    auto& device = GetDevice();
+    const auto desc = WindowSwapChainDesc(device);
+    _swapchain = device.CreateSwapChain(desc).Unwrap();
+    auto acquired = _swapchain->AcquireNext(1000);
+    ASSERT_TRUE(acquired.Frame);
+    EXPECT_EQ(_swapchain->DiscardAcquiredFrame(std::move(*acquired.Frame)).Status, SwapChainStatus::Success);
+    EXPECT_EQ(_swapchain->AcquireNext(0).Status, SwapChainStatus::RequireRecreate);
+    ASSERT_TRUE(_swapchain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
+    PresentWithFrameView();
+}
+
+TEST_P(SwapChainBackBufferTest, ReportsBackBufferExtentWhenTheWindowOutgrowsTheRequestedSize) {
+    auto& device = GetDevice();
+    const auto requested = WindowSwapChainDesc(device);
+    ASSERT_TRUE(::SetWindowPos(_window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    PumpMessages();
+    _swapchain = device.CreateSwapChain(requested).Unwrap();
+    PresentWithFrameView();
+    ASSERT_TRUE(_swapchain->Recreate(requested.Width, requested.Height, requested.Format, requested.PresentMode));
+    PresentWithFrameView();
+}
+
+TEST_P(SwapChainBackBufferTest, NativeBackendRejectsZeroWidthOrHeight) {
+    auto device = OpenDevice(GetParam(), 1, false);
+    ASSERT_TRUE(device);
+    const auto desc = WindowSwapChainDesc(*device.Get());
+    auto zeroWidth = desc;
+    zeroWidth.Width = 0;
+    auto zeroHeight = desc;
+    zeroHeight.Height = 0;
+    EXPECT_FALSE(device->CreateSwapChain(zeroWidth));
+    EXPECT_FALSE(device->CreateSwapChain(zeroHeight));
+
+    _swapchain = device->CreateSwapChain(desc).Unwrap();
+    EXPECT_FALSE(_swapchain->Recreate(0, desc.Height, desc.Format, desc.PresentMode));
+    EXPECT_FALSE(_swapchain->Recreate(desc.Width, 0, desc.Format, desc.PresentMode));
+    EXPECT_TRUE(_swapchain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
+}
+
 TEST_P(SwapChainBackBufferTest, CopyWaitOrdersFirstLayoutTransitionInMixedBarrierBatch) {
     auto& device = GetDevice();
     auto& queue = test::DirectQueue(device);
-    const auto bounds = ClientRect();
-    _swapchain = device.CreateSwapChain({.PresentQueue = &queue, .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                        .Width = uint32_t(bounds.right), .Height = uint32_t(bounds.bottom), .BackBufferCount = 3,
-                                        .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO}).Unwrap();
+    _swapchain = device.CreateSwapChain(WindowSwapChainDesc(device)).Unwrap();
     auto acquired = _swapchain->AcquireNext(1000);
     ASSERT_TRUE(acquired.Frame);
     auto& frame = *acquired.Frame;

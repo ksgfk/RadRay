@@ -932,7 +932,8 @@ D3D12 将每项 fence 等待或信号转成队列级 Wait / Signal。DXGI 通过
 surface 的 `maxImageCount == 0` 表示没有上限，只应用最小值限制。
 
 每次创建或重建先用 `vkGetPhysicalDeviceSurfaceSupportKHR` 检查指定 present queue 的实际 family。
-surface 未固定 extent 时将请求尺寸限制在 min/max 范围内；固定时使用 `currentExtent`。
+surface 未固定 extent 时将请求尺寸限制在 min/max 范围内，固定时使用 `currentExtent`。
+创建或重建成功后，`GetDesc()` 的宽高与实际后备缓冲一致。
 解析到零 extent 时跳过 `vkCreateSwapchainKHR`。首次创建返回空值，重建返回 false，
 保留尚未退休的旧链并让 Acquire 返回 RequireRecreate，待窗口恢复后重试。
 
@@ -956,17 +957,21 @@ semaphore wait 已排队，消费 RHI token 后禁止继续 acquire，必须重�
 
 后备缓冲仅通过成功获取的 `SwapChainFrame::GetBackBuffer()` 借用，GPU 使用须遵守 Acquire/Present 同步协议。
 调用方可为该帧创建 attachment view；GPU 完成且引用它的命令存储重置后释放 view。
-调用方不得销毁借用图像；Recreate 或关闭前须释放全部 view 和命令引用，并完成呈现队列等待。
+借用图像由交换链销毁。调用方在 Recreate 或关闭前完成使用旧图像的 GPU 工作，并释放全部 view 和命令引用。
 
-`DiscardAcquiredFrame` 是显式的非呈现终结：调用者先丢弃未提交的 backbuffer 命令并等待已提交工作。
-D3D12 消费 outstanding frame，返回既有 result 的 Success，之后必须 Recreate 或关闭；
-Vulkan 在设备丢失后通过 `DiscardAcquiredFrame` 注销已获取的 token 并返回 DeviceLost。健康 Vulkan 设备调用此接口会立即 ABORT。
+`DiscardAcquiredFrame` 用于设备丢失或提交前放弃该帧。调用方丢弃为该帧录制的命令。两端都消费 token，
+在设备丢失时返回 `DeviceLost`。健康设备返回 `Success`，随后再次获取会返回 `RequireRecreate`，调用方可重建或关闭交换链。
+Vulkan 将已获取的 image、semaphore 和 acquire fence 留给原有的代次回收流程。
 
-D3D12 Recreate 在 ResizeBuffers 或刷新后备缓冲失败时返回 false。帧数组为空时 AcquireNext 返回 RequireRecreate，设备丢失则返回 DeviceLost。
+D3D12 Recreate 在 ResizeBuffers 或刷新后备缓冲失败时返回 false。随后 AcquireNext 报告设备丢失、表面丢失或需要重建。
 D3D12 使用 `DXGI_PRESENT_DO_NOT_WAIT` 调用原生 Present。`DXGI_ERROR_WAS_STILL_DRAWING` 和
 `DXGI_STATUS_OCCLUDED` 映射为 `RetryLater`，已获取的帧被消费，已取得的 frame-latency readiness 保留。
-显式撤销与 ResizeBuffers 也保留该 readiness，供下次 AcquireNext 复用。成功入队呈现后清除标记，下次获取重新等待
-frame-latency waitable object。Vulkan Present 的 `RequireRecreate` 和 `Error` 同样消费帧。
+DXGI flip model 下即使窗口被遮挡也可能呈现成功。宿主在帧头使用窗口系统提供的可见性提示。[DXGI 状态码](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-status)
+
+D3D12 Present 在确认设备丢失后返回 `DeviceLost`。`DXGI_ERROR_ACCESS_LOST` 返回 `SurfaceLost`，
+`DXGI_ERROR_INVALID_CALL` 返回 `RequireRecreate`，其余失败返回 `Error`。结果保留原始 HRESULT。
+表面丢失后再获取仍返回 `SurfaceLost`，呈现结果为 `RequireRecreate` 或 `Error` 时再获取返回 `RequireRecreate`。
+失败、放弃未提交帧或 ResizeBuffers 时保留已有的 frame-latency readiness。成功入队后，下次获取重新等待 frame-latency waitable object。
 
 ## 视口：两个后端都原样透传
 
@@ -1087,10 +1092,13 @@ barrier → 编码器 → swapchain → 各对象类的收尾实现。
 `SwapChainDescriptor::Surface` 按值保存 `NativeSurfaceHandle`。调用方可从 RadRay 窗口或第三方窗口库填入
 `Type`、`Display` 和 `Handle`，并保持底层对象存活至交换链释放。D3D12 要求 `Win32` 和有效 HWND。
 
-宿主串行调用同一交换链的 acquire、present 和 recreate。创建、获取、呈现和重建均要求表面有效、宽高非零，
-窗口已显示且处于非最小化状态。Wayland 首次呈现前，表面应已完成 configure，可由首帧挂载缓冲并完成映射。
-隐藏、最小化、取消映射、调整尺寸或销毁表面前，宿主应停止获取新帧，终结已获取帧并排空已提交的 GPU 和呈现工作。
-Wayland 等由客户端决定表面尺寸的协议在缩放或重新映射后，由宿主使用有效尺寸调用 `Recreate`，再恢复获取和呈现。
+宿主串行操作同一交换链。`CreateSwapChain` 和 `Recreate` 要求请求宽高均非零，尺寸为零或原生窗口暂不可用而创建失败时，
+分别返回空值或 `false`。Wayland 首次呈现前须完成初始 configure，首帧可挂载缓冲并完成映射。
+
+只要 `AcquireNext` 返回了 frame，即使窗口随后隐藏、最小化或改变尺寸，宿主仍按该帧的同步对象
+执行 `Submit`，提交成功后调用 `Present(std::move(frame))`，按返回状态决定下一帧。所有呈现结果都消费该帧。
+宿主可在帧头用已知窗口状态跳过取帧，在收到有效的新尺寸后调用 `Recreate`。
+销毁原生窗口、表面或显示连接前，须停止取帧、终结已获取帧、排空相关队列并销毁交换链。
 
 Vulkan 支持 `Win32`、`Metal`、`Xcb`、`Xlib` 与 `Wayland`。`Metal` 需要 CAMetalLayer。
 `Xcb` 使用 `xcb_connection_t*` 和编码为指针值的非零 `xcb_window_t`。`Xlib` 使用外部宿主提供的
@@ -1123,7 +1131,7 @@ Vulkan 的平台 WSI 头只在后端实现中使用。Linux 的 XCB、Xlib 与 W
 | `test_texture_view.cpp` | `TextureViewTest` |
 | `test_external_resource.cpp` | `ExternalResourceTest`（实例名 `Routes`） |
 | `test_vulkan_device_features.cpp` | `VulkanDeviceFeaturePolicy` |
-| `test_swapchain.cpp` | `SwapChainBackBufferTest`：D3D12/Vulkan 获取前准备视图、图像身份、越界与重建后重新准备 |
+| `test_swapchain.cpp` | D3D12/Vulkan 帧视图、取帧后最小化、提交前放弃与重建、零尺寸拒绝，以及 DXGI 呈现失败恢复 |
 | `test_vulkan_swapchain.cpp` | `VulkanSwapChainRetirement`、`VulkanSwapChainWindowTest` |
 
 各 suite 的覆盖内容、GPU 测试环境变量与跳过规则见[gpu_impl 测试](../guide/build-test.md#gpu_impl-测试)。

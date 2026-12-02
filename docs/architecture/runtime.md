@@ -474,7 +474,7 @@ tracker 是 RDGExecution 的成员，物理状态表使用稠密资源索引和�
 
 `ImportTexture` 和 `ImportBuffer` 的简式重载接受资源、初态和可选终态。`RDGTextureImportDescriptor` / `RDGBufferImportDescriptor` 还接受 `WaitFence`、`SignalFence` 和 `Ownership`。资源上的 fence 只随存活资源进入提交。图级 `AddWaitFence` 和 `AddSignalFence` 始终进入提交。队列等待约束 GPU 访问，Prepare 中写入映射内存所需的 CPU 同步由调用方负责。
 
-`ImportBackBuffer(frame)` 借用已获取的帧，将后缓冲标为输出，终态固定为 Present。调用方保有该帧并负责提交后的 Present 或依契约 Discard。每个窗口分别导入，非空 acquire / present 对象自动进入提交。未绘制的帧仍会执行必要的终态转换，并在 BottomOfPipe 消费 acquire。同一帧可按相同初态重复导入。无效帧、与普通纹理导入混用、不同帧复用同一同步对象均使 Compile 失败。
+`ImportBackBuffer(frame)` 借用已获取的帧，将后缓冲标为输出，终态固定为 Present。调用方保有该帧，提交成功后负责 Present。每个窗口分别导入，非空 acquire / present 对象自动进入提交。未绘制的帧仍会执行必要的终态转换，并在 BottomOfPipe 消费 acquire。同一帧可按相同初态重复导入。无效帧、与普通纹理导入混用、不同帧复用同一同步对象均使 Compile 失败。
 
 Prepare 规划屏障时，按存活执行组中第一次实际 GPU 访问推导等待阶段，跳过 HostWrite 和实际大小为零的上传。颜色、深度模板、复制、顶点或索引、间接参数分别等待对应硬件阶段。着色器访问按 Compute 或 Raster 的顶点与像素阶段推导，同一缓冲的多个只读用途取并集。普通导入资源仅有收尾屏障，或需要外部所有权 acquire 时，资源 fence 等待使用 AllCommands。
 

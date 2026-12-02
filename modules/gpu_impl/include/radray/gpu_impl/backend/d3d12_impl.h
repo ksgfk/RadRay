@@ -697,7 +697,8 @@ public:
     NativeSurfaceHandle _nativeSurface{};
     PresentMode _mode{PresentMode::FIFO};
     uint64_t _outstandingFrameToken{0};
-    bool _requiresRecreateAfterDiscard{false};
+    // Set while acquisition requires a rebuild. S_OK records an unsubmitted discard.
+    std::optional<HRESULT> _recreateReason;
     bool _frameLatencyReady{false};
     TextureFormat _reqFormat{TextureFormat::UNKNOWN};
 };

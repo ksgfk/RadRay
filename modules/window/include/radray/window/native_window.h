@@ -148,6 +148,7 @@ public:
     virtual Eigen::Vector2i GetPosition() const noexcept = 0;
     virtual float GetDpiScale() const noexcept = 0;
     virtual bool IsMinimized() const noexcept = 0;
+    /// Best-effort visibility for frame throttling, including reported occlusion or suspended repainting.
     virtual bool IsVisible() const noexcept;
     virtual bool IsFocused() const noexcept = 0;
 

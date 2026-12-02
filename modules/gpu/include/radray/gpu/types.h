@@ -1777,27 +1777,25 @@ public:
     GpuObjectTags GetTag() const noexcept final;
 };
 
-/// The caller serializes acquire, present, and recreate on the same swapchain.
-/// Create, acquire, present, and recreate require a live surface that is ready
-/// for presentation with nonzero extent. The window must be shown and not minimized.
-/// For the first Wayland present, the surface must be configured and ready to map.
-/// Before hiding, unmapping, minimizing, resizing, or destroying the surface,
-/// stop acquiring frames, finish the outstanding frame, and drain submitted work.
+/// Serialize frame operations and recreation on each swapchain. CreateSwapChain and Recreate require nonzero
+/// dimensions and return null or false, respectively, if the surface is temporarily unavailable.
+/// Keep the native window and display handles alive. Before destroying the surface, stop acquiring frames,
+/// finish the outstanding frame, drain the queues and destroy the swapchain. Wayland requires the initial
+/// configure before the first present.
 class SwapChain : public GpuObject {
 public:
     virtual ~SwapChain() noexcept = default;
 
     GpuObjectTags GetTag() const noexcept final;
 
+    /// If a frame is returned, submit its work and present it even if window visibility or size changes.
     virtual SwapChainAcquireResult AcquireNext(uint64_t timeoutMs = std::numeric_limits<uint64_t>::max()) noexcept = 0;
 
     /// Takes ownership on entry. Every returned status consumes the frame; validation failure aborts.
     virtual SwapChainPresentResult Present(SwapChainFrame frame) noexcept = 0;
 
-    // Explicit non-presenting termination. The caller must discard unsubmitted
-    // backbuffer commands and wait all submitted work before calling. Takes ownership
-    // on entry and consumes this chain's outstanding token, requiring recreate/close.
-    // Validation failure or an unsupported backend aborts; the frame cannot be retried.
+    /// Consumes the token after device loss or when abandoning a frame before submission.
+    /// Drop commands recorded for an abandoned frame, then recreate or close the chain before acquiring again.
     virtual SwapChainPresentResult DiscardAcquiredFrame(SwapChainFrame frame) noexcept = 0;
 
     /// Caller must finish the acquired frame, complete all GPU uses of old backbuffers,
@@ -1806,12 +1804,7 @@ public:
 
     virtual uint32_t GetBackBufferCount() const noexcept = 0;
 
-    /// Borrows an image for view preparation without acquiring presentation ownership.
-    /// The same index in an acquired frame has the same image identity. GPU use still
-    /// requires AcquireNext and its synchronization. Release all views/references
-    /// before Recreate or destruction; a recreate attempt may invalidate the image.
-    /// Returns null when index is outside GetBackBufferCount().
-
+    /// Reports the actual backbuffer dimensions after successful creation or recreation.
     virtual SwapChainDescriptor GetDesc() const noexcept = 0;
 
 protected:

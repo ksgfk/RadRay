@@ -77,7 +77,7 @@ protected:
     NativeWindowHandle _surface{};
     Eigen::Vector2i _size, _position{}, _pointer{};
     float _scale{1};
-    bool _visible{}, _focused{}, _closing{}, _closeDelivered{};
+    bool _visible{}, _occluded{}, _focused{}, _closing{}, _closeDelivered{};
     xkb_context* _context{};
     xkb_keymap* _keymap{};
     xkb_state* _keyboard{};

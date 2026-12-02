@@ -154,8 +154,16 @@ void XcbWindow::OnEvent(const xcb_generic_event_t& event) {
             if (reinterpret_cast<const xcb_map_notify_event_t&>(event).window == _id) _visible = true;
             break;
         case XCB_UNMAP_NOTIFY:
-            if (reinterpret_cast<const xcb_unmap_notify_event_t&>(event).window == _id) _visible = false;
+            if (reinterpret_cast<const xcb_unmap_notify_event_t&>(event).window == _id) {
+                _visible = false;
+                _occluded = false;
+            }
             break;
+        case XCB_VISIBILITY_NOTIFY: {
+            const auto& visibility = reinterpret_cast<const xcb_visibility_notify_event_t&>(event);
+            if (visibility.window == _id) _occluded = visibility.state == XCB_VISIBILITY_FULLY_OBSCURED;
+            break;
+        }
         case XCB_FOCUS_IN: FocusChanged(true); break;
         case XCB_FOCUS_OUT: FocusChanged(false); break;
         case XCB_LEAVE_NOTIFY: Events.emplace_back([](LinuxWindow& w) { w.EventMouseLeave()(); }); break;
@@ -217,7 +225,7 @@ XcbWindow::XcbWindow(const XcbWindowCreateDescriptor& desc) : LinuxWindow(desc.W
     xcb_change_window_attributes(_connection, _screen->root, XCB_CW_EVENT_MASK, &rootEvents);
     UpdateScale();
     _id = xcb_generate_id(_connection);
-    const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
+    const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_VISIBILITY_CHANGE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
                           XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_FOCUS_CHANGE;
     auto cookie = xcb_create_window_checked(_connection, XCB_COPY_FROM_PARENT, _id, _screen->root, desc.X, desc.Y, _size.x(), _size.y(),
                                             0, XCB_WINDOW_CLASS_INPUT_OUTPUT, _screen->root_visual, XCB_CW_EVENT_MASK, &mask);

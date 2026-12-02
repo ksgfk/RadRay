@@ -187,6 +187,8 @@ static VkSwapchainKHR _CreateVkSwapChain(
         return VK_NULL_HANDLE;
     }
     result = VK_SUCCESS;
+    desc.Width = swapchainSize.width;
+    desc.Height = swapchainSize.height;
     imageUsage = swapchianCreateInfo.imageUsage;
     return swapchain;
 }
@@ -1361,7 +1363,7 @@ static unique_ptr<SurfaceVulkan> CreatePresentationSurface(DeviceVulkan& device,
 }
 
 Nullable<unique_ptr<SwapChain>> DeviceVulkan::CreateSwapChain(const SwapChainDescriptor& desc_) noexcept {
-    if (IsDeviceLost()) return nullptr;
+    if (desc_.Width == 0 || desc_.Height == 0 || IsDeviceLost()) return nullptr;
     SwapChainDescriptor desc = desc_;
     auto surface = CreatePresentationSurface(*this, desc.Surface);
     if (!surface) return nullptr;
@@ -4711,13 +4713,16 @@ SwapChainPresentResult SwapChainVulkan::Present(SwapChainFrame frame) noexcept {
 }
 
 SwapChainPresentResult SwapChainVulkan::DiscardAcquiredFrame(SwapChainFrame frame) noexcept {
-    if (!_device->IsDeviceLost() && _terminalResult != VK_ERROR_DEVICE_LOST) RADRAY_ABORT("Vulkan does not support discarding an acquired frame on a healthy device");
     _outstandingAcquire.Reset();
     InvalidateFrame(frame);
-    return {.NativeStatusCode = VK_ERROR_DEVICE_LOST, .Status = SwapChainStatus::DeviceLost};
+    if (_device->IsDeviceLost()) return {.NativeStatusCode = VK_ERROR_DEVICE_LOST, .Status = SwapChainStatus::DeviceLost};
+    // The unsubmitted image and its acquire semaphore stay with this generation until retirement.
+    _requiresRecreate = true;
+    return {.NativeStatusCode = VK_SUCCESS, .Status = SwapChainStatus::Success};
 }
 
 bool SwapChainVulkan::Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept {
+    if (width == 0 || height == 0) return false;
     this->CollectRetired();
     if (_device->IsDeviceLost() || !_nativeSurface.IsValid()) return false;
     if (_terminalResult == VK_ERROR_SURFACE_LOST_KHR || !_surface) {

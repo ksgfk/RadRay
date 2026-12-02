@@ -191,6 +191,40 @@ void PrintTo(NativeWindowType type, std::ostream* out) { *out << format_as(type)
 namespace radray {
 namespace {
 #ifdef RADRAY_ENABLE_XCB
+TEST(LinuxEventPumpNativeTest, FullOcclusionPausesVisibilityUntilExposedOnXcb) {
+    if (!std::getenv("DISPLAY")) GTEST_SKIP() << "XCB display unavailable";
+    auto window = NativeWindow::Create(XcbWindowCreateDescriptor{.Title = "RadRay visibility", .Width = 96, .Height = 64}).Release();
+    ASSERT_TRUE(window);
+    auto pump = NativeEventPump::Create(window->GetType()).Release();
+    ASSERT_TRUE(pump && pump->Register(window.get()));
+    for (int i = 0; i < 40 && window->IsMinimized(); ++i) {
+        pump->WaitEvents(25);
+        pump->DispatchEvents();
+    }
+    ASSERT_FALSE(window->IsMinimized());
+    const auto native = window->GetNativeHandler();
+    auto* connection = static_cast<xcb_connection_t*>(native.Display);
+    const auto id = static_cast<xcb_window_t>(reinterpret_cast<uintptr_t>(native.Handle));
+    auto visibility = [&](xcb_visibility_t state) {
+        xcb_visibility_notify_event_t notify{};
+        notify.response_type = XCB_VISIBILITY_NOTIFY;
+        notify.window = id;
+        notify.state = state;
+        xcb_generic_event_t event{};
+        std::memcpy(&event, &notify, sizeof(notify));
+        auto cookie = xcb_send_event_checked(connection, 0, id, XCB_EVENT_MASK_VISIBILITY_CHANGE, reinterpret_cast<const char*>(&event));
+        auto* error = xcb_request_check(connection, cookie);
+        EXPECT_EQ(error, nullptr);
+        std::free(error);
+        pump->DispatchEvents();
+    };
+    visibility(XCB_VISIBILITY_FULLY_OBSCURED);
+    EXPECT_FALSE(window->IsVisible());
+    EXPECT_FALSE(window->IsMinimized());
+    visibility(XCB_VISIBILITY_PARTIALLY_OBSCURED);
+    EXPECT_TRUE(window->IsVisible());
+}
+
 TEST(LinuxEventPumpNativeTest, DeliversNativeCloseOnceOnXcb) {
     if (!std::getenv("DISPLAY")) GTEST_SKIP() << "XCB display unavailable";
     auto window = NativeWindow::Create(XcbWindowCreateDescriptor{.Title = "RadRay close", .Width = 96, .Height = 64})

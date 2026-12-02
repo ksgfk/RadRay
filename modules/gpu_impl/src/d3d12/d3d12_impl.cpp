@@ -1160,6 +1160,7 @@ Nullable<unique_ptr<QueryPool>> DeviceD3D12::CreateQueryPool(const QueryPoolDesc
 }
 
 Nullable<unique_ptr<SwapChain>> DeviceD3D12::CreateSwapChain(const SwapChainDescriptor& desc) noexcept {
+    if (desc.Width == 0 || desc.Height == 0) return nullptr;
     if (desc.Surface.Type != NativeSurfaceType::Win32 || !desc.Surface.IsValid()) {
         RADRAY_ERR_LOG("D3D12 requires a valid Win32 surface");
         return nullptr;
@@ -1207,7 +1208,7 @@ Nullable<unique_ptr<SwapChain>> DeviceD3D12::CreateSwapChain(const SwapChainDesc
     }
     auto result = make_unique<SwapChainD3D12>(this, swapchain, desc);
     result->_frameLatencyEvent = swapchain->GetFrameLatencyWaitableObject();
-    if (!_RefreshSwapChainBackBuffers(result.get())) {
+    if (!result->_frameLatencyEvent || !_RefreshSwapChainBackBuffers(result.get())) {
         return nullptr;
     }
     return result;
@@ -3736,8 +3737,9 @@ SwapChainAcquireResult SwapChainD3D12::AcquireNext(uint64_t timeoutMs) noexcept 
         result.Status = SwapChainStatus::DeviceLost;
         return result;
     }
-    if (_frames.empty() || _requiresRecreateAfterDiscard) {
-        result.Status = SwapChainStatus::RequireRecreate;
+    if (_frames.empty() || _recreateReason) {
+        result.NativeStatusCode = _recreateReason.value_or(S_OK);
+        result.Status = result.NativeStatusCode == DXGI_ERROR_ACCESS_LOST ? SwapChainStatus::SurfaceLost : SwapChainStatus::RequireRecreate;
         return result;
     }
     if (_frameLatencyEvent == nullptr) {
@@ -3801,22 +3803,34 @@ SwapChainPresentResult SwapChainD3D12::Present(SwapChainFrame frame) noexcept {
         }
     }
     const HRESULT hr = _swapchain->Present(syncInterval, presentFlags);
+    if (_device->MarkDeviceLost(hr, "IDXGISwapChain::Present")) {
+        return {.NativeStatusCode = hr, .Status = SwapChainStatus::DeviceLost};
+    }
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_STATUS_OCCLUDED) {
         return {.NativeStatusCode = hr, .Status = SwapChainStatus::RetryLater};
     }
-    if (!_CheckD3D12Result(_device, hr, "IDXGISwapChain::Present")) return {.NativeStatusCode = hr, .Status = SwapChainStatus::DeviceLost};
+    if (FAILED(hr)) {
+        RADRAY_WARN_LOG("IDXGISwapChain::Present failed: {} {:#x}", GetErrorName(hr), static_cast<uint32_t>(hr));
+        _recreateReason = hr;
+        switch (hr) {
+            case DXGI_ERROR_ACCESS_LOST: return {.NativeStatusCode = hr, .Status = SwapChainStatus::SurfaceLost};
+            case DXGI_ERROR_INVALID_CALL: return {.NativeStatusCode = hr, .Status = SwapChainStatus::RequireRecreate};
+            default: return {.NativeStatusCode = hr, .Status = SwapChainStatus::Error};
+        }
+    }
     _frameLatencyReady = false;
     return {.NativeStatusCode = hr, .Status = SwapChainStatus::Success};
 }
 
 SwapChainPresentResult SwapChainD3D12::DiscardAcquiredFrame(SwapChainFrame frame) noexcept {
     InvalidateFrame(frame);
-    _requiresRecreateAfterDiscard = true;
+    if (_device->IsDeviceLost()) return {.NativeStatusCode = _device->_device->GetDeviceRemovedReason(), .Status = SwapChainStatus::DeviceLost};
+    _recreateReason = S_OK;
     return {.NativeStatusCode = 0, .Status = SwapChainStatus::Success};
 }
 
 bool SwapChainD3D12::Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept {
-    if (_device->IsDeviceLost()) return false;
+    if (width == 0 || height == 0 || _device->IsDeviceLost()) return false;
     detail::DiagnosticTopologyScope change{_device->_diagnostics};
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (HRESULT hr = _swapchain->GetDesc1(&desc); FAILED(hr)) {
@@ -3826,9 +3840,11 @@ bool SwapChainD3D12::Recreate(uint32_t width, uint32_t height, TextureFormat for
     }
 
     const DXGI_FORMAT rawFormat = _SwapChainStorageFormat(format);
+    _recreateReason.reset();
     _frames.clear();
     const HRESULT hr = _swapchain->ResizeBuffers(desc.BufferCount, width, height, rawFormat, desc.Flags);
     if (FAILED(hr)) {
+        _recreateReason = hr;
         if (!_device->MarkDeviceLost(hr, "IDXGISwapChain::ResizeBuffers"))
             RADRAY_ERR_LOG("IDXGISwapChain::ResizeBuffers failed: {} {}", GetErrorName(hr), hr);
         return false;
@@ -3838,7 +3854,6 @@ bool SwapChainD3D12::Recreate(uint32_t width, uint32_t height, TextureFormat for
     if (!_RefreshSwapChainBackBuffers(this)) {
         return false;
     }
-    _requiresRecreateAfterDiscard = false;
     return true;
 }
 
@@ -3847,7 +3862,7 @@ uint32_t SwapChainD3D12::GetBackBufferCount() const noexcept {
 }
 
 SwapChainDescriptor SwapChainD3D12::GetDesc() const noexcept {
-    DXGI_SWAP_CHAIN_DESC1 desc;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
     _swapchain->GetDesc1(&desc);
     SwapChainDescriptor result{};
     result.PresentQueue = _presentQueue;

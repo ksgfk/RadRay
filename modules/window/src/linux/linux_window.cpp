@@ -40,7 +40,7 @@ void LinuxWindow::AppendWriteDescriptors(vector<int>&) const {}
 NativeWindowHandle LinuxWindow::GetNativeHandler() const noexcept { return _surface; }
 bool LinuxWindow::IsValid() const noexcept { return _surface.IsValid(); }
 bool LinuxWindow::ShouldClose() const noexcept { return _closing; }
-bool LinuxWindow::IsVisible() const noexcept { return _visible; }
+bool LinuxWindow::IsVisible() const noexcept { return _visible && !_occluded; }
 bool LinuxWindow::IsFocused() const noexcept { return _focused; }
 bool LinuxWindow::IsMinimized() const noexcept { return !_visible; }
 float LinuxWindow::GetDpiScale() const noexcept { return _scale; }

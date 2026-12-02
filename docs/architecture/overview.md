@@ -58,6 +58,11 @@ Cocoa 的 `Display` 和 `Handle` 分别是 NSWindow 和 content view 的 CAMetal
 这些字段借用原生对象。使用它们创建交换链时，应用按 RHI 约定填入表面类型，并让原生对象活到交换链释放。
 见 [RHI 呈现契约](render-rhi.md#原生表面) 和 [Linux 构建](../guide/build-test.md#linux-x86_64)。
 
+宿主派发窗口事件后，可在帧头检查 `!IsVisible() || IsMinimized()`，跳过本帧取帧与呈现，宽高为零时推迟重建。
+Win32 使用窗口显示状态与 `IsIconic`。XCB 根据映射状态及 `VisibilityNotify` 报告的完全遮挡更新可见性。
+Wayland 在构建用的 xdg-shell 协议和合成器都支持 v6 时，从 configure 读取 `suspended`，合成器恢复重绘后可见性随之恢复。
+更早的协议缺少这项通知，FIFO 呈现可能等待合成器恢复重绘。这些查询只反映宿主帧头已知的状态。
+
 窗口事件泵按窗口类型注册窗口。立即模式派发当前事件，延迟模式将应用回调排入队列，派发时检查窗口注册与生存期。Linux 的等待使用显示连接与可唤醒的 eventfd。键盘使用 xkbcommon，文本回调提供 UTF-8。XCB 通过 selection 交换剪贴板文字，Wayland 的 data device 需要合成器提供输入序列号才能设置 selection。XCB 支持全局窗口位置与指针定位，Wayland 由合成器管理位置。应用通过 `GetDesktopCapabilities()` 查询。`GetDpiScale()` 在 Wayland 反映窗口所在输出的整数缩放，在 XCB 读取 Xft.dpi，缺省值为 1。
 
 ## 文档索引

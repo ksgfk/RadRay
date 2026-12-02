@@ -5,6 +5,7 @@
 #include <chrono>
 #include <limits>
 #include <cstring>
+#include <span>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
@@ -173,17 +174,26 @@ void WaylandWindow::InitListeners() noexcept {
     _xdgListener.configure = +[](void* data, xdg_surface* surface, uint32_t serial) {
         auto& self = *static_cast<WaylandWindow*>(data);
         xdg_surface_ack_configure(surface, serial);
+        self._occluded = self._pendingSuspended;
         self._configured = true;
     };
 
-    _topListener.configure = +[](void* data, xdg_toplevel*, int32_t w, int32_t h, wl_array*) {
+    _topListener.configure = +[](void* data, xdg_toplevel*, int32_t w, int32_t h, [[maybe_unused]] wl_array* states) {
         auto& self = *static_cast<WaylandWindow*>(data);
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+        const std::span values{static_cast<const uint32_t*>(states->data), states->size / sizeof(uint32_t)};
+        self._pendingSuspended = std::ranges::find(values, XDG_TOPLEVEL_STATE_SUSPENDED) != values.end();
+#endif
         self.ConfigureSize(w, h);
     };
     _topListener.close = +[](void* data, xdg_toplevel*) {
         auto& self = *static_cast<WaylandWindow*>(data);
         self.CloseRequested();
     };
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+    _topListener.configure_bounds = +[](void*, xdg_toplevel*, int32_t, int32_t) {};
+    _topListener.wm_capabilities = +[](void*, xdg_toplevel*, wl_array*) {};
+#endif
 
     _registryListener.global =
         +[](void* data, wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
@@ -322,7 +332,11 @@ void WaylandWindow::Global(wl_registry* registry, uint32_t name, std::string_vie
     if (!_compositor && interface == wl_compositor_interface.name) {
         _compositor = static_cast<wl_compositor*>(wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u)));
     } else if (!_shell && interface == xdg_wm_base_interface.name) {
-        _shell = static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, 1));
+        uint32_t shellVersion = 1;
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+        shellVersion = std::min<uint32_t>(version, XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION);
+#endif
+        _shell = static_cast<xdg_wm_base*>(wl_registry_bind(registry, name, &xdg_wm_base_interface, shellVersion));
         xdg_wm_base_add_listener(_shell, &_shellListener, this);
     } else if (!_seat && interface == wl_seat_interface.name) {
         _seat = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 4u)));
