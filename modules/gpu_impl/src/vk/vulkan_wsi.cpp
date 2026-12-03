@@ -76,7 +76,15 @@ vector<const char*> GetSupportedVulkanSurfaceExtensions(std::span<const VkExtens
         if (const char* extension = GetPlatformExtension(type); extension && supported(extension))
             result.push_back(extension);
     }
-    if (!result.empty()) result.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    if (!result.empty()) {
+        result.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        if (supported(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+            result.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            if (supported(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) result.push_back(VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+            if (supported(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) result.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+        }
+        if (supported(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) result.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    }
     return result;
 }
 

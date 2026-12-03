@@ -1,6 +1,6 @@
 > - 适用: 加 RHI 接口或改后端；排查 barrier / 描述符 / 同步问题；找某个后端实现在哪一段
 > - 权威: 本文说明显式 RHI layout 契约、所有权与两个后端映射。Shader 编写方式见 [authoring 指南](../guide/shader-authoring.md)
-> - 锚点: `modules/gpu/include/radray/gpu/types.h`, `modules/gpu/include/radray/gpu/external_resource.h`, `modules/gpu_impl/include/radray/gpu_impl/backend/vulkan_impl.h`, `modules/gpu_impl/include/radray/gpu_impl/sampler_cache.h`, `modules/gpu_impl/src/factory.cpp`, `modules/gpu_impl/src/rhi_validation.cpp`, `modules/gpu_impl/src/sampler_cache.cpp`, `modules/gpu_impl/src/d3d12/d3d12_impl.cpp`, `modules/gpu_impl/src/vk/vulkan_impl.cpp`
+> - 锚点: `modules/gpu/include/radray/gpu/types.h`, `modules/gpu/include/radray/gpu/external_resource.h`, `modules/gpu/include/radray/gpu/swap_chain.h`, `modules/gpu_impl/src/vk/swap_chain_vulkan.cpp`, `modules/gpu_impl/src/d3d12/swap_chain_d3d12.cpp`, `modules/gpu_impl/include/radray/gpu_impl/backend/vulkan_impl.h`, `modules/gpu_impl/include/radray/gpu_impl/sampler_cache.h`, `modules/gpu_impl/src/factory.cpp`, `modules/gpu_impl/src/rhi_validation.cpp`, `modules/gpu_impl/src/sampler_cache.cpp`, `modules/gpu_impl/src/d3d12/d3d12_impl.cpp`, `modules/gpu_impl/src/vk/vulkan_impl.cpp`
 
 # RHI 与后端
 
@@ -14,6 +14,14 @@ D3D12 / Vulkan 实现。`factory.h/.cpp` 提供 `CreateDevice`、`CreateDXGIFact
 `validation.h/.cpp` 提供完整描述符与设备能力校验。外部资源契约与 OS 句柄 RAII 的声明位于 `RadRay::gpu` 的独立公共头 `<radray/gpu/external_resource.h>`。
 句柄的关闭与复制由 gpu 的实现文件处理，公共接口无需包含 Win32 头。
 两个模块都不知道资产、场景和帧节奏。
+
+## 设备扩展
+
+设备创建完成后即可用 `device.GetExtension<T>()` 查询可选接口。设备创建描述符无需列举 RHI 扩展。扩展接口继承 `DeviceExtension`，通过 `static constexpr std::string_view ExtensionName() noexcept` 给出区分大小写的稳定名称。后端实现 `QueryExtension(name)`，按名称返回借用指针。未知名称、设备丢失或类型与名称不匹配时，类型化查询返回空值。
+
+D3D12 和 Vulkan 设备首次查询时创建内置扩展。同一设备上重复或并发查询同一接口都得到同一实例。调用方可保留借用指针至设备成功销毁，须先结束所有并发使用。校验层为外部资源和交换链扩展分别缓存包装，对其他名称直接转发后端查询。私有扩展若接收或返回需要 RHI 校验的对象，需要提供对应的包装和解包逻辑。
+
+扩展由设备拥有。调用方拥有通过扩展创建或导入的资源，以及创建的交换链。这些对象存活时，校验层拒绝显式销毁设备，原有借用继续有效。释放对象后可以重试销毁。
 
 ## 可选 RHI 校验
 
@@ -73,25 +81,23 @@ Vulkan 使用 VMA，支持时启用 `VK_EXT_memory_budget`。DeviceLocal 要求�
 D3D12 通过 D3D12MA 创建四种内存域的缓冲。DEFAULT 与 GPU_UPLOAD 从 COMMON 开始，参与状态转换。UPLOAD 和 READBACK 固定在 GENERIC_READ 和 COPY_DEST。UMA 设备缺少 GPU_UPLOAD 时，DeviceUpload 可使用同一物理池的 UPLOAD 堆。独显上不能满足 DeviceUpload 时创建返回空值。运行时分流规则见 [Rendering runtime](runtime.md#缓冲与持久状态)。
 
 录制命令时，校验层保存被引用对象的地址和创建序号。提交前同时核对两者，即使原地址已被新对象复用也能拒绝提交。成功提交或重置命令分配器会清除这批引用。GPU 工作完成后，独立缓冲、纹理和查询池可在命令分配器重置前释放，视图等对象已有的父子依赖仍须先解除。
+后备缓冲另由记录过其纹理或视图的 allocator 保留到下次 Reset。一次成功 Submit 只结束命令提交预检，旧交换链要等这些 allocator 引用全部解除后才能销毁。
 
 | 非法调用 | 行为 |
 |---|---|
 | 有失败结果的操作 | 记录日志并返回空值、false 或既有错误状态 |
 | 普通 void 操作（不含 EndRenderPass / EndComputePass） | 记录日志并跳过，校验状态不变 |
 | EndRenderPass / EndComputePass | 记录日志并 ABORT |
-| Present / DiscardAcquiredFrame 的非法 frame 或失效对象 | 记录日志并 ABORT |
+| 交换链重复 Acquire、无挂起 Acquire 的 Present、非法同步对象或 ID | 记录诊断并返回 `InvalidArgument` |
 | 没有可靠失败值的查询 | 记录日志并 ABORT |
 | 无法撤销的非法析构 | 记录日志并 ABORT |
 
 显式 `Destroy()` 可被拒绝并重试；析构无法保留对象，违反依赖顺序时立即终止。
 原生创建失败、Unsupported、超时和 RetryLater 沿用既有结果。`EndRenderPass` / `EndComputePass`
 按值接收 `unique_ptr<T>` encoder，调用时转移所有权，正常返回前销毁 encoder；校验失败立即 ABORT，不提供恢复或重试路径。
-swapchain 包装保存真实 outstanding frame；Present / DiscardAcquiredFrame 按值接收 frame，调用时转移 token，
-校验失败立即 ABORT。正常返回后清理 outstanding 状态，所有返回状态均不允许重试同一个 frame。
-原生重建尝试可能在失败时也释放旧 images / sync；包装随之失效，但存活的 swapchain 仍可再次 Recreate，
-AcquireNext 继续透传原生 RequireRecreate 等状态。
+交换链每次最多挂起一个有效 Acquire。校验在调用原生 Present 前检查当前图像、信号量绑定与非零 ID 的顺序。通过检查后，本次 Present 消费挂起的 Acquire。调用方根据返回状态决定下一次取帧或建链。
 
-独立设备资源、视图、布局、参数集、管线、采样器、查询池、Fence、命令分配器与外部资源扩展可在工作线程创建。独立对象可在 GPU 使用完成、宿主调用退出且依赖已释放后于任意线程销毁。只读能力查询和 Fence 等待可并发。
+独立设备资源、视图、布局、参数集、管线、采样器、查询池、Fence 与命令分配器可在工作线程创建。独立对象可在 GPU 使用完成、宿主调用退出且依赖已释放后于任意线程销毁。设备扩展查询、只读能力查询和 Fence 等待可并发。
 同一 Buffer 的缓存操作按实例串行。参数集由一个写入方完成 Set、FlushWrites 和线程间发布后，不同队列可以并发绑定。首次绑定封存参数集，全部使用完成后才能 ResetBindingsForReuse。
 每条队列的 Submit、Wait、交换链操作以及所属命令的创建、录制、重置与销毁由调用方串行组织。不同队列及其独立分配器可并发。跨队列的同一 timeline 信号须由调用方建立 GPU 执行次序。
 本层不跟踪完整 GPU 在途依赖、跨队列同步或资源状态，也不保证检测直接访问
@@ -757,9 +763,7 @@ view 维度与层范围也在 RHI 校验层按后端检查：Vulkan 的 1D/2D �
 
 ## 同 GPU 原生资源互操作
 
-包含 `<radray/gpu/external_resource.h>` 后，通过 `Device::CreateExternalResourceExtension()` 按需创建扩展。
-每次成功调用都返回独立的 `unique_ptr`，调用方须在设备销毁前释放它。校验层将扩展计入设备的存活子对象。
-通过扩展创建或导入的资源可以比扩展活得更久。Windows D3D12、Windows Vulkan 与 Linux Vulkan 提供扩展。
+包含 `<radray/gpu/external_resource.h>` 后，通过 `device.GetExtension<ExternalResourceExtension>()` 查询 `radray.gpu.external_resource`。Windows D3D12、Windows Vulkan 与 Linux Vulkan 提供此接口。
 具体资源与方向的支持由扩展的能力查询给出。
 `GetDeviceIdentity()` 返回 `ExternalResult<ExternalDeviceIdentity>`：Linux 使用设备 UUID，Windows 使用 LUID / NodeMask。Windows 设备没有有效 LUID 或不符合单 node 限制时返回说明原因的 `ExternalError`，不使用 `Valid` 标记。
 身份查询不记录 error；能力查询传递其失败原因，实际创建或导入仍在自身失败边界记录一次 error。
@@ -889,89 +893,47 @@ Vulkan 的 [External Image Implied Layouts](https://docs.vulkan.org/spec/latest/
 
 ## 同步
 
-`CommandQueueSubmitDescriptor` 中，每个 `FenceWaitDescriptor` 同时指定 fence、值和 `DstStages`，每个 `SwapChainWaitDescriptor` 为 acquire 对象指定自己的等待阶段。两者默认等待 `PipelineStage::AllCommands`。
-`FenceSignalDescriptor` 指定 fence 和值，`ReadyToPresent` 保存呈现信号对象，二者均在本次提交末尾发出。
+队列用 `WaitFences`、`SignalFences` 提交时间线围栏。Vulkan 的二进制信号量使用独立的 `VulkanWaitSemaphores` 与 `VulkanSignalSemaphores`。每个等待项指定目标与 `DstStages`，默认阶段为 `PipelineStage::AllCommands`。
 
 RHI 校验拒绝空掩码和未知位。Copy 队列接受 TopOfPipe、Copy、BottomOfPipe、AllCommands；Compute 还接受 DrawIndirect、ComputeShader；Direct 接受所有已定义阶段。Vulkan 还检查实际 queue family 支持的阶段。
 
 Vulkan Sync1 将每个等待的阶段按信号量顺序传入 `VkSubmitInfo::pWaitDstStageMask`。交换链图像从 Undefined 或 Present 首次转换时，单独发出 image barrier，源访问掩码为零，源和目标都取转换后的用途阶段。颜色输出、复制、直接转 Present 分别对应 ColorAttachment、Copy、BottomOfPipe。[Vulkan 提交与交换链同步](https://docs.vulkan.org/refpages/latest/refpages/source/VkSubmitInfo.html)
 
-D3D12 将每项 fence 等待或信号转成队列级 Wait / Signal。DXGI 通过 frame-latency waitable object 管理获取，返回帧的两个交换链同步指针均为空。
+D3D12 将 fence 等待与发信转为队列级 Wait / Signal，提交描述符的两个 Vulkan 信号量数组须为空。
 
 `Fence::Signal(value)` 在 CPU 端推进同一时间线，可唤醒已提交的队列等待。主机与队列的发信次序由调用方协调，值不能倒退。
 
 `Fence` 在 D3D12 使用 `ID3D12Fence` 和 Win32 事件池，
 在 Vulkan 是 timeline semaphore；设备创建时显式检查 `timelineSemaphore`，不支持则创建失败。
 
-`SwapChainVulkan` 使用无扩展的 acquire fence 回收方案，借鉴 Khronos
-[swapchain_recreation（b69afa54965d）](https://github.com/KhronosGroup/Vulkan-Samples/tree/b69afa54965dbfb18f04a4a0baccf98b88c6de37/samples/api/swapchain_recreation)。
-不启用 `VK_EXT/KHR_swapchain_maintenance1`，也不把调用方的 timeline fence 当作呈现完成证明。
+## 交换链与呈现同步
 
-- **acquire 信号量由后续同 image 的 acquire fence 证明可回收。** 每次成功 acquire 同时提交
-  binary semaphore 与原生 `VkFence`；返回 image index 本身不代表 fence 已完成。后续同 image
-  的 fence signal 后，才回收上一轮已被提交消费的 acquire semaphore。首次 acquire 的 fence
-  同样保活至完成。回收池只存已完成的对象，池空时分配，不在正常帧路径无限等待。
-  `Submit` 的 `SignalFences` 可以为空；调用方仍必须通过 `WaitToExecute` 等待 acquire，并让
-  `ReadyToPresent` 的 signal 依赖该等待及 backbuffer 工作。
-- **present 信号量按 swapchain image 索引。** 它存在 `Frame::readyToPresent` 上；再次 acquire
-  同一 image 后，后续提交等待 acquire semaphore，再 signal 此 present semaphore。
-- **旧链按代次退休。** 成功重建保留旧原生 swapchain 及其 frame/sync 资源。一旦后继代某次
-  成功 present 经同 image 的后续 acquire fence 证明完成，即可回收更早的退休代；每个旧代
-  还必须没有自身未完成的 acquire fence。不固定等待新链第一次呈现的 image，全部完成记录
-  都参与回收判定。未呈现的代不需要后继呈现证明，但仍等待其 acquire 操作完成。
+`<radray/gpu/swap_chain.h>` 声明原生表面、五档输出格式和 `SwapChainExtension`。通过 `device.GetExtension<SwapChainExtension>()` 查询 `radray.gpu.swap_chain`。取得扩展后，用 `QuerySurfaceSupport(queue, surface)` 检查具体队列能否呈现到该表面，再用 `CreateSwapChain(desc)` 取得带状态与原生错误码的结果。同一原生表面同时只能绑定一条活链。链的配置在创建时确定，`GetDesc()` 返回实际尺寸、缓冲数和生效标志。
 
-`Recreate` 前调用方必须终结 outstanding frame、等待所有使用旧 backbuffer 的 GPU 工作，
-并释放旧 view 与 command 引用。成功重建不执行 `WaitIdle`；旧 image/sync 的校验包装随重建
-失效，内部保活不延长调用方句柄有效期。连续重建可能积压多代资源，恢复呈现后回收，不以
-数量上限强制释放尚未获证明的对象。
+`AcquireNext` 在 `Success` 或 `Suboptimal` 时返回借用的后备缓冲和 `BackBufferIndex`。调用方提交访问图像的命令、完成到 `Present` 的转换，然后调用一次 `Present`。更改配置时先退休相关提交、重置录制过图像的 allocator、释放视图，再销毁旧链并创建新链。`RestrictViewCreationToSwapChain` 要求通过所属链的 `CreateBackBufferView` 创建后备缓冲视图。普通链的纹理也可使用设备视图入口。
 
-重建一旦尝试替换旧链，无论 native 创建还是 image 初始化失败，都通过故障清理等待呈现队列、
-等待成功提交的 acquire fence，销毁新链和所有保留代，保持无可 acquire 的状态；保留 surface
-与请求配置，下一次从空链重试。绝不恢复或再次传入已退休的 `oldSwapchain`。
-首次创建 Vulkan 交换链时，若底层返回 `VK_ERROR_DEVICE_LOST`，`CreateSwapChain` 返回空并锁存 `Device::IsDeviceLost()`。
-surface 的 `maxImageCount == 0` 表示没有上限，只应用最小值限制。
+| 输出格式 | 像素与编码 |
+|---|---|
+| `BT709_G22_8BIT` | 8-bit UNORM，末级着色器提供编码后的颜色 |
+| `BT709_G22_8BIT_SRGB` | 8-bit sRGB RTV 对线性 RGB 执行硬件编码 |
+| `BT709_G22_10BIT` | RGB10A2 UNORM，BT.709 |
+| `BT709_G10_16BIT` | RGBA16 FLOAT，线性 scRGB |
+| `BT2020_G2084_10BIT` | RGB10A2 UNORM，BT.2020 PQ |
 
-每次创建或重建先用 `vkGetPhysicalDeviceSurfaceSupportKHR` 检查指定 present queue 的实际 family。
-surface 未固定 extent 时将请求尺寸限制在 min/max 范围内，固定时使用 `currentExtent`。
-创建或重建成功后，`GetDesc()` 的宽高与实际后备缓冲一致。
-解析到零 extent 时跳过 `vkCreateSwapchainKHR`。首次创建返回空值，重建返回 false，
-保留尚未退休的旧链并让 Acquire 返回 RequireRecreate，待窗口恢复后重试。
+DXGI 按所请求的色彩空间查询交换链的呈现支持度。输出的活动色彩空间与亮度通过可选的 `GetDisplayDesc()` 查询。Vulkan 匹配原生格式与色彩空间，10-bit 使用 `VK_FORMAT_A2B10G10R10_UNORM_PACK32`。`SetHdrMetadata` 接收以 nit 表示的亮度，Vulkan 通过可选的 HDR metadata 扩展提交，DXGI 将最小母版亮度换算成万分之一 nit。
 
-有效交换链的 Acquire 直接调用 `vkAcquireNextImageKHR`，表面能力查询只在创建或重建期间进行。
-Acquire 的 `TIMEOUT` / `NOT_READY` / `OUT_OF_DATE` 不产生 frame 或完成证明；`SUBOPTIMAL`
-返回 Suboptimal 和有效 frame，调用方仍须提交并 Present。Present 的 `SUCCESS` / `SUBOPTIMAL` 可提供后继呈现证明；
-`OUT_OF_DATE` / `SURFACE_LOST` 的排队等待仍保活，不能作为这种证明。Present OOM 不假定
-semaphore wait 已排队，消费 RHI token 后禁止继续 acquire，必须重建或关闭。
-`SurfaceLost` 后可在原对象上调用 Recreate，用仍有效的原生窗口句柄替换 surface。重建失败可再次尝试。`DeviceLost` 要求设备恢复。
+### Vulkan
 
-健康设备在关闭、重建 surface 或重建失败清理时，只对所属呈现队列调用 `vkQueueWaitIdle`，随后等待未完成的 acquire fence。其他队列可并发提交依赖信号。呈现队列首次报告设备丢失时，原生销毁入口接管设备级排空。surface 最后销毁，
-重复 `Destroy` 安全。这是无扩展的实际清理方案；仍存在 Vulkan Guide 说明的
-[退出时呈现资源回收保证缺口](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html#_vk_ext_swapchain_maintenance1_extension)，
-不能把验证层无报错或普通队列 fence 完成当作补足该保证的证据。
+- 设备通过 `CreateVulkanBinarySemaphore()` 创建同步对象。调用方按帧槽准备 acquire 信号量，按交换链图像准备 release 信号量。再次获取同一索引后，等待该次 acquire 的提交才能重新给对应的 release 发信。交给 Present 的 release 信号量须保留至链销毁完成。队列提交的围栏只报告命令完成。[Khronos 的呈现信号量复用说明](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)
+- 创建时选择 present mode，再按实例及设备能力查询缩放与表面的 present wait v2 支持。二代生效时在建链标志中声明 present ID 和 wait，否则尝试一代。均不可用时清除 `Waitable`。等待 ID `0` 是预热操作，其他非零 ID 须命中本链某次成功或次优呈现。校验层用连续区间保存这些 ID。
+- 启用 swapchain maintenance 时，关闭前释放合法保留的已取图像，并等待已入队的 present fence。健康设备在创建 present fence 或呈现时返回 OOM 后，链进入终态，关闭路径回收尚未提交的 fence 和图像。设备丢失走设备的单次终态排空。
+- 缺少 maintenance 且已有呈现入队时，关闭路径先等待末次成功的非零 ID，至多一次、预算 100 ms，然后等待呈现队列空闲。没有可等待 ID 时直接等待队列。队列空闲属于兼容路径，规范中显式的呈现退休证明来自 present fence。[Khronos 的关闭语义](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html#_vk_ext_swapchain_maintenance1_extension)
 
-`QueueVulkan::Submit` 始终提交单个 `VkSubmitInfo`，不为同步验证插入前置空批次。
+### D3D12
 
-`SwapChainFrame` 是 move-only 句柄，带 owner + token，由 protected `MakeFrame` 创建。
-校验包装用 `ValidateFrame` 检查 owner/token；Present / DiscardAcquiredFrame 按值接收，移动后调用方 frame 失效。
-外来、已消费或失效的 frame 在开启校验时立即 ABORT；关闭校验时由调用方保证契约。
+从首帧起，开启 `Waitable` 的链用 `WaitForPresent` 获取或复用 frame-latency 令牌，历史 ID 不参与等待判断。VSync 使用同步间隔 1。允许撕裂且设备支持时，创建与非 VSync 呈现分别设置对应的 DXGI 撕裂标志。其他非 VSync 呈现使用 `DXGI_PRESENT_DO_NOT_WAIT`。
 
-后备缓冲仅通过成功获取的 `SwapChainFrame::GetBackBuffer()` 借用，GPU 使用须遵守 Acquire/Present 同步协议。
-调用方可为该帧创建 attachment view；GPU 完成且引用它的命令存储重置后释放 view。
-借用图像由交换链销毁。调用方在 Recreate 或关闭前完成使用旧图像的 GPU 工作，并释放全部 view 和命令引用。
-
-`DiscardAcquiredFrame` 用于设备丢失或提交前放弃该帧。调用方丢弃为该帧录制的命令。两端都消费 token，
-在设备丢失时返回 `DeviceLost`。健康设备返回 `Success`，随后再次获取会返回 `RequireRecreate`，调用方可重建或关闭交换链。
-Vulkan 将已获取的 image、semaphore 和 acquire fence 留给原有的代次回收流程。
-
-D3D12 Recreate 在 ResizeBuffers 或刷新后备缓冲失败时返回 false。随后 AcquireNext 报告设备丢失、表面丢失或需要重建。
-D3D12 使用 `DXGI_PRESENT_DO_NOT_WAIT` 调用原生 Present。`DXGI_ERROR_WAS_STILL_DRAWING` 和
-`DXGI_STATUS_OCCLUDED` 映射为 `RetryLater`，已获取的帧被消费，已取得的 frame-latency readiness 保留。
-DXGI flip model 下即使窗口被遮挡也可能呈现成功。宿主在帧头使用窗口系统提供的可见性提示。[DXGI 状态码](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-status)
-
-D3D12 Present 在确认设备丢失后返回 `DeviceLost`。`DXGI_ERROR_ACCESS_LOST` 返回 `SurfaceLost`，
-`DXGI_ERROR_INVALID_CALL` 返回 `RequireRecreate`，其余失败返回 `Error`。结果保留原始 HRESULT。
-表面丢失后再获取仍返回 `SurfaceLost`，呈现结果为 `RequireRecreate` 或 `Error` 时再获取返回 `RequireRecreate`。
-失败、放弃未提交帧或 ResizeBuffers 时保留已有的 frame-latency readiness。成功入队后，下次获取重新等待 frame-latency waitable object。
+成功呈现释放当前令牌。`DXGI_ERROR_WAS_STILL_DRAWING` 和 `DXGI_STATUS_OCCLUDED` 映射为 `RetryLater`，消耗本次 Acquire、保留令牌，调用方下次重新取图。结果保留原始 HRESULT。[DXGI 呈现标志](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-present)
 
 ## 视口：两个后端都原样透传
 
@@ -1080,7 +1042,7 @@ rg -n '^// == ' modules/gpu_impl/src/d3d12/d3d12_impl.cpp modules/gpu_impl/src/v
 两份实现的大致顺序一致：辅助函数与适配器/物理设备选择 → 描述符堆与分配器 → 环境对象与
 device 创建 → 各 `CreateXxx`（buffer/texture/view → shader →
 pipeline layout → parameter set → PSO/sampler）→ queue 与 fence → command buffer 与
-barrier → 编码器 → swapchain → 各对象类的收尾实现。
+barrier → 编码器 → 各对象类的收尾实现。交换链实现分别位于 `swap_chain_d3d12.cpp` 与 `swap_chain_vulkan.cpp`。
 
 `d3d12_helper.cpp` 与 `vulkan_helper.cpp` 包含枚举映射、格式转换和 `format_as` 重载，
 也包含能力选择、纹理校验及外部资源描述转换等后端辅助逻辑。
@@ -1092,13 +1054,7 @@ barrier → 编码器 → swapchain → 各对象类的收尾实现。
 `SwapChainDescriptor::Surface` 按值保存 `NativeSurfaceHandle`。调用方可从 RadRay 窗口或第三方窗口库填入
 `Type`、`Display` 和 `Handle`，并保持底层对象存活至交换链释放。D3D12 要求 `Win32` 和有效 HWND。
 
-宿主串行操作同一交换链。`CreateSwapChain` 和 `Recreate` 要求请求宽高均非零，尺寸为零或原生窗口暂不可用而创建失败时，
-分别返回空值或 `false`。Wayland 首次呈现前须完成初始 configure，首帧可挂载缓冲并完成映射。
-
-只要 `AcquireNext` 返回了 frame，即使窗口随后隐藏、最小化或改变尺寸，宿主仍按该帧的同步对象
-执行 `Submit`，提交成功后调用 `Present(std::move(frame))`，按返回状态决定下一帧。所有呈现结果都消费该帧。
-宿主可在帧头用已知窗口状态跳过取帧，在收到有效的新尺寸后调用 `Recreate`。
-销毁原生窗口、表面或显示连接前，须停止取帧、终结已获取帧、排空相关队列并销毁交换链。
+宿主串行操作同一交换链，向建链接口传入非零请求尺寸。Wayland 首次呈现前需要完成初始 configure。Vulkan 可通过 `FindVulkanPresentQueueFamily` 选择同时支持目标表面和队列类型的队列族，将索引传入 `VulkanCommandQueueDescriptor::QueueFamilyIndex`。关窗前先停止取帧，按交换链的关闭顺序回收资源，最后释放原生窗口、表面和显示连接。
 
 Vulkan 支持 `Win32`、`Metal`、`Xcb`、`Xlib` 与 `Wayland`。`Metal` 需要 CAMetalLayer。
 `Xcb` 使用 `xcb_connection_t*` 和编码为指针值的非零 `xcb_window_t`。`Xlib` 使用外部宿主提供的
@@ -1113,8 +1069,6 @@ Vulkan 的平台 WSI 头只在后端实现中使用。Linux 的 XCB、Xlib 与 W
 
 ## 现状陷阱
 
-- **SwapChain 尚不支持 HDR 输出配置**：公共 descriptor 不提供色彩空间或 HDR metadata 设置；选择浮点或高位深格式不能替代完整 HDR 输出契约。
-- **D3D12 的 swapchain 同步槽未接线**：`Submit` 忽略 `WaitToExecute` / `ReadyToPresent`。
 - **D3D12 纹理不带优化 clear value**：`CreateTexture` 的 `clearPtr` 恒为 `nullptr`。
 - **`Buffer::FlushMappedRange` / `InvalidateMappedRange` 在 D3D12 无需原生缓存操作**，设备丢失时返回 false。
   Vulkan 侧调用 VMA 的对应缓存操作。CPU/GPU 访问的同步仍由调用方完成。
@@ -1131,8 +1085,8 @@ Vulkan 的平台 WSI 头只在后端实现中使用。Linux 的 XCB、Xlib 与 W
 | `test_texture_view.cpp` | `TextureViewTest` |
 | `test_external_resource.cpp` | `ExternalResourceTest`（实例名 `Routes`） |
 | `test_vulkan_device_features.cpp` | `VulkanDeviceFeaturePolicy` |
-| `test_swapchain.cpp` | D3D12/Vulkan 帧视图、取帧后最小化、提交前放弃与重建、零尺寸拒绝，以及 DXGI 呈现失败恢复 |
-| `test_vulkan_swapchain.cpp` | `VulkanSwapChainRetirement`、`VulkanSwapChainWindowTest` |
+| `test_swapchain.cpp` | 真实窗口取呈与重建、托管视图、allocator 引用、sRGB 像素读回与 DXGI 延迟令牌 |
+| `test_vulkan_swapchain.cpp` | Vulkan 格式、呈现队列族、故障注入与关闭顺序 |
 
 各 suite 的覆盖内容、GPU 测试环境变量与跳过规则见[gpu_impl 测试](../guide/build-test.md#gpu_impl-测试)。
 GPU 用例以读回内容断言行为，使用 `modules/gpu_impl/tests/data/` 中的 HLSL 编译出的 stage 字节码和手写布局；

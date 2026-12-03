@@ -85,11 +85,11 @@ TEST_F(FrameSchedulerTest, DeviceLossStopsSubmissionAndKeepsCurrentFrameUntilCle
         auto& slot = scheduler->BeginFrame();
         const auto id = slot.GetFrameId();
         RegisterCleanup(slot, "released");
-        EXPECT_FALSE(scheduler->RunFrame());
+        EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
         EXPECT_EQ(calls, failStage + 1);
         EXPECT_EQ(scheduler->GetCurrentSlot().Get(), &slot);
         EXPECT_EQ(scheduler->BeginFrame().GetFrameId(), id);
-        EXPECT_FALSE(scheduler->RunFrame());
+        EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
         EXPECT_TRUE(Log.empty());
         scheduler->WaitIdle();
         EXPECT_EQ(Log, (vector<string>{"released"}));
@@ -100,10 +100,10 @@ TEST_F(FrameSchedulerTest, DeviceLossStopsSubmissionAndKeepsCurrentFrameUntilCle
 TEST_F(FrameSchedulerTest, LossDuringWaitSkipsCompletionAndReleasesSlotAfterWaitReturns) {
     auto scheduler = Create(1);
     RegisterCleanup(scheduler->BeginFrame(), "destroy");
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     Pipeline->OnWait = [&](FrameSlot&) { Log.emplace_back("wait"); Gpu.Device->Lost = true; };
     Pipeline->OnCompleted = [&](FrameSlot&) { Log.emplace_back("completed"); };
-    EXPECT_FALSE(scheduler->RunFrame());
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
     EXPECT_EQ(Log, (vector<string>{"wait", "destroy"}));
     scheduler->WaitIdle();
 }

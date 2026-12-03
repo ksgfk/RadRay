@@ -365,7 +365,7 @@ TEST_P(MdiGpuTest, MixedIndexedAndNonIndexedNonZeroOffsetMultiChunkAndEmptyFollo
     state.UseMdi = false;
     state.EmptyFrame = false;
     state.TargetInitialState = TextureState::Undefined;
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     const auto directPixels = gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *res.ColorTarget, TextureState::RenderTarget));
 
@@ -373,7 +373,7 @@ TEST_P(MdiGpuTest, MixedIndexedAndNonIndexedNonZeroOffsetMultiChunkAndEmptyFollo
     state.UseMdi = true;
     state.EmptyFrame = false;
     state.TargetInitialState = TextureState::CopySource;
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     const auto mdiPixels = gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *res.ColorTarget, TextureState::RenderTarget));
 
@@ -389,7 +389,7 @@ TEST_P(MdiGpuTest, MixedIndexedAndNonIndexedNonZeroOffsetMultiChunkAndEmptyFollo
     state.EmptyFrame = true;
     state.TargetInitialState = TextureState::CopySource;
     state.ClearColor = {1.0f, 1.0f, 0.0f, 1.0f};
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     const auto emptyPixels = gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *res.ColorTarget, TextureState::RenderTarget));
     EXPECT_EQ(state.ObservedBatchCount, 0u);
@@ -554,7 +554,7 @@ TEST_P(MdiGpuTest, CompactedInstancePrepareLayoutAndWriteMatchesDirectUnderBothR
 
         DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &gpu::test::DirectQueue(device)};
         auto scheduler = FrameScheduler::Create(context, make_unique<CompactPipeline>(context, scene, res, batchHandle, useMdi, registerInstancesFirst, targetInitialState), 1).Unwrap();
-        EXPECT_TRUE(scheduler->RunFrame());
+        EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         scheduler->WaitIdle();
         auto pixels = gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *res.ColorTarget, TextureState::RenderTarget));
         targetInitialState = TextureState::CopySource;
@@ -704,7 +704,7 @@ TEST_P(MdiGpuTest, BatchLevelIndirectFirstInstanceFallbackMatchesDirectPixels) {
 
         DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &gpu::test::DirectQueue(device)};
         auto scheduler = FrameScheduler::Create(context, make_unique<FallbackGpuPipeline>(context, scene, res, *whiteVB, *instBuf, array{h0, h1}, useMdi, targetInitialState), 1).Unwrap();
-        EXPECT_TRUE(scheduler->RunFrame());
+        EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         scheduler->WaitIdle();
         auto pixels = gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *res.ColorTarget, TextureState::RenderTarget));
         targetInitialState = TextureState::CopySource;

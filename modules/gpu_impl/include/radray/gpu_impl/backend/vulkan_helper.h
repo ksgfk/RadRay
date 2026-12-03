@@ -318,7 +318,6 @@ VkIndexType MapIndexType(uint32_t v) noexcept;
 VkFilter MapTypeFilter(FilterMode v) noexcept;
 VkSamplerMipmapMode MapTypeMipmapMode(FilterMode v) noexcept;
 VkSamplerAddressMode MapType(AddressMode v) noexcept;
-VkPresentModeKHR MapType(PresentMode v) noexcept;
 
 }  // namespace radray::gpu::vulkan
 

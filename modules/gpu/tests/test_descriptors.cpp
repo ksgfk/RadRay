@@ -1,3 +1,4 @@
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 
 #include <cstdint>

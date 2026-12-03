@@ -6,9 +6,11 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <array>
+#include <barrier>
 #include <latch>
 #include <thread>
 #include <radray/gpu/external_resource.h>
+#include <radray/gpu/swap_chain.h>
 
 #if defined(RADRAY_ENABLE_D3D12)
 #include <algorithm>
@@ -91,10 +93,14 @@ TEST(D3D12DeviceLoss, WaitRejectsCachedValueOnFirstAndSubsequentLoss) {
 
     d3d12::ComPtr<ID3D12Device5> native;
     if (FAILED(device->_device.As(&native))) GTEST_SKIP() << "ID3D12Device5 unavailable";
+    ASSERT_TRUE(device->GetExtension<ExternalResourceExtension>());
+    ASSERT_TRUE(device->GetExtension<SwapChainExtension>());
     native->RemoveDevice();
     ASSERT_FALSE(device->IsDeviceLost());
     EXPECT_EQ(fence->WaitForStatus(7, 0), FenceStatus::DeviceLost);
     ASSERT_TRUE(device->IsDeviceLost());
+    EXPECT_FALSE(device->GetExtension<ExternalResourceExtension>());
+    EXPECT_FALSE(device->GetExtension<SwapChainExtension>());
     EXPECT_FALSE(device->CreateBuffer({.Size = 16, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite}));
     EXPECT_EQ(fence->GetCompletedValue(), 7u);
     EXPECT_EQ(fence->WaitForStatus(7, 0), FenceStatus::DeviceLost);
@@ -223,32 +229,64 @@ TEST_P(DeviceTest, BudgetViewsFollowAdapterTopology) {
     }
 }
 
-TEST_P(DeviceTest, ExternalExtensionsHaveIndependentLifetimes) {
-    auto& device = GetDevice();
-    auto first = device.CreateExternalResourceExtension().Release();
+TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
+    auto native = OpenDevice(GetParam(), 1, false);
+    if (!native) return;
+    for (auto* device : {&GetDevice(), native.Get()}) {
+        struct Extensions {
+            Nullable<ExternalResourceExtension*> External;
+            Nullable<SwapChainExtension*> SwapChain;
+        };
+        array<Extensions, 4> results{};
+        array<std::jthread, 4> workers;
+        std::barrier start{static_cast<std::ptrdiff_t>(workers.size())};
+        for (size_t i = 0; i < workers.size(); ++i) {
+            workers[i] = std::jthread{[&, i] {
+                start.arrive_and_wait();
+                results[i].External = device->GetExtension<ExternalResourceExtension>();
+                start.arrive_and_wait();
+                results[i].SwapChain = device->GetExtension<SwapChainExtension>();
+            }};
+        }
+        for (auto& worker : workers) worker.join();
+        const auto external = device->QueryExtension(ExternalResourceExtension::ExtensionName());
+        const auto swapChain = device->QueryExtension(SwapChainExtension::ExtensionName());
 #if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
-    ASSERT_TRUE(first);
-    auto second = device.CreateExternalResourceExtension().Release();
-    ASSERT_TRUE(second);
-    ASSERT_NE(first.get(), second.get());
-    first.reset();
-
-    device.Destroy();
-    EXPECT_TRUE(device.IsValid());
-    EXPECT_GT(TakeRhiValidationErrors(), 0u);
-    const auto identity = second->GetDeviceIdentity();
-    if (const auto* error = std::get_if<ExternalError>(&identity)) {
-        EXPECT_FALSE(error->Message.empty());
-    } else {
-#ifdef RADRAY_PLATFORM_LINUX
-        EXPECT_NE(std::get<ExternalDeviceIdentity>(identity).DeviceUuid, (array<uint8_t, 16>{}));
-#else
-        EXPECT_NE(std::get<ExternalDeviceIdentity>(identity).NodeMask, 0u);
+        EXPECT_TRUE(external);
 #endif
+        for (const auto& result : results) {
+            EXPECT_EQ(result.External.Get(), external.Get());
+            EXPECT_EQ(result.SwapChain.Get(), swapChain.Get());
+        }
+        EXPECT_FALSE(device->QueryExtension("radray.gpu.Swap_Chain"));
+        EXPECT_FALSE(device->QueryExtension("unknown.extension"));
     }
-#else
-    EXPECT_FALSE(first);
-#endif
+}
+
+TEST_P(DeviceTest, DifferentDevicesOwnDistinctExtensions) {
+    for (const bool validation : {false, true}) {
+        auto first = validation ? Nullable<Device*>{&GetDevice()} : OpenDevice(GetParam(), 1, false);
+        if (!first) return;
+        auto second = OpenDevice(GetParam(), 1, validation);
+        if (!second) return;
+        for (const auto name : {ExternalResourceExtension::ExtensionName(), SwapChainExtension::ExtensionName()}) {
+            const auto firstExtension = first->QueryExtension(name);
+            const auto secondExtension = second->QueryExtension(name);
+            ASSERT_EQ(firstExtension.HasValue(), secondExtension.HasValue());
+            if (firstExtension) {
+                EXPECT_NE(firstExtension.Get(), secondExtension.Get());
+            }
+        }
+    }
+}
+
+TEST_P(DeviceTest, BorrowedExtensionsDoNotPreventDeviceDestruction) {
+    auto& device = GetDevice();
+    const auto external = device.GetExtension<ExternalResourceExtension>();
+    const auto presentation = device.GetExtension<SwapChainExtension>();
+    if (!external && !presentation) GTEST_SKIP() << "No device extensions available";
+    device.Destroy();
+    EXPECT_FALSE(device.IsValid());
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, DeviceTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);

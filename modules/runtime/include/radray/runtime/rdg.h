@@ -476,6 +476,17 @@ private:
 };
 
 // The plan borrows its frame slot. Build() spans are valid until the plan is modified or destroyed.
+struct RDGBackBufferImportDescriptor {
+    gpu::Texture* Target{nullptr};
+    gpu::TextureState InitialState{gpu::TextureState::Undefined};
+    Nullable<gpu::VulkanBinarySemaphore*> VulkanAcquireSemaphore{nullptr};
+    Nullable<gpu::VulkanBinarySemaphore*> VulkanReleaseSemaphore{nullptr};
+    std::optional<uint64_t> AcquiredFrameId{};
+    void* ViewCacheContext{nullptr};
+    Nullable<gpu::TextureView*> (*ResolveCachedView)(void*, const gpu::TextureViewDescriptor&) noexcept {nullptr};
+    friend bool operator==(const RDGBackBufferImportDescriptor&, const RDGBackBufferImportDescriptor&) noexcept = default;
+};
+
 class RDGSubmitPlan final {
 public:
     RDGSubmitPlan(const RDGSubmitPlan&) = delete;
@@ -484,16 +495,18 @@ public:
     void AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages = gpu::PipelineStage::AllCommands);
     void AddSignalFence(gpu::Fence* fence, uint64_t value);
     gpu::CommandQueueSubmitDescriptor Build() const noexcept;
+    std::span<const RDGBackBufferImportDescriptor> GetBackBufferImports() const noexcept;
 
 private:
     friend class CompiledRDG;
-    RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared);
+    RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared, std::span<const RDGBackBufferImportDescriptor> imports);
     gpu::QueueType _queueType;
     std::pmr::vector<gpu::CommandBuffer*> _commands;
     std::pmr::vector<gpu::FenceWaitDescriptor> _waits;
     std::pmr::vector<gpu::FenceSignalDescriptor> _signals;
-    std::span<const gpu::SwapChainWaitDescriptor> _acquire;
-    std::span<gpu::SwapChainSyncObject* const> _present;
+    std::span<const gpu::VulkanBinarySemaphoreWaitDescriptor> _acquire;
+    std::span<gpu::VulkanBinarySemaphore* const> _present;
+    std::span<const RDGBackBufferImportDescriptor> _imports;
 };
 
 class CompiledRDG final {
@@ -568,8 +581,8 @@ public:
                                  std::optional<gpu::BufferStates> finalState = std::nullopt);
     RDGTextureHandle ImportTexture(const RDGTextureImportDescriptor& desc);
     RDGBufferHandle ImportBuffer(const RDGBufferImportDescriptor& desc);
-    // The caller retains the acquired frame through submission and presentation.
-    RDGTextureHandle ImportBackBuffer(const gpu::SwapChainFrame& frame, gpu::TextureState initialState = gpu::TextureState::Undefined);
+    // The image and its optional view cache remain borrowed through submission.
+    RDGTextureHandle ImportBackBuffer(const RDGBackBufferImportDescriptor& desc);
     void AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages = gpu::PipelineStage::AllCommands);
     void AddSignalFence(gpu::Fence* fence, uint64_t value);
     RDGTextureHandle CreateTexture(const gpu::TextureDescriptor& desc);

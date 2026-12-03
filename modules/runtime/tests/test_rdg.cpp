@@ -1060,7 +1060,7 @@ TEST(RenderGraphFramePipeline, ExtractedGeometryUsesPageDeclaredWhileEmpty) {
     auto pipeline = make_unique<LateGeometryPipeline>(context, *pool);
     auto* observed = pipeline.get();
     auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     ASSERT_TRUE(observed->Geometry);
     EXPECT_EQ(observed->Geometry->GetGpuBuffer(), owner);
@@ -1927,7 +1927,7 @@ TEST(RenderGraphFramePipeline, ValidatedRecordingClosesAfterLossAtBeginOrInsideP
                 }).NeverCull();
             };
             auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
-            EXPECT_FALSE(scheduler->RunFrame());
+            EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
             EXPECT_TRUE(device->IsDeviceLost());
             EXPECT_EQ(entered, !atBegin);
             EXPECT_EQ(runner->Submissions, 0);
@@ -1962,7 +1962,7 @@ TEST(RenderGraphFramePipeline, DeviceLossEndsOnlyStartedRecordingAndSkipsFrameTi
         };
         auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
         runner->SetGpuProfiling(scheduler->BeginFrame(), RDGGpuProfilingMode::FrameOnly, 1);
-        EXPECT_FALSE(scheduler->RunFrame());
+        EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
         const int started = scenario.LoseOnBegin ? 0 : 1;
         EXPECT_EQ(passCalls, started);
         EXPECT_EQ(device->EndCalls, started);
@@ -1995,7 +1995,7 @@ TEST(RenderGraphFramePipeline, RequiredTextureAllocationSeparatesDeviceLossFromH
         scheduler->RunFrame();
     }, "RDG Prepare failed");
     device->LoseOnTexture = true;
-    EXPECT_FALSE(scheduler->RunFrame());
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
     EXPECT_TRUE(device->IsDeviceLost());
     EXPECT_EQ(runner->Submissions, 0);
     scheduler->WaitIdle();
@@ -2014,7 +2014,7 @@ TEST(RenderGraphFramePipeline, OptionalTimingAllocationFailureOnHealthyDeviceSti
     auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
     auto& slot = scheduler->BeginFrame();
     runner->SetGpuProfiling(slot, RDGGpuProfilingMode::FrameAndPasses, 1);
-    EXPECT_TRUE(scheduler->RunFrame());
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     EXPECT_EQ(runner->Submissions, 1);
     EXPECT_FALSE(runner->GetCompletedGpuTiming(slot));
@@ -2029,7 +2029,7 @@ TEST(RenderGraphFramePipeline, CancellingPreparationDropsItsProfilingModeAndSequ
     runner->SetGpuProfiling(scheduler->BeginFrame(), RDGGpuProfilingMode::FrameOnly, 73);
     scheduler->WaitIdle();
     EXPECT_TRUE(runner->Retirements.empty());
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     EXPECT_EQ(runner->Sequences, (vector<uint64_t>{0}));
     EXPECT_EQ(runner->Retirements, (vector<RDGGpuTimingStatus>{RDGGpuTimingStatus::Off}));
@@ -2046,13 +2046,13 @@ TEST(RenderGraphFramePipeline, FailedSubmissionDropsPendingProfilingBeforeReusin
     runner->SetGpuProfiling(slot, RDGGpuProfilingMode::FrameOnly, 41);
     runner->SetGpuProfiling(slot, RDGGpuProfilingMode::FrameAndPasses, 42);
     gpu.Device->Queue.OnSubmit = [&] { gpu.Device->Lost = true; return false; };
-    EXPECT_FALSE(scheduler->RunFrame());
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
     scheduler->WaitIdle();
     EXPECT_TRUE(runner->Retirements.empty());
     gpu.Device->Lost = false;
     gpu.Device->Queue.OnSubmit = {};
     EXPECT_EQ(scheduler->BeginFrame().GetFrameId(), frameId);
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
     EXPECT_EQ(runner->Sequences, (vector<uint64_t>{0}));
     EXPECT_EQ(runner->Retirements, (vector<RDGGpuTimingStatus>{RDGGpuTimingStatus::Off}));
@@ -2067,7 +2067,7 @@ TEST(RenderGraphFramePipeline, EachSubmittedSlotRetiresOnceIncludingLoss) {
     auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
     auto submit = [&](RDGGpuProfilingMode mode, uint64_t sequence) {
         runner->SetGpuProfiling(scheduler->BeginFrame(), mode, sequence);
-        return scheduler->RunFrame();
+        return scheduler->RunFrame() == FrameRunResult::Submitted;
     };
     ASSERT_TRUE(submit(RDGGpuProfilingMode::Off, 3));
     scheduler->WaitIdle();
@@ -2144,7 +2144,7 @@ TEST(RenderGraphFramePipeline, RejectedNativeSubmissionDoesNotPublishPersistentS
     auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
     device->Queue.OnSubmit = [&] { device->Lost = true; return false; };
     const auto before = texture->GetSubmittedState();
-    EXPECT_FALSE(scheduler->RunFrame());
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
     EXPECT_EQ(texture->GetSubmittedState(), before);
     scheduler->WaitIdle();
 }
@@ -2542,42 +2542,27 @@ public:
     void Wait(uint64_t) noexcept override {}
 };
 
-class FrameSync final : public SwapChainSyncObject {
+class FrameSync final : public VulkanBinarySemaphore {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
-};
-
-class PlanSwapChain final : public SwapChain {
-public:
-    SwapChainFrame Frame(Texture& texture, Nullable<SwapChainSyncObject*> acquire, Nullable<SwapChainSyncObject*> present) {
-        return MakeFrame(this, 1, &texture, 0, acquire.Get(), present.Get());
-    }
-    bool IsValid() const noexcept override { return true; }
-    void Destroy() noexcept override {}
-    SwapChainAcquireResult AcquireNext(uint64_t) noexcept override { return {}; }
-    SwapChainPresentResult Present(SwapChainFrame) noexcept override { return {}; }
-    SwapChainPresentResult DiscardAcquiredFrame(SwapChainFrame) noexcept override { return {}; }
-    bool Recreate(uint32_t, uint32_t, TextureFormat, PresentMode) noexcept override { return false; }
-    uint32_t GetBackBufferCount() const noexcept override { return 1; }
-    SwapChainDescriptor GetDesc() const noexcept override { return {}; }
+    void SetDebugName(std::string_view) noexcept override {}
 };
 
 }  // namespace
 
 TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent) {
-    PlanSwapChain chains[4];
     FrameSync acquire[3], present[3];
     auto desc = ColorDescriptor();
     desc.Usage |= TextureUse::CopyDestination;
     ProbeTexture color{desc}, copy{desc}, idle{desc}, implicitSync{desc};
-    auto drawFrame = chains[0].Frame(color, &acquire[0], &present[0]);
-    auto copyFrame = chains[1].Frame(copy, &acquire[1], &present[1]);
-    auto idleFrame = chains[2].Frame(idle, &acquire[2], &present[2]);
-    auto implicitFrame = chains[3].Frame(implicitSync, nullptr, nullptr);
+    RDGBackBufferImportDescriptor drawFrame{&color, TextureState::Present, &acquire[0], &present[0]};
+    RDGBackBufferImportDescriptor copyFrame{.Target = &copy, .VulkanAcquireSemaphore = &acquire[1], .VulkanReleaseSemaphore = &present[1]};
+    RDGBackBufferImportDescriptor idleFrame{.Target = &idle, .VulkanAcquireSemaphore = &acquire[2], .VulkanReleaseSemaphore = &present[2]};
+    RDGBackBufferImportDescriptor implicitFrame{.Target = &implicitSync};
     Setup = [&](RDGBuilder& graph) {
-        const auto draw = graph.ImportBackBuffer(drawFrame, TextureState::Present);
-        EXPECT_EQ(graph.ImportBackBuffer(drawFrame, TextureState::Present), draw);
+        const auto draw = graph.ImportBackBuffer(drawFrame);
+        EXPECT_EQ(graph.ImportBackBuffer(drawFrame), draw);
         graph.AddClearColor(draw, {});
         auto dst = graph.ImportBackBuffer(copyFrame);
         graph.AddCopyPass("copy", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).WriteTexture(dst);
@@ -2588,13 +2573,15 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         auto submit = plan.Build();
         ASSERT_EQ(submit.CmdBuffers.size(), 1u);
         EXPECT_EQ(submit.CmdBuffers[0], PreparedCommand.Get());
-        ASSERT_EQ(submit.WaitToExecute.size(), 3u);
-        ASSERT_EQ(submit.ReadyToPresent.size(), 3u);
+        ASSERT_EQ(plan.GetBackBufferImports().size(), 4u);
+        EXPECT_EQ(plan.GetBackBufferImports().back(), implicitFrame);
+        ASSERT_EQ(submit.VulkanWaitSemaphores.size(), 3u);
+        ASSERT_EQ(submit.VulkanSignalSemaphores.size(), 3u);
         const PipelineStage expected[]{PipelineStage::ColorAttachment, PipelineStage::Copy, PipelineStage::BottomOfPipe};
         for (size_t i = 0; i < 3; ++i) {
-            EXPECT_EQ(submit.WaitToExecute[i].Target, &acquire[i]);
-            EXPECT_EQ(submit.WaitToExecute[i].DstStages, expected[i]);
-            EXPECT_EQ(submit.ReadyToPresent[i], &present[i]);
+            EXPECT_EQ(submit.VulkanWaitSemaphores[i].Target, &acquire[i]);
+            EXPECT_EQ(submit.VulkanWaitSemaphores[i].DstStages, expected[i]);
+            EXPECT_EQ(submit.VulkanSignalSemaphores[i], &present[i]);
         }
         for (const auto* image : {&color, &copy, &idle, &implicitSync}) {
             EXPECT_TRUE(std::ranges::any_of(Trace.Barriers, [&](const auto& barrier) {
@@ -2604,7 +2591,6 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         }
     };
     Run();
-    EXPECT_TRUE(drawFrame.IsValid());
 }
 
 TEST_F(RDGExecutionTest, FenceWaitsMergeLiveFirstUsesAfterEmptyUpload) {
@@ -2652,11 +2638,10 @@ TEST(RDG, BackBufferRejectsOrdinaryImportInEitherOrderAndReusedSyncAcrossFrames)
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     auto& slot = scheduler->BeginFrame();
-    PlanSwapChain chains[2];
-    FrameSync sync;
+    FrameSync sync, release, otherAcquire;
     ProbeTexture a{ColorDescriptor()}, b{ColorDescriptor()};
-    auto first = chains[0].Frame(a, &sync, nullptr);
-    auto second = chains[1].Frame(b, nullptr, &sync);
+    RDGBackBufferImportDescriptor first{.Target = &a, .VulkanAcquireSemaphore = &sync, .VulkanReleaseSemaphore = &release};
+    RDGBackBufferImportDescriptor second{.Target = &b, .VulkanAcquireSemaphore = &otherAcquire, .VulkanReleaseSemaphore = &sync};
     RDGBuilder ordinaryFirst{slot}, frameFirst{slot}, reused{slot};
     ordinaryFirst.ImportTexture(&a, TextureState::Undefined);
     ordinaryFirst.ImportBackBuffer(first);
@@ -2667,7 +2652,8 @@ TEST(RDG, BackBufferRejectsOrdinaryImportInEitherOrderAndReusedSyncAcrossFrames)
     reused.ImportBackBuffer(first);
     reused.ImportBackBuffer(second);
     EXPECT_FALSE(reused.Compile());
-    auto alias = chains[1].Frame(a, &sync, nullptr);
+    auto alias = first;
+    alias.VulkanAcquireSemaphore = &otherAcquire;
     RDGBuilder sameImage{slot};
     sameImage.ImportBackBuffer(first);
     sameImage.ImportBackBuffer(alias);
@@ -2696,7 +2682,7 @@ TEST(RDG, InvalidAcquiredFrameFailsCompilation) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    graph.ImportBackBuffer(SwapChainFrame{});
+    graph.ImportBackBuffer({});
     EXPECT_FALSE(graph.Compile());
 }
 
@@ -4052,7 +4038,7 @@ TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMa
         auto pipeOwner = make_unique<FallbackPipeline>(context, cmd);
         auto* pipe = pipeOwner.get();
         auto scheduler = FrameScheduler::Create(context, std::move(pipeOwner), 1).Unwrap();
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         scheduler->WaitIdle();
 
         EXPECT_FALSE(pipe->IndirectArgsCreated);
@@ -4150,7 +4136,7 @@ TEST(RDG, BatchLevelIndirectFallbackSplitsZeroAndNonZeroFirstInstanceBatches) {
     auto pipeOwner = make_unique<BatchFallbackPipeline>(context, cmd0, cmd1);
     auto* pipe = pipeOwner.get();
     auto scheduler = FrameScheduler::Create(context, std::move(pipeOwner), 1).Unwrap();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     scheduler->WaitIdle();
 
     EXPECT_EQ(pipe->IndirectBatches, 1u);
@@ -4438,7 +4424,7 @@ TEST(RDG, Sparse1024CopyPassesReadingHighIndexBufferDoNotAllocateBuckets) {
             ASSERT_TRUE(compiled->Record(*cmd));
             cmd->End();
             compiled->CommitSubmittedStates();
-            ASSERT_TRUE(scheduler->RunFrame());
+            ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         }
         scheduler->WaitIdle();
         EXPECT_EQ(executedCount, 1024u);

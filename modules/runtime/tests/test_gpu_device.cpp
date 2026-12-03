@@ -1,8 +1,16 @@
 #include <gtest/gtest.h>
 
+#include <string_view>
+#include "../../gpu_impl/src/rhi_validation.h"
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
 #include <radray/runtime/gpu_device.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/platform.h>
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include <radray/platform/win32_headers.h>
+#include <radray/scope_guard.h>
+#endif
 
 #include "test_fakes.h"
 
@@ -53,6 +61,34 @@ private:
     vector<byte> _cacheData;
     vector<string>& _events;
 };
+
+TEST(DeviceExtensionTest, ValidationForwardsBackendExtensionsAndChecksTheirDynamicType) {
+    struct BackendExtension final : gpu::DeviceExtension {
+        static constexpr std::string_view ExtensionName() noexcept { return "test.backend.extension"; }
+    };
+    struct WrongType final : gpu::DeviceExtension {
+        static constexpr std::string_view ExtensionName() noexcept { return BackendExtension::ExtensionName(); }
+    };
+    struct Backend final : test::FakeDevice {
+        Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+            if (name == BackendExtension::ExtensionName() || name == gpu::SwapChainExtension::ExtensionName())
+                return &Extension;
+            return nullptr;
+        }
+        BackendExtension Extension;
+    };
+
+    auto backend = make_shared<Backend>();
+    auto device = gpu::detail::CreateValidationDevice(backend, {});
+    ASSERT_TRUE(device);
+    EXPECT_EQ(device->QueryExtension(BackendExtension::ExtensionName()).Get(), &backend->Extension);
+    EXPECT_EQ(device->GetExtension<BackendExtension>().Get(), &backend->Extension);
+    EXPECT_FALSE(device->GetExtension<WrongType>());
+    EXPECT_FALSE(device->QueryExtension("test.backend.Extension"));
+    EXPECT_FALSE(device->QueryExtension(gpu::SwapChainExtension::ExtensionName()));
+    backend->Lost = true;
+    EXPECT_FALSE(device->GetExtension<BackendExtension>());
+}
 
 TEST(DeviceContextTest, SupportsIndirectRequiresBothIndirectFeatures) {
     test::FakeGpu gpu;
@@ -113,6 +149,26 @@ TEST_P(DeviceContextFactoryGpuTest, FactoryCreatesExportablePipelineCacheAndDest
     // Destroying owner here releases the last shared_ptr<gpu::Device>; must destroy cache before device.
     owner.reset();
 }
+
+#if defined(RADRAY_PLATFORM_WINDOWS)
+TEST_P(DeviceContextFactoryGpuTest, ChoosesAPresentQueueForTheSuppliedSurface) {
+    auto environment = Environment::Create(GetParam(), true, "DeviceContext surface test");
+    if (!environment && !gpu::test::IsBackendRequired(GetParam())) GTEST_SKIP() << "Backend unavailable";
+    ASSERT_TRUE(environment);
+    auto hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay queue probe",
+                                WS_OVERLAPPEDWINDOW, 0, 0, 128, 96, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    ASSERT_TRUE(hwnd);
+    auto close = MakeScopeGuard([&] { DestroyWindow(hwnd); });
+    const gpu::NativeSurfaceHandle surface{gpu::NativeSurfaceType::Win32, nullptr, hwnd};
+    auto context = DeviceContext::Create(*environment.Get(), surface);
+    ASSERT_TRUE(context);
+    auto extension = context->GetDevice().GetExtension<gpu::SwapChainExtension>();
+    ASSERT_TRUE(extension);
+    const auto support = extension->QuerySurfaceSupport(&context->GetQueue(), surface);
+    ASSERT_EQ(support.Status, gpu::SwapChainStatus::Success) << support.NativeStatusCode;
+    EXPECT_TRUE(support.CanPresent);
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(Backends, DeviceContextFactoryGpuTest, testing::ValuesIn(gpu::test::AllBackends), gpu::test::BackendParamName);
 

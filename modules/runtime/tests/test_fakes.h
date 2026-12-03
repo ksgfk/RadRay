@@ -14,7 +14,6 @@
 #include <radray/viewport.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
-#include <radray/gpu/external_resource.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 
@@ -259,7 +258,7 @@ public:
     bool IsDeviceLost() const noexcept override { return Lost; }
     bool Lost{false};
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::D3D12; }
-    Nullable<unique_ptr<gpu::ExternalResourceExtension>> CreateExternalResourceExtension() noexcept override { return nullptr; }
+    Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view) noexcept override;
     const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return Capabilities; }
     gpu::GpuMemoryBudget Budget{};
     gpu::GpuMemoryBudget QueryMemoryBudget() const noexcept override;
@@ -278,7 +277,7 @@ public:
     }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::QueryPool>> CreateQueryPool(const gpu::QueryPoolDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<gpu::SwapChain>> CreateSwapChain(const gpu::SwapChainDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Buffer>> CreateBuffer(const gpu::BufferDescriptor& desc) noexcept override {
         if (!EnableHostBuffers || BuffersUntilFailure == 0) return nullptr;
         if (BuffersUntilFailure > 0) --BuffersUntilFailure;

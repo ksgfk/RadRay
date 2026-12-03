@@ -29,6 +29,8 @@ namespace radray::gpu::vulkan {
 using DeviceFuncTable = VolkDeviceTable;
 
 class DeviceVulkan;
+class ExternalResourceVulkan;
+class SwapChainExtensionVulkan;
 class QueueVulkan;
 class CommandBufferVulkan;
 class LegacyFenceVulkan;
@@ -47,7 +49,7 @@ struct QueueIndexInFamily {
 };
 
 // Updates usedCounts; a partial result means the requested queue count is unavailable.
-vector<QueueIndexInFamily> AllocateQueueIndicesVulkan(QueueType type, uint32_t count, std::span<const VkQueueFamilyProperties> families, std::span<uint32_t> usedCounts);
+vector<QueueIndexInFamily> AllocateQueueIndicesVulkan(QueueType type, uint32_t count, std::span<const VkQueueFamilyProperties> families, std::span<uint32_t> usedCounts, std::optional<uint32_t> requiredFamily = std::nullopt);
 
 struct ExtPropertiesVulkan {
     VkPhysicalDeviceVulkan11Properties Vulkan11{};
@@ -70,6 +72,7 @@ public:
     void Destroy() noexcept override;
 
     vector<VulkanPhysicalDeviceInfo> GetPhysicalDevices() const noexcept override;
+    VkPhysicalDevice GetPhysicalDeviceHandle(uint32_t index) const noexcept;
 
     std::optional<uint32_t> SelectHighPerformancePhysicalDevice() const noexcept override;
 
@@ -319,7 +322,7 @@ public:
     std::atomic<bool> _deviceLost{false};
     GpuBackend GetBackend() noexcept override;
 
-    Nullable<unique_ptr<ExternalResourceExtension>> CreateExternalResourceExtension() noexcept override;
+    Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override;
 
     const GpuDeviceCapabilities& GetCapabilities() const noexcept override;
     GpuMemoryBudget QueryMemoryBudget() const noexcept override;
@@ -337,7 +340,7 @@ public:
 
     Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept override;
 
-    Nullable<unique_ptr<SwapChain>> CreateSwapChain(const SwapChainDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override;
 
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override;
 
@@ -407,9 +410,18 @@ public:
     GpuDeviceCapabilities _capabilities;
     bool _externalMemory{false};
     bool _externalSemaphore{false};
+    bool _hasSwapChain{false};
+    bool _swapChainMaintenance{false};
+    bool _presentWait{false};
+    bool _presentWait2{false};
+    bool _hdrMetadata{false};
+
+    void EnsureLostDeviceDrained() noexcept;
 
 private:
-    void EnsureLostDeviceDrained() noexcept;
+    std::mutex _extensionMutex;
+    unique_ptr<ExternalResourceVulkan> _externalResourceExtension;
+    unique_ptr<SwapChainExtensionVulkan> _swapChainExtension;
 };
 
 class QueueVulkan final : public CommandQueue {
@@ -765,138 +777,6 @@ public:
     VkSurfaceKHR _surface;
 };
 
-class SwapChainSyncObjectVulkan final : public SwapChainSyncObject {
-public:
-    explicit SwapChainSyncObjectVulkan(unique_ptr<LegacySemaphoreVulkan> semaphore) noexcept;
-
-    ~SwapChainSyncObjectVulkan() noexcept override = default;
-
-    bool IsValid() const noexcept override;
-
-    void Destroy() noexcept override;
-
-public:
-    unique_ptr<LegacySemaphoreVulkan> _semaphore{nullptr};
-};
-
-// Tracks one surface's serially replaced swapchains on one present queue.
-class SwapChainRetirementVulkan {
-public:
-    uint64_t BeginGeneration();
-    void Acquire(uint64_t generation) noexcept;
-    void CompleteAcquire(uint64_t generation, bool provesSuccessfulPresent) noexcept;
-    void QueuePresent(uint64_t generation) noexcept;
-    // The caller has completed all application GPU uses of this generation.
-    void Retire(uint64_t generation) noexcept;
-    vector<uint64_t> Collect();
-    void Clear() noexcept;
-
-private:
-    struct Generation {
-        uint64_t Id;
-        size_t PendingAcquires{0};
-        bool Presented{false};
-        bool Retired{false};
-    };
-    Generation& Find(uint64_t generation) noexcept;
-    vector<Generation> _generations;
-    uint64_t _nextGeneration{0};
-    uint64_t _completedPresentGeneration{0};
-};
-
-/// 同 image 的后续 acquire fence 完成后回收上一轮 acquire 信号量。
-/// Present 信号量按 image 保存；退休代必须等后继代的呈现完成证明。
-class SwapChainVulkan final : public SwapChain {
-public:
-    SwapChainVulkan(
-        DeviceVulkan* device,
-        QueueVulkan* queue,
-        unique_ptr<SurfaceVulkan> surface,
-        VkSwapchainKHR swapchain,
-        const SwapChainDescriptor& desc) noexcept;
-
-    ~SwapChainVulkan() noexcept;
-
-    bool IsValid() const noexcept override;
-
-    void Destroy() noexcept override;
-
-    SwapChainAcquireResult AcquireNext(uint64_t timeoutMs) noexcept override;
-
-    SwapChainPresentResult Present(SwapChainFrame frame) noexcept override;
-
-    SwapChainPresentResult DiscardAcquiredFrame(SwapChainFrame frame) noexcept override;
-
-    bool Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept override;
-
-    uint32_t GetBackBufferCount() const noexcept override;
-
-    SwapChainDescriptor GetDesc() const noexcept override;
-
-public:
-    void DestroyImpl() noexcept;
-    Nullable<unique_ptr<SwapChainSyncObjectVulkan>> AcquireSyncObjectFromPool() noexcept;
-    void RecycleSyncObject(unique_ptr<SwapChainSyncObjectVulkan> syncObject) noexcept;
-    Nullable<unique_ptr<LegacyFenceVulkan>> AcquireFenceFromPool() noexcept;
-    void CollectRetired() noexcept;
-    void DrainAndClear() noexcept;
-    void RecordFailure(VkResult result) noexcept;
-
-    class Frame {
-    public:
-        unique_ptr<ImageVulkan> image;
-        unique_ptr<SwapChainSyncObjectVulkan> acquireSyncObject;
-        unique_ptr<SwapChainSyncObjectVulkan> readyToPresent;
-        bool successfulPresent{false};
-    };
-
-    struct PendingAcquire {
-        uint64_t Generation;
-        unique_ptr<LegacyFenceVulkan> Fence;
-        unique_ptr<SwapChainSyncObjectVulkan> PreviousAcquire;
-        bool ProvesSuccessfulPresent;
-    };
-
-    struct RetiredGeneration {
-        uint64_t Generation;
-        VkSwapchainKHR Swapchain;
-        vector<Frame> Frames;
-    };
-
-    class OutstandingAcquire {
-    public:
-        uint32_t imageIndex{std::numeric_limits<uint32_t>::max()};
-        SwapChainSyncObjectVulkan* waitToDraw{nullptr};
-        SwapChainSyncObjectVulkan* readyToPresent{nullptr};
-
-        bool IsValid() const noexcept;
-
-        void Reset() noexcept;
-    };
-
-    DeviceVulkan* _device;
-    QueueVulkan* _queue;
-    unique_ptr<SurfaceVulkan> _surface;
-    VkSwapchainKHR _swapchain;
-    NativeSurfaceHandle _nativeSurface;
-    vector<Frame> _frames;
-    vector<unique_ptr<SwapChainSyncObjectVulkan>> _recycledSyncObjects;
-    vector<unique_ptr<LegacyFenceVulkan>> _recycledAcquireFences;
-    vector<PendingAcquire> _pendingAcquires;
-    vector<RetiredGeneration> _retiredGenerations;
-    unique_ptr<SwapChainRetirementVulkan> _retirement;
-    uint64_t _generation{0};
-    VkResult _terminalResult{VK_SUCCESS};
-    bool _requiresRecreate{false};
-    OutstandingAcquire _outstandingAcquire{};
-    uint64_t _outstandingFrameToken{0};
-    uint32_t _width{0};
-    uint32_t _height{0};
-    uint32_t _backBufferCount{0};
-    TextureFormat _reqFormat{TextureFormat::UNKNOWN};
-    PresentMode _mode{PresentMode::FIFO};
-};
-
 class QueryPoolVulkan final : public QueryPool {
 public:
     QueryPoolVulkan(
@@ -1249,7 +1129,6 @@ void ShutdownVulkanEnvImpl() noexcept;
 constexpr auto CastVkObject(CommandQueue* p) noexcept { return static_cast<QueueVulkan*>(p); }
 constexpr auto CastVkObject(CommandAllocator* p) noexcept { return static_cast<CommandAllocatorVulkan*>(p); }
 constexpr auto CastVkObject(CommandBuffer* p) noexcept { return static_cast<CommandBufferVulkan*>(p); }
-constexpr auto CastVkObject(SwapChain* p) noexcept { return static_cast<SwapChainVulkan*>(p); }
 constexpr auto CastVkObject(Fence* p) noexcept { return static_cast<FenceVulkan*>(p); }
 constexpr auto CastVkObject(Buffer* p) noexcept { return static_cast<BufferVulkan*>(p); }
 constexpr auto CastVkObject(Texture* p) noexcept { return static_cast<ImageVulkan*>(p); }
@@ -1261,7 +1140,6 @@ constexpr auto CastVkObject(PipelineLayout* p) noexcept { return static_cast<Pip
 constexpr auto CastVkObject(ShaderParameterSet* p) noexcept { return static_cast<ShaderParameterSetVulkan*>(p); }
 constexpr auto CastVkObject(GraphicsPipelineState* p) noexcept { return static_cast<GraphicsPipelineVulkan*>(p); }
 constexpr auto CastVkObject(ComputePipelineState* p) noexcept { return static_cast<ComputePipelineVulkan*>(p); }
-constexpr auto CastVkObject(SwapChainSyncObject* p) noexcept { return static_cast<SwapChainSyncObjectVulkan*>(p); }
 constexpr auto CastVkObject(QueryPool* p) noexcept { return static_cast<QueryPoolVulkan*>(p); }
 
 }  // namespace radray::gpu::vulkan

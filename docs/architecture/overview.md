@@ -45,6 +45,8 @@ runtime   → gpu_impl, shader
 不依赖 gpu_impl 或 runtime。shader 的私有实现只在编译时使用 DXC 头文件，构造 client 时才尝试加载编译器运行库。
 gpu_impl 接收原始字节码与显式布局，不依赖 shader。发布边界见 [Shader pipeline](shader-pipeline.md)。
 
+交换链与原生表面由 `RadRay::gpu` 的独立扩展声明。使用 Runtime 时，一个帧调度器可驱动多个窗口，宿主通过 `SurfacePresenter` 上报窗口状态并在帧外关闭表面。[交换链与呈现同步](render-rhi.md#交换链与呈现同步) · [多窗口呈现](runtime.md#多窗口呈现)
+
 ## Linux 窗口
 
 传给 `NativeWindow::Create` 的 `XcbWindowCreateDescriptor` 或 `WaylandWindowCreateDescriptor`

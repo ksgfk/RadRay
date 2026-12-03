@@ -18,6 +18,7 @@
 namespace radray::gpu {
 
 void PrintTo(GpuBackend backend, std::ostream* out) { *out << format_as(backend); }
+void PrintTo(NativeSurfaceType type, std::ostream* out) { *out << format_as(type); }
 
 }  // namespace radray::gpu
 
@@ -29,23 +30,6 @@ std::string_view EnvironmentValue(const char* name) noexcept {
     return value ? std::string_view{value} : std::string_view{};
 }
 
-bool IsRequired(GpuBackend backend) noexcept {
-    const std::string_view expected = backend == GpuBackend::D3D12 ? "d3d12" : "vulkan";
-    std::string_view list = EnvironmentValue("RADRAY_TEST_REQUIRED_BACKENDS");
-    while (!list.empty()) {
-        const size_t comma = list.find(',');
-        std::string_view token = list.substr(0, comma);
-        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
-        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
-        const bool matches = std::ranges::equal(token, expected, [](char a, char b) {
-            return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
-        });
-        if (matches) return true;
-        if (comma == std::string_view::npos) break;
-        list.remove_prefix(comma + 1);
-    }
-    return false;
-}
 
 bool IsGpuValidationRequested() noexcept {
     return EnvironmentValue("RADRAY_TEST_GPU_VALIDATION") == "1";
@@ -72,12 +56,32 @@ void FailTest(std::string_view reason) {
 
 }  // namespace
 
+bool IsBackendRequired(GpuBackend backend) noexcept {
+    const std::string_view expected = backend == GpuBackend::D3D12 ? "d3d12" : "vulkan";
+    std::string_view list = EnvironmentValue("RADRAY_TEST_REQUIRED_BACKENDS");
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        std::string_view token = list.substr(0, comma);
+        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
+        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+        const bool matches = std::ranges::equal(token, expected, [](char a, char b) {
+            return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
+        });
+        if (matches) return true;
+        if (comma == std::string_view::npos) break;
+        list.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info) {
     return info.param == GpuBackend::D3D12 ? "D3D12" : "Vulkan";
 }
 
 void GpuTest::TearDown() {
-    for (const auto& device : _devices) DirectQueue(*device).Wait();
+    for (const auto& device : _devices) {
+        if (device->IsValid()) DirectQueue(*device).Wait();
+    }
     _devices.clear();
     _dxgiFactory.reset();
     _dxgiContext.reset();
@@ -106,7 +110,7 @@ Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCo
 #endif
     }
     if (status == OpenStatus::Opened) return _devices.back().get();
-    if (status == OpenStatus::UnsupportedTopology || (status == OpenStatus::Unavailable && !IsRequired(backend)))
+    if (status == OpenStatus::UnsupportedTopology || (status == OpenStatus::Unavailable && !IsBackendRequired(backend)))
         SkipTest(reason);
     else
         FailTest(reason);

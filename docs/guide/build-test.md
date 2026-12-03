@@ -392,8 +392,8 @@ GPU suite 以后端参数化，测试名为 `Backends/<Suite>.<Case>/D3D12` 或 
 | Suite | 验证内容 |
 |---|---|
 | `Routes/ExternalResourceTest` | 同进程外部资源往返，`BufferRoundTrip`、`TextureRoundTrip`（2D RGBA8）各覆盖 `D3D12ToD3D12`、`D3D12ToVulkan`、`VulkanToD3D12`、`VulkanToVulkan`；VK→VK 使用 `OpaqueWin32` 句柄，其余使用 `D3D12Resource`。每个 route 使用独立 device，能力查询不支持时跳过 |
-| `VulkanSwapChainRetirement` | 交换链退休状态机，不需要 GPU |
-| `VulkanSwapChainWindowTest`（Win32） | 真实窗口上的 present 与 resize 冒烟 |
+| `VulkanSwapChainFormat`、`DxgiSwapChain` | 通道顺序、色彩空间、HDR10 单位与 DXGI 撕裂标志 |
+| `SwapChainBackBufferTest`、`VulkanSwapChainWindowTest`、`SurfacePresenterGpuTest`（Win32） | 真实窗口取图、提交、呈现、像素读回、故障清理和多窗口退出 |
 | `VulkanDeviceFeaturePolicy` | 必需/可选 feature 的请求选择，不需要 GPU |
 
 设备默认开启原生 validation 与 RHI validation；用例结束时等待队列、销毁对象，原生 validation 错误或未被用例取走的
@@ -412,6 +412,17 @@ ctest --preset win-x64-debug-clangcl -R 'Backends/|Routes/|Vulkan' --output-on-f
 
 后端专属代码的链接隔离用独立目录分别配置 `-DRADRAY_ENABLE_VULKAN=OFF`、`-DRADRAY_ENABLE_D3D12=OFF` 构建并运行
 `test_radray_gpu_impl`；被关闭的后端参数与 route 跳过，Vulkan 专属测试源中的用例按编译宏启用。
+
+### Windows 窗口测试
+
+在已构建的预设上运行下列命令。启动器使用标准库创建非活动 Win32 桌面，并让 CTest 及其子进程继承该桌面。用例创建非激活窗口，最小化、恢复与调整尺寸均保留输入焦点。
+
+```powershell
+$env:RADRAY_TEST_REQUIRED_BACKENDS = 'd3d12,vulkan'
+python tools/run_on_test_desktop.py ctest --preset win-x64-debug --no-tests=error --output-on-failure --timeout 60 -R 'SwapChain|SurfacePresenter'
+```
+
+真实呈现用例单独检查成功入队的次数。若指定的后端仅返回遮挡或超时，保留原生状态码，并在有可呈现输出的专用图形会话补验。像素读回、重试与故障注入用例可在非活动桌面独立验证。
 
 ### 本地测试 shader
 

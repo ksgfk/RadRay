@@ -12,12 +12,14 @@
 #include <radray/logger.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 
 // Shared GPU test fixture. Rules for GPU tests are in docs/guide/testing.md.
 namespace radray::gpu {
 
 void PrintTo(GpuBackend backend, std::ostream* out);
+void PrintTo(NativeSurfaceType type, std::ostream* out);
 
 }  // namespace radray::gpu
 
@@ -25,6 +27,7 @@ namespace radray::gpu::test {
 
 inline constexpr GpuBackend AllBackends[]{GpuBackend::D3D12, GpuBackend::Vulkan};
 
+bool IsBackendRequired(GpuBackend backend) noexcept;
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info);
 
 // Owns every device a test opens. Devices use native validation and default to RHI validation;

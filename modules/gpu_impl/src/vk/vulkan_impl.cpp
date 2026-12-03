@@ -6,6 +6,7 @@
 #include "external_resource_vulkan.h"
 #include <radray/profiler.h>
 #include "vulkan_wsi.h"
+#include "swap_chain_vulkan.h"
 
 #if RADRAY_ENABLE_MIMALLOC
 #include <mimalloc.h>
@@ -58,182 +59,6 @@ static Nullable<unique_ptr<InstanceVulkanImpl>> g_vkInstance = nullptr;
 //   == SwapChain 与 QueryPool ==
 //   == Buffer / Image 与其 view ==
 //   == PipelineLayout / Pipeline / ShaderModule / Sampler ==
-
-// == swapchain 创建辅助 ==
-
-static VkSwapchainKHR _CreateVkSwapChain(
-    DeviceVulkan* device,
-    SurfaceVulkan* surface,
-    SwapChainDescriptor& desc,
-    VkSwapchainKHR oldSwapchain,
-    VkExtent2D& swapchainSize,
-    VkFormat& rawFormat,
-    VkImageUsageFlags& imageUsage,
-    VkResult& result) noexcept {
-    result = VK_ERROR_INITIALIZATION_FAILED;
-    const auto* queue = CastVkObject(desc.PresentQueue);
-    VkBool32 presentSupported = VK_FALSE;
-    if (auto vr = vkGetPhysicalDeviceSurfaceSupportKHR(device->_physicalDevice, queue->_family.Family, surface->_surface, &presentSupported); vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkGetPhysicalDeviceSurfaceSupportKHR failed: {}", vr);
-        result = vr;
-        return VK_NULL_HANDLE;
-    }
-    if (!presentSupported) {
-        RADRAY_ERR_LOG("Vulkan queue family {} does not support presentation to this surface", queue->_family.Family);
-        return VK_NULL_HANDLE;
-    }
-    VkSurfaceCapabilitiesKHR surfaceProperties;
-    if (auto vr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device->_physicalDevice, surface->_surface, &surfaceProperties);
-        vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {}", vr);
-        result = vr;
-        return VK_NULL_HANDLE;
-    }
-    const auto newValue = ResolveSwapChainImageCount(desc.BackBufferCount, surfaceProperties);
-    if (desc.BackBufferCount != newValue) {
-        RADRAY_WARN_LOG(
-            "vk back buffer count {} not in range [{}, {}]. auto clamp to {}",
-            desc.BackBufferCount,
-            surfaceProperties.minImageCount,
-            surfaceProperties.maxImageCount,
-            newValue);
-        desc.BackBufferCount = newValue;
-    }
-    const auto extent = ResolveSwapChainExtent({desc.Width, desc.Height}, surfaceProperties);
-    if (!extent) {
-        result = VK_NOT_READY;
-        return VK_NULL_HANDLE;
-    }
-    swapchainSize = *extent;
-    VkSurfaceTransformFlagBitsKHR preTransform;
-    if (surfaceProperties.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
-        preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    } else {
-        preTransform = surfaceProperties.currentTransform;
-    }
-    VkCompositeAlphaFlagBitsKHR composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    if (surfaceProperties.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
-        composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    } else if (surfaceProperties.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) {
-        composite = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    } else if (surfaceProperties.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) {
-        composite = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-    } else if (surfaceProperties.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) {
-        composite = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
-    }
-    rawFormat = MapType(desc.Format);
-    vector<VkSurfaceFormatKHR> supportedFormats;
-    if (auto vr = EnumerateVectorFromVkFunc(supportedFormats, vkGetPhysicalDeviceSurfaceFormatsKHR, device->_physicalDevice, surface->_surface);
-        vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkGetPhysicalDeviceSurfaceFormatsKHR failed: {}", vr);
-        result = vr;
-        return VK_NULL_HANDLE;
-    }
-    auto needFormatIter = std::ranges::find_if(supportedFormats, [rawFormat](VkSurfaceFormatKHR i) { return i.format == rawFormat; });
-    if (needFormatIter == supportedFormats.end()) {
-        RADRAY_ERR_LOG("vk surface format not supported", rawFormat);
-        return VK_NULL_HANDLE;
-    }
-    const VkSurfaceFormatKHR& needFormat = *needFormatIter;
-    vector<VkPresentModeKHR> supportedPresentModes;
-    if (auto vr = EnumerateVectorFromVkFunc(supportedPresentModes, vkGetPhysicalDeviceSurfacePresentModesKHR, device->_physicalDevice, surface->_surface);
-        vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkGetPhysicalDeviceSurfacePresentModesKHR failed: {}", vr);
-        result = vr;
-        return VK_NULL_HANDLE;
-    }
-    VkPresentModeKHR needPresentMode = VK_PRESENT_MODE_FIFO_KHR;
-    {
-        const VkPresentModeKHR tryList[] = {
-            VK_PRESENT_MODE_MAILBOX_KHR,
-            VK_PRESENT_MODE_FIFO_RELAXED_KHR,
-            VK_PRESENT_MODE_FIFO_KHR};
-        vector<VkPresentModeKHR> lookupPresentModes;
-        lookupPresentModes.reserve(16);
-        lookupPresentModes.push_back(MapType(desc.PresentMode));
-        lookupPresentModes.insert(lookupPresentModes.end(), std::begin(tryList), std::end(tryList));
-        for (const auto& i : lookupPresentModes) {
-            if (std::ranges::find(supportedPresentModes, i) != supportedPresentModes.end()) {
-                needPresentMode = i;
-                break;
-            }
-        }
-    }
-    VkSwapchainCreateInfoKHR swapchianCreateInfo{};
-    swapchianCreateInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    swapchianCreateInfo.pNext = nullptr;
-    swapchianCreateInfo.flags = 0;
-    swapchianCreateInfo.surface = surface->_surface;
-    swapchianCreateInfo.minImageCount = desc.BackBufferCount;
-    swapchianCreateInfo.imageFormat = needFormat.format;
-    swapchianCreateInfo.imageColorSpace = needFormat.colorSpace;
-    swapchianCreateInfo.imageExtent = swapchainSize;
-    swapchianCreateInfo.imageArrayLayers = 1;
-    swapchianCreateInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    swapchianCreateInfo.imageUsage |= surfaceProperties.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    swapchianCreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    swapchianCreateInfo.queueFamilyIndexCount = 0;
-    swapchianCreateInfo.pQueueFamilyIndices = nullptr;
-    swapchianCreateInfo.preTransform = preTransform;
-    swapchianCreateInfo.compositeAlpha = composite;
-    swapchianCreateInfo.presentMode = needPresentMode;
-    swapchianCreateInfo.clipped = VK_TRUE;
-    swapchianCreateInfo.oldSwapchain = oldSwapchain;
-    VkSwapchainKHR swapchain{};
-    if (auto vr = device->_ftb.vkCreateSwapchainKHR(device->_device, &swapchianCreateInfo, device->GetAllocationCallbacks(), &swapchain);
-        vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkCreateSwapchainKHR failed: {}", vr);
-        result = vr;
-        return VK_NULL_HANDLE;
-    }
-    result = VK_SUCCESS;
-    desc.Width = swapchainSize.width;
-    desc.Height = swapchainSize.height;
-    imageUsage = swapchianCreateInfo.imageUsage;
-    return swapchain;
-}
-
-static bool _RefreshSwapChainImages(SwapChainVulkan* swapChain, VkExtent2D swapchainSize, VkFormat rawFormat, TextureFormat format, VkImageUsageFlags imageUsage) noexcept {
-    vector<VkImage> swapchainImages;
-    if (auto vr = EnumerateVectorFromVkFunc(swapchainImages, swapChain->_device->_ftb.vkGetSwapchainImagesKHR, swapChain->_device->_device, swapChain->_swapchain);
-        vr != VK_SUCCESS) {
-        RADRAY_ERR_LOG("vkGetSwapchainImagesKHR failed: {}", vr);
-        return false;
-    }
-    vector<SwapChainVulkan::Frame> frames;
-    frames.reserve(swapchainImages.size());
-    for (VkImage img : swapchainImages) {
-        SwapChainVulkan::Frame& f = frames.emplace_back();
-        f.image = make_unique<ImageVulkan>(swapChain->_device, img, VK_NULL_HANDLE, VmaAllocationInfo{});
-        f.image->_hints = ResourceHint::External;
-        f.image->_isSwapchainImage = true;
-        auto readyToPresentOpt = swapChain->AcquireSyncObjectFromPool();
-        if (!readyToPresentOpt.HasValue()) {
-            RADRAY_ERR_LOG("vk swapchain creation failed: cannot allocate present semaphore");
-            return false;
-        }
-        f.readyToPresent = readyToPresentOpt.Release();
-        auto name = radray::format("SwapChain_{}/Image_{}", fmt::ptr(swapChain->_swapchain), frames.size() - 1);
-        swapChain->_device->SetObjectName(name, img);
-        swapChain->_device->SetObjectName(radray::format("{}/PresentSemaphore", name), f.readyToPresent->_semaphore->_semaphore);
-        f.image->_name = name;
-        f.image->_rawFormat = rawFormat;
-        f.image->_dim = TextureDimension::Dim2D;
-        f.image->_width = swapchainSize.width;
-        f.image->_height = swapchainSize.height;
-        f.image->_depthOrArraySize = 1;
-        f.image->_mipLevels = 1;
-        f.image->_sampleCount = 1;
-        f.image->_format = format;
-        f.image->_memory = MemoryType::DeviceLocal;
-        f.image->_usage = TextureUse::RenderTarget;
-        if (imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) f.image->_usage |= TextureUse::CopySource;
-        if (imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) f.image->_usage |= TextureUse::CopyDestination;
-        f.image->_nativeUsage = imageUsage;
-    }
-    swapChain->_frames = std::move(frames);
-    return true;
-}
 
 // == instance / 物理设备 / device 创建辅助 ==
 
@@ -486,6 +311,11 @@ bool InstanceVulkanImpl::IsValid() const noexcept {
 
 void InstanceVulkanImpl::Destroy() noexcept {
     this->DestroyImpl();
+}
+
+VkPhysicalDevice InstanceVulkanImpl::GetPhysicalDeviceHandle(uint32_t index) const noexcept {
+    auto devices = _EnumeratePhysicalDeviceInfos(_instance, false);
+    return devices && index < devices->size() ? (*devices)[index].device : VK_NULL_HANDLE;
 }
 
 vector<VulkanPhysicalDeviceInfo> InstanceVulkanImpl::GetPhysicalDevices() const noexcept {
@@ -1300,13 +1130,20 @@ Nullable<unique_ptr<CommandBuffer>> DeviceVulkan::CreateCommandBuffer(CommandAll
     return make_unique<CommandBufferVulkan>(this, cmdPool->_queue, cmdPool.Get(), cmdBuf);
 }
 
-Nullable<unique_ptr<ExternalResourceExtension>> DeviceVulkan::CreateExternalResourceExtension() noexcept {
-    if (IsDeviceLost()) return nullptr;
+Nullable<DeviceExtension*> DeviceVulkan::QueryExtension(std::string_view name) noexcept {
+    if (!IsValid() || IsDeviceLost()) return nullptr;
+    std::lock_guard lock{_extensionMutex};
 #if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
-    return make_unique<ExternalResourceVulkan>(this);
-#else
-    return nullptr;
+    if (name == ExternalResourceExtension::ExtensionName()) {
+        if (!_externalResourceExtension) _externalResourceExtension = make_unique<ExternalResourceVulkan>(this);
+        return _externalResourceExtension.get();
+    }
 #endif
+    if (name == SwapChainExtension::ExtensionName() && _hasSwapChain) {
+        if (!_swapChainExtension) _swapChainExtension = make_unique<SwapChainExtensionVulkan>(this);
+        return _swapChainExtension.get();
+    }
+    return nullptr;
 }
 
 Nullable<unique_ptr<Fence>> DeviceVulkan::CreateFence() noexcept {
@@ -1347,41 +1184,11 @@ Nullable<unique_ptr<QueryPool>> DeviceVulkan::CreateQueryPool(const QueryPoolDes
     return result;
 }
 
-static unique_ptr<SurfaceVulkan> CreatePresentationSurface(DeviceVulkan& device, const NativeSurfaceHandle& native) noexcept {
-    if (!native.IsValid() || !device._ftb.vkCreateSwapchainKHR) {
-        RADRAY_ERR_LOG("Invalid surface or unavailable Vulkan swapchain support for {}", native.Type);
-        return nullptr;
-    }
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    const auto status = CreateVulkanSurface(device._instance->_instance, device._instance->_exts, native, device.GetAllocationCallbacks(), &surface);
-    if (status != VK_SUCCESS) {
-        if (!device.MarkDeviceLost(status, "CreateSwapChain"))
-            RADRAY_ERR_LOG("Creating Vulkan surface for {} failed: {}", native.Type, status);
-        return nullptr;
-    }
-    return make_unique<SurfaceVulkan>(&device, surface);
-}
-
-Nullable<unique_ptr<SwapChain>> DeviceVulkan::CreateSwapChain(const SwapChainDescriptor& desc_) noexcept {
-    if (desc_.Width == 0 || desc_.Height == 0 || IsDeviceLost()) return nullptr;
-    SwapChainDescriptor desc = desc_;
-    auto surface = CreatePresentationSurface(*this, desc.Surface);
-    if (!surface) return nullptr;
-    auto presentQueue = CastVkObject(desc.PresentQueue);
-    VkExtent2D swapchainSize{};
-    VkFormat rawFormat = VK_FORMAT_UNDEFINED;
-    VkResult createResult;
-    VkImageUsageFlags imageUsage{};
-    VkSwapchainKHR swapchain = _CreateVkSwapChain(this, surface.get(), desc, VK_NULL_HANDLE, swapchainSize, rawFormat, imageUsage, createResult);
-    if (swapchain == VK_NULL_HANDLE) {
-        MarkDeviceLost(createResult, "CreateSwapChain");
-        return nullptr;
-    }
-    auto result = make_unique<SwapChainVulkan>(this, presentQueue, std::move(surface), swapchain, desc);
-    if (!_RefreshSwapChainImages(result.get(), swapchainSize, rawFormat, desc.Format, imageUsage)) {
-        return nullptr;
-    }
-    return result;
+Nullable<unique_ptr<VulkanBinarySemaphore>> DeviceVulkan::CreateVulkanBinarySemaphore() noexcept {
+    if (IsDeviceLost()) return nullptr;
+    auto native = CreateLegacySemaphore(0);
+    if (!native) return nullptr;
+    return make_unique<VulkanBinarySemaphoreVulkan>(native.Release());
 }
 
 // == Device: buffer / texture / texture view ==
@@ -2432,6 +2239,8 @@ void DeviceVulkan::SetObjectName(std::string_view name, VkObjectType type, void*
 
 void DeviceVulkan::DestroyImpl() noexcept {
     if (_device) EnsureLostDeviceDrained();
+    _swapChainExtension.reset();
+    _externalResourceExtension.reset();
     _renderPassCache.reset();
     _descriptorSetAllocator.Clear();
     _samplerCache.clear();
@@ -2694,11 +2503,12 @@ vector<QueueIndexInFamily> AllocateQueueIndicesVulkan(
     QueueType type,
     uint32_t count,
     std::span<const VkQueueFamilyProperties> families,
-    std::span<uint32_t> usedCounts) {
+    std::span<uint32_t> usedCounts, std::optional<uint32_t> requiredFamily) {
     vector<QueueIndexInFamily> result;
     if (families.size() != usedCounts.size() || type >= QueueType::MAX_COUNT) return result;
     const auto requiredFlags = MapType(type);
     for (uint32_t family = 0; family < families.size() && result.size() < count; ++family) {
+        if (requiredFamily && family != *requiredFamily) continue;
         auto flags = families[family].queueFlags;
         if (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) flags |= VK_QUEUE_TRANSFER_BIT;
         if ((flags & requiredFlags) != requiredFlags) continue;
@@ -2747,6 +2557,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     struct QueueRequest {
         QueueType rawType;
         uint32_t requiredCount;
+        std::optional<uint32_t> family;
         vector<QueueIndexInFamily> queueIndices;
     };
     vector<VkDeviceQueueCreateInfo> queueInfos;
@@ -2768,9 +2579,14 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
             auto& r = queueRequests.emplace_back();
             r.rawType = i.Type;
             r.requiredCount = i.Count;
+            r.family = i.QueueFamilyIndex;
         }
-        for (auto& req : queueRequests) {
-            req.queueIndices = AllocateQueueIndicesVulkan(req.rawType, req.requiredCount, queueFamilyProps, usedCounts);
+        // Reserve explicitly pinned queues before automatic requests consume their capacity.
+        for (bool pinned : {true, false}) {
+            for (auto& req : queueRequests) {
+                if (req.family.has_value() == pinned)
+                    req.queueIndices = AllocateQueueIndicesVulkan(req.rawType, req.requiredCount, queueFamilyProps, usedCounts, req.family);
+            }
         }
         for (const auto& i : queueRequests) {
             if (i.queueIndices.size() < i.requiredCount) {
@@ -2819,7 +2635,8 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         RADRAY_ERR_LOG("vkEnumerateDeviceExtensionProperties failed: {}", vr);
         return nullptr;
     }
-    if (std::ranges::find(g_vkInstance.Get()->_exts, VK_KHR_SURFACE_EXTENSION_NAME) != g_vkInstance.Get()->_exts.end() &&
+    const auto& instanceExtensions = g_vkInstance.Get()->_exts;
+    if (std::ranges::find(instanceExtensions, VK_KHR_SURFACE_EXTENSION_NAME) != instanceExtensions.end() &&
         IsValidateExtensions(VK_KHR_SWAPCHAIN_EXTENSION_NAME, deviceExtsAvailable))
         needExts.emplace(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (IsValidateExtensions("VK_KHR_portability_subset", deviceExtsAvailable)) {
@@ -2866,10 +2683,14 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         return nullptr;
     }
     if (selection.Enabled.RectangularLines) needExts.emplace(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+    FeatureChainVulkan enabledChain{selection.Enabled};
+    PresentationFeaturesVulkan presentation;
+    if (needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        presentation.Enable(selectPhyDevice.device, deviceExtsAvailable, instanceExtensions, needExts, enabledChain.Core);
+    }
     vector<const char*> deviceExts;
     deviceExts.reserve(needExts.size());
     for (const auto& ext : needExts) deviceExts.emplace_back(ext.c_str());
-    FeatureChainVulkan enabledChain{selection.Enabled};
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     deviceInfo.flags = 0;
@@ -2903,6 +2724,13 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         selectPhyDevice.device,
         device);
     volkLoadDeviceTable(&deviceR->_ftb, deviceR->_device);
+    if (needExts.contains(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
+        deviceR->_ftb.vkReleaseSwapchainImagesEXT = deviceR->_ftb.vkReleaseSwapchainImagesKHR;
+    deviceR->_hasSwapChain = needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    deviceR->_swapChainMaintenance = presentation.Maintenance.swapchainMaintenance1 == VK_TRUE;
+    deviceR->_presentWait = presentation.Wait.presentWait && presentation.Id.presentId;
+    deviceR->_presentWait2 = presentation.Wait2.presentWait2 && presentation.Id2.presentId2;
+    deviceR->_hdrMetadata = needExts.contains(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     InitializeVulkanExternalFunctions(deviceR.get(), externalExtensions);
     if (const auto missing = GetMissingDeviceFunctionVulkan(deviceR->_ftb); !missing.empty()) {
         RADRAY_ERR_LOG("Vulkan required core device entry point is missing: {}", missing);
@@ -3180,9 +3008,9 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
     vector<VkPipelineStageFlags> waitStages;
     bool useTimelineSubmit = false;
 
-    for (const auto& wait : desc.WaitToExecute) {
-        auto* waitSync = CastVkObject(wait.Target);
-        waitSemaphores.emplace_back(waitSync->_semaphore->_semaphore);
+    for (const auto& wait : desc.VulkanWaitSemaphores) {
+        auto* waitSync = static_cast<VulkanBinarySemaphoreVulkan*>(wait.Target);
+        waitSemaphores.emplace_back(waitSync->Native->_semaphore);
         waitStages.emplace_back(PipelineStagesToVulkan(wait.DstStages));
         waitValues.emplace_back(0);
     }
@@ -3195,9 +3023,9 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
         waitStages.emplace_back(PipelineStagesToVulkan(wait.DstStages));
     }
 
-    for (auto* syncObj : desc.ReadyToPresent) {
-        auto* signalSync = CastVkObject(syncObj);
-        signalSemaphores.emplace_back(signalSync->_semaphore->_semaphore);
+    for (auto* syncObj : desc.VulkanSignalSemaphores) {
+        auto* signalSync = static_cast<VulkanBinarySemaphoreVulkan*>(syncObj);
+        signalSemaphores.emplace_back(signalSync->Native->_semaphore);
         signalValues.emplace_back(0);
     }
 
@@ -4352,454 +4180,6 @@ void SurfaceVulkan::DestroyImpl() noexcept {
     }
 }
 
-SwapChainSyncObjectVulkan::SwapChainSyncObjectVulkan(unique_ptr<LegacySemaphoreVulkan> semaphore) noexcept
-    : _semaphore(std::move(semaphore)) {}
-
-bool SwapChainSyncObjectVulkan::IsValid() const noexcept {
-    return _semaphore != nullptr && _semaphore->IsValid();
-}
-
-void SwapChainSyncObjectVulkan::Destroy() noexcept {
-    _semaphore.reset();
-}
-
-// == SwapChain 与 QueryPool ==
-
-uint64_t SwapChainRetirementVulkan::BeginGeneration() {
-    RADRAY_ASSERT(_nextGeneration != std::numeric_limits<uint64_t>::max());
-    const auto id = ++_nextGeneration;
-    _generations.push_back({id});
-    return id;
-}
-
-SwapChainRetirementVulkan::Generation& SwapChainRetirementVulkan::Find(uint64_t generation) noexcept {
-    const auto it = std::ranges::find(_generations, generation, &Generation::Id);
-    RADRAY_ASSERT(it != _generations.end());
-    return *it;
-}
-
-void SwapChainRetirementVulkan::Acquire(uint64_t generation) noexcept {
-    auto& state = Find(generation);
-    RADRAY_ASSERT(!state.Retired);
-    ++state.PendingAcquires;
-}
-
-void SwapChainRetirementVulkan::CompleteAcquire(uint64_t generation, bool provesSuccessfulPresent) noexcept {
-    auto& state = Find(generation);
-    RADRAY_ASSERT(state.PendingAcquires != 0);
-    --state.PendingAcquires;
-    if (provesSuccessfulPresent) {
-        _completedPresentGeneration = std::max(_completedPresentGeneration, generation);
-    }
-}
-
-void SwapChainRetirementVulkan::QueuePresent(uint64_t generation) noexcept {
-    Find(generation).Presented = true;
-}
-
-void SwapChainRetirementVulkan::Retire(uint64_t generation) noexcept {
-    auto& state = Find(generation);
-    RADRAY_ASSERT(!state.Retired);
-    state.Retired = true;
-}
-
-vector<uint64_t> SwapChainRetirementVulkan::Collect() {
-    vector<uint64_t> ready;
-    std::erase_if(_generations, [&](const Generation& state) {
-        if (!state.Retired || state.PendingAcquires != 0 ||
-            (state.Presented && state.Id >= _completedPresentGeneration)) {
-            return false;
-        }
-        ready.push_back(state.Id);
-        return true;
-    });
-    return ready;
-}
-
-void SwapChainRetirementVulkan::Clear() noexcept {
-    _generations.clear();
-    _completedPresentGeneration = 0;
-}
-
-SwapChainVulkan::SwapChainVulkan(
-    DeviceVulkan* device,
-    QueueVulkan* queue,
-    unique_ptr<SurfaceVulkan> surface,
-    VkSwapchainKHR swapchain,
-    const SwapChainDescriptor& desc) noexcept
-    : _device(device),
-      _queue(queue),
-      _surface(std::move(surface)),
-      _swapchain(swapchain),
-      _nativeSurface(desc.Surface),
-      _retirement(make_unique<SwapChainRetirementVulkan>()),
-      _width(desc.Width),
-      _height(desc.Height),
-      _backBufferCount(desc.BackBufferCount),
-      _reqFormat(desc.Format),
-      _mode(desc.PresentMode) {
-    if (_swapchain != VK_NULL_HANDLE) _generation = _retirement->BeginGeneration();
-}
-
-SwapChainVulkan::~SwapChainVulkan() noexcept {
-    this->DestroyImpl();
-}
-
-bool SwapChainVulkan::IsValid() const noexcept {
-    return _surface != nullptr && _swapchain != VK_NULL_HANDLE && _terminalResult == VK_SUCCESS;
-}
-
-void SwapChainVulkan::Destroy() noexcept {
-    this->DestroyImpl();
-}
-
-Nullable<unique_ptr<SwapChainSyncObjectVulkan>> SwapChainVulkan::AcquireSyncObjectFromPool() noexcept {
-    if (!_recycledSyncObjects.empty()) {
-        auto result = std::move(_recycledSyncObjects.back());
-        _recycledSyncObjects.pop_back();
-        return result;
-    }
-    auto semaphoreOpt = _device->CreateLegacySemaphore(0);
-    if (!semaphoreOpt.HasValue()) {
-        return nullptr;
-    }
-    return make_unique<SwapChainSyncObjectVulkan>(semaphoreOpt.Release());
-}
-
-void SwapChainVulkan::RecycleSyncObject(unique_ptr<SwapChainSyncObjectVulkan> syncObject) noexcept {
-    _recycledSyncObjects.emplace_back(std::move(syncObject));
-}
-
-Nullable<unique_ptr<LegacyFenceVulkan>> SwapChainVulkan::AcquireFenceFromPool() noexcept {
-    if (!_recycledAcquireFences.empty()) {
-        auto fence = std::move(_recycledAcquireFences.back());
-        _recycledAcquireFences.pop_back();
-        return fence;
-    }
-    return _device->CreateLegacyFence(0);
-}
-
-void SwapChainVulkan::RecordFailure(VkResult result) noexcept {
-    _device->MarkDeviceLost(result, "Vulkan swapchain");
-    if (result == VK_ERROR_DEVICE_LOST ||
-        (result == VK_ERROR_SURFACE_LOST_KHR && _terminalResult != VK_ERROR_DEVICE_LOST)) {
-        _terminalResult = result;
-    }
-    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) _requiresRecreate = true;
-}
-
-void SwapChainVulkan::CollectRetired() noexcept {
-    if (_device->IsDeviceLost() || _terminalResult == VK_ERROR_DEVICE_LOST) return;
-    for (auto it = _pendingAcquires.begin(); it != _pendingAcquires.end();) {
-        const VkResult status = _device->_ftb.vkGetFenceStatus(_device->_device, it->Fence->_fence);
-        if (status == VK_NOT_READY) {
-            ++it;
-            continue;
-        }
-        if (status != VK_SUCCESS) {
-            this->RecordFailure(status);
-            if (status != VK_ERROR_DEVICE_LOST) RADRAY_ABORT("vkGetFenceStatus failed: {}", status);
-            return;
-        }
-        _retirement->CompleteAcquire(it->Generation, it->ProvesSuccessfulPresent);
-        if (it->PreviousAcquire) this->RecycleSyncObject(std::move(it->PreviousAcquire));
-        const VkResult reset = _device->_ftb.vkResetFences(_device->_device, 1, &it->Fence->_fence);
-        if (reset != VK_SUCCESS) {
-            this->RecordFailure(reset);
-            if (reset != VK_ERROR_DEVICE_LOST) RADRAY_ABORT("vkResetFences failed: {}", reset);
-            return;
-        }
-        _recycledAcquireFences.push_back(std::move(it->Fence));
-        it = _pendingAcquires.erase(it);
-    }
-    for (const uint64_t generation : _retirement->Collect()) {
-        const auto it = std::ranges::find(_retiredGenerations, generation, &RetiredGeneration::Generation);
-        RADRAY_ASSERT(it != _retiredGenerations.end());
-        it->Frames.clear();
-        _device->DestroyNative(it->Swapchain, _device->_ftb.vkDestroySwapchainKHR);
-        _retiredGenerations.erase(it);
-    }
-}
-
-void SwapChainVulkan::DrainAndClear() noexcept {
-    const bool hasResources = _swapchain != VK_NULL_HANDLE || !_retiredGenerations.empty() || !_pendingAcquires.empty();
-    if (hasResources && !_device->IsDeviceLost() && _terminalResult != VK_ERROR_DEVICE_LOST) {
-        const VkResult idle = _device->WaitPresentationIdle(*_queue);
-        this->RecordFailure(idle);
-        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) RADRAY_ABORT("vkQueueWaitIdle failed: {}", idle);
-        if (_terminalResult != VK_ERROR_DEVICE_LOST) {
-            for (const auto& acquire : _pendingAcquires) {
-                const VkResult wait = _device->_ftb.vkWaitForFences(_device->_device, 1, &acquire.Fence->_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-                this->RecordFailure(wait);
-                if (wait == VK_ERROR_DEVICE_LOST) break;
-                if (wait != VK_SUCCESS) RADRAY_ABORT("vkWaitForFences failed: {}", wait);
-            }
-        }
-    }
-    _outstandingAcquire.Reset();
-    _pendingAcquires.clear();
-    _recycledAcquireFences.clear();
-    _recycledSyncObjects.clear();
-    _frames.clear();
-    for (auto& retired : _retiredGenerations) {
-        retired.Frames.clear();
-        _device->DestroyNative(retired.Swapchain, _device->_ftb.vkDestroySwapchainKHR);
-    }
-    _retiredGenerations.clear();
-    if (_swapchain != VK_NULL_HANDLE) {
-        _device->DestroyNative(_swapchain, _device->_ftb.vkDestroySwapchainKHR);
-        _swapchain = VK_NULL_HANDLE;
-    }
-    _retirement->Clear();
-    _generation = 0;
-    _requiresRecreate = true;
-}
-
-void SwapChainVulkan::DestroyImpl() noexcept {
-    this->DrainAndClear();
-    _surface.reset();
-    _nativeSurface = {};
-}
-
-static SwapChainStatus PresentationStatus(VkResult result) noexcept {
-    switch (result) {
-        case VK_SUCCESS: return SwapChainStatus::Success;
-        case VK_SUBOPTIMAL_KHR: return SwapChainStatus::Suboptimal;
-        case VK_TIMEOUT:
-        case VK_NOT_READY: return SwapChainStatus::RetryLater;
-        case VK_ERROR_OUT_OF_DATE_KHR: return SwapChainStatus::RequireRecreate;
-        case VK_ERROR_SURFACE_LOST_KHR: return SwapChainStatus::SurfaceLost;
-        case VK_ERROR_DEVICE_LOST: return SwapChainStatus::DeviceLost;
-        default: return SwapChainStatus::Error;
-    }
-}
-
-SwapChainAcquireResult SwapChainVulkan::AcquireNext(uint64_t timeoutMs) noexcept {
-    SwapChainAcquireResult result{};
-    if (_device->IsDeviceLost()) {
-        result.NativeStatusCode = VK_ERROR_DEVICE_LOST;
-        result.Status = SwapChainStatus::DeviceLost;
-        return result;
-    }
-    this->CollectRetired();
-    if (_terminalResult != VK_SUCCESS) {
-        result.Status = PresentationStatus(_terminalResult);
-        result.NativeStatusCode = _terminalResult;
-        return result;
-    }
-    if (_swapchain == VK_NULL_HANDLE || _requiresRecreate) {
-        result.Status = SwapChainStatus::RequireRecreate;
-        result.NativeStatusCode = VK_ERROR_OUT_OF_DATE_KHR;
-        return result;
-    }
-
-    auto waitToDrawOpt = this->AcquireSyncObjectFromPool();
-    if (!waitToDrawOpt.HasValue()) {
-        RADRAY_ERR_LOG("vk acquire failed: cannot allocate wait semaphore");
-        if (_device->IsDeviceLost()) {
-            result.Status = SwapChainStatus::DeviceLost;
-            result.NativeStatusCode = VK_ERROR_DEVICE_LOST;
-        }
-        return result;
-    }
-
-    auto waitToDraw = waitToDrawOpt.Release();
-    auto acquireFenceOpt = this->AcquireFenceFromPool();
-    if (!acquireFenceOpt.HasValue()) {
-        this->RecycleSyncObject(std::move(waitToDraw));
-        if (_device->IsDeviceLost()) {
-            result.Status = SwapChainStatus::DeviceLost;
-            result.NativeStatusCode = VK_ERROR_DEVICE_LOST;
-        }
-        return result;
-    }
-    auto acquireFence = acquireFenceOpt.Release();
-
-    uint64_t nanoTimeout;
-    if (timeoutMs == std::numeric_limits<uint64_t>::max()) {
-        nanoTimeout = std::numeric_limits<uint64_t>::max();
-    } else if (timeoutMs > std::numeric_limits<uint64_t>::max() / (1000ull * 1000ull)) {
-        nanoTimeout = std::numeric_limits<uint64_t>::max();
-    } else {
-        nanoTimeout = timeoutMs * 1000ull * 1000ull;
-    }
-    uint32_t imageIndex = std::numeric_limits<uint32_t>::max();
-    auto vr = _device->_ftb.vkAcquireNextImageKHR(
-        _device->_device,
-        _swapchain,
-        nanoTimeout,
-        waitToDraw->_semaphore->_semaphore,
-        acquireFence->_fence,
-        &imageIndex);
-    if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) {
-        Frame& imageFrame = _frames[imageIndex];
-        _retirement->Acquire(_generation);
-        _pendingAcquires.push_back({_generation, std::move(acquireFence), std::move(imageFrame.acquireSyncObject), imageFrame.successfulPresent});
-        imageFrame.successfulPresent = false;
-        imageFrame.acquireSyncObject = std::move(waitToDraw);
-        _outstandingAcquire.imageIndex = imageIndex;
-        _outstandingAcquire.waitToDraw = imageFrame.acquireSyncObject.get();
-        _outstandingAcquire.readyToPresent = imageFrame.readyToPresent.get();
-        ++_outstandingFrameToken;
-        SwapChainFrame frame = MakeFrame(
-            this,
-            _outstandingFrameToken,
-            imageFrame.image.get(),
-            imageIndex,
-            _outstandingAcquire.waitToDraw,
-            _outstandingAcquire.readyToPresent);
-        result.Status = PresentationStatus(vr);
-        result.NativeStatusCode = vr;
-        result.Frame = std::move(frame);
-        return result;
-    }
-    // Failed acquisitions did not submit a signal operation.
-    _recycledAcquireFences.push_back(std::move(acquireFence));
-    this->RecycleSyncObject(std::move(waitToDraw));
-    if (vr == VK_TIMEOUT || vr == VK_NOT_READY) {
-        result.Status = SwapChainStatus::RetryLater;
-        result.NativeStatusCode = vr;
-        return result;
-    }
-    this->RecordFailure(vr);
-    if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
-        result.Status = SwapChainStatus::RequireRecreate;
-        result.NativeStatusCode = vr;
-        RADRAY_WARN_LOG("vkAcquireNextImageKHR failed: {}", vr);
-        return result;
-    }
-
-    result.NativeStatusCode = vr;
-    result.Status = PresentationStatus(vr);
-    RADRAY_ERR_LOG("vkAcquireNextImageKHR failed: {}", vr);
-    return result;
-}
-
-SwapChainPresentResult SwapChainVulkan::Present(SwapChainFrame frame) noexcept {
-    SwapChainPresentResult result{};
-    if (_device->IsDeviceLost()) return DiscardAcquiredFrame(std::move(frame));
-    this->CollectRetired();
-
-    auto* readyToPresentSync = CastVkObject(static_cast<SwapChainSyncObject*>(_outstandingAcquire.readyToPresent));
-    const VkSemaphore waitSem = readyToPresentSync->_semaphore->_semaphore;
-
-    VkPresentInfoKHR presentInfo{};
-    presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    presentInfo.pNext = nullptr;
-    presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &waitSem;
-    presentInfo.swapchainCount = 1;
-    presentInfo.pSwapchains = &_swapchain;
-    presentInfo.pImageIndices = &_outstandingAcquire.imageIndex;
-    presentInfo.pResults = nullptr;
-    auto presentResult = _terminalResult;
-    if (presentResult == VK_SUCCESS) {
-        std::lock_guard lock{_queue->_mutex};
-        presentResult = _device->IsDeviceLost() ? VK_ERROR_DEVICE_LOST : _device->_ftb.vkQueuePresentKHR(_queue->_queue, &presentInfo);
-    }
-    _frames[_outstandingAcquire.imageIndex].successfulPresent = presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR;
-    // OOM does not enqueue the wait. Other non-device-lost failures may have done so.
-    if (presentResult != VK_ERROR_OUT_OF_HOST_MEMORY && presentResult != VK_ERROR_OUT_OF_DEVICE_MEMORY && presentResult != VK_ERROR_DEVICE_LOST) {
-        _retirement->QueuePresent(_generation);
-    }
-    this->RecordFailure(presentResult);
-    _outstandingAcquire.Reset();
-    InvalidateFrame(frame);
-    result.Status = PresentationStatus(presentResult);
-    if (presentResult < 0) RADRAY_WARN_LOG("vkQueuePresentKHR: {}", presentResult);
-    result.NativeStatusCode = presentResult;
-    this->CollectRetired();
-    return result;
-}
-
-SwapChainPresentResult SwapChainVulkan::DiscardAcquiredFrame(SwapChainFrame frame) noexcept {
-    _outstandingAcquire.Reset();
-    InvalidateFrame(frame);
-    if (_device->IsDeviceLost()) return {.NativeStatusCode = VK_ERROR_DEVICE_LOST, .Status = SwapChainStatus::DeviceLost};
-    // The unsubmitted image and its acquire semaphore stay with this generation until retirement.
-    _requiresRecreate = true;
-    return {.NativeStatusCode = VK_SUCCESS, .Status = SwapChainStatus::Success};
-}
-
-bool SwapChainVulkan::Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept {
-    if (width == 0 || height == 0) return false;
-    this->CollectRetired();
-    if (_device->IsDeviceLost() || !_nativeSurface.IsValid()) return false;
-    if (_terminalResult == VK_ERROR_SURFACE_LOST_KHR || !_surface) {
-        DrainAndClear();
-        if (_device->IsDeviceLost()) return false;
-        _surface.reset();
-        _surface = CreatePresentationSurface(*_device, _nativeSurface);
-        if (!_surface) return false;
-        _terminalResult = VK_SUCCESS;
-    }
-    SwapChainDescriptor desc = this->GetDesc();
-    desc.BackBufferCount = _backBufferCount;
-    desc.Width = width;
-    desc.Height = height;
-    desc.Format = format;
-    desc.PresentMode = presentMode;
-    _width = width;
-    _height = height;
-    _reqFormat = format;
-    _mode = presentMode;
-
-    VkExtent2D swapchainSize{};
-    VkFormat rawFormat = VK_FORMAT_UNDEFINED;
-    VkSwapchainKHR oldSwapchain = _swapchain;
-    VkResult createResult;
-    VkImageUsageFlags imageUsage{};
-    VkSwapchainKHR newSwapchain = _CreateVkSwapChain(_device, _surface.get(), desc, oldSwapchain, swapchainSize, rawFormat, imageUsage, createResult);
-    if (newSwapchain == VK_NULL_HANDLE && createResult == VK_NOT_READY) {
-        _requiresRecreate = true;
-        return false;
-    }
-    // Passing oldSwapchain retires it even when native creation fails.
-    if (oldSwapchain != VK_NULL_HANDLE) {
-        _retirement->Retire(_generation);
-        _retiredGenerations.push_back({_generation, oldSwapchain, std::move(_frames)});
-    }
-    _frames.clear();
-    _swapchain = newSwapchain;
-    _generation = 0;
-    if (newSwapchain == VK_NULL_HANDLE) {
-        RADRAY_ERR_LOG("vkCreateSwapchainKHR failed during swapchain recreate");
-        this->RecordFailure(createResult);
-        this->DrainAndClear();
-        return false;
-    }
-
-    if (!_RefreshSwapChainImages(this, swapchainSize, rawFormat, desc.Format, imageUsage)) {
-        this->DrainAndClear();
-        return false;
-    }
-
-    _generation = _retirement->BeginGeneration();
-    _requiresRecreate = false;
-    _width = desc.Width;
-    _height = desc.Height;
-    _reqFormat = desc.Format;
-    _mode = desc.PresentMode;
-    this->CollectRetired();
-    return true;
-}
-
-uint32_t SwapChainVulkan::GetBackBufferCount() const noexcept {
-    return static_cast<uint32_t>(_frames.size());
-}
-
-SwapChainDescriptor SwapChainVulkan::GetDesc() const noexcept {
-    SwapChainDescriptor desc{};
-    desc.PresentQueue = _queue;
-    desc.Surface = _nativeSurface;
-    desc.Width = _width;
-    desc.Height = _height;
-    desc.BackBufferCount = static_cast<uint32_t>(_frames.size());
-    desc.Format = _reqFormat;
-    desc.PresentMode = _mode;
-    return desc;
-}
-
 QueryPoolVulkan::QueryPoolVulkan(
     DeviceVulkan* device,
     VkQueryPool pool,
@@ -5337,18 +4717,6 @@ GpuObjectTags TimelineSemaphoreVulkan::GetTag() const noexcept {
 
 GpuObjectTags SurfaceVulkan::GetTag() const noexcept {
     return GpuObjectTag::UNKNOWN;
-}
-
-bool SwapChainVulkan::OutstandingAcquire::IsValid() const noexcept {
-    return imageIndex != std::numeric_limits<uint32_t>::max() &&
-           waitToDraw != nullptr &&
-           readyToPresent != nullptr;
-}
-
-void SwapChainVulkan::OutstandingAcquire::Reset() noexcept {
-    imageIndex = std::numeric_limits<uint32_t>::max();
-    waitToDraw = nullptr;
-    readyToPresent = nullptr;
 }
 
 GpuObjectTags BufferViewVulkan::GetTag() const noexcept {

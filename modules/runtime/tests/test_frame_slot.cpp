@@ -38,7 +38,7 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
     EXPECT_EQ(used.LinearOverflow.Calls, 1u);
     EXPECT_GE(used.LinearOverflow.Bytes, overflowSize);
     EXPECT_EQ(used.ScratchGrowth.Calls, 0u);
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
 
     auto& next = scheduler->BeginFrame();
     auto& scratch = next.GetScratchMemoryResource();
@@ -53,7 +53,7 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
     EXPECT_EQ(growth.LinearOverflow.Bytes, 0u);
     EXPECT_GT(growth.ScratchGrowth.Calls, 0u);
     EXPECT_GE(growth.ScratchGrowth.Bytes, scratchSize);
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
 
     const auto reset = scheduler->BeginFrame().GetMemoryUsage();
     EXPECT_EQ(reset.ScratchGrowth.Calls, 0u);

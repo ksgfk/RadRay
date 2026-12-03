@@ -30,10 +30,11 @@ Nullable<unique_ptr<FrameScheduler>> FrameScheduler::Create(DeviceContext& devic
 }
 
 FrameScheduler::FrameScheduler(unique_ptr<FramePipeline> pipeline, vector<unique_ptr<FrameSlot>> slots) noexcept
-    : _pipeline(std::move(pipeline)), _slots(std::move(slots)) {}
+    : _pipeline(std::move(pipeline)), _slots(std::move(slots)) { _pipeline->_scheduler = this; }
 
 FrameScheduler::~FrameScheduler() noexcept {
     WaitIdle();
+    _pipeline->_scheduler = nullptr;
 }
 
 uint32_t FrameScheduler::GetSlotCount() const noexcept { return static_cast<uint32_t>(_slots.size()); }
@@ -63,16 +64,39 @@ Nullable<FrameSlot*> FrameScheduler::GetCurrentSlot() noexcept {
     return _slotBegun ? Nullable<FrameSlot*>{_slots[_currentSlotIndex].get()} : nullptr;
 }
 
-bool FrameScheduler::RunFrame() noexcept {
+FrameRunResult FrameScheduler::RunFrame() noexcept {
     if (_running || _transitioning) RADRAY_ABORT("FrameScheduler: reentrant RunFrame");
     RADRAY_PROFILE_SCOPE_N("RadRay.FrameScheduler.RunFrame");
     RADRAY_PROFILE_PLOT("RadRay.FrameScheduler.Slot", static_cast<int64_t>(_currentSlotIndex));
+    auto& device = _slots[_currentSlotIndex]->GetDevice();
+    const auto lost = [this]() noexcept {
+#if RADRAY_IS_DEBUG
+        if (_slotBegun) _slots[_currentSlotIndex]->_inFrameCallback = false;
+#endif
+        return FrameRunResult::DeviceLost;
+    };
+    if (device.IsDeviceLost()) return lost();
+    _transitioning = true;
+    bool needDrain = false;
+    const bool runnable = _pipeline->PreparePresenters(needDrain);
+    _transitioning = false;
+    if (!runnable) return device.IsDeviceLost() ? lost() : FrameRunResult::Skipped;
+    if (needDrain) DrainSubmittedCommands();
+    if (device.IsDeviceLost()) return lost();
+    _transitioning = true;
+    const bool healthy = _pipeline->RecreatePresenters();
+    _transitioning = false;
+    if (!healthy || device.IsDeviceLost()) return lost();
     auto& slot = BeginFrame();
+    if (device.IsDeviceLost()) return lost();
+    _running = true;
+    const auto finishRun = MakeScopeGuard([this]() noexcept { _running = false; });
+    const auto acquire = _pipeline->AcquirePresenters(slot);
+    if (device.IsDeviceLost() || acquire == gpu::SwapChainStatus::DeviceLost) return lost();
+    if (acquire == gpu::SwapChainStatus::RetryLater) return FrameRunResult::Skipped;
 #if RADRAY_IS_DEBUG
     const auto closeRegistration = MakeScopeGuard([&slot]() noexcept { slot._inFrameCallback = false; });
 #endif
-    if (slot.GetDevice().IsDeviceLost()) return false;
-    _running = true;
     const auto passes = _pipeline->GetMeshPassRegistrations();
     for (const auto& pass : passes) slot.GetPassDrawList(pass.Pass).SetSortMode(pass.SortMode);
     _pipeline->Extract(slot);
@@ -81,15 +105,23 @@ bool FrameScheduler::RunFrame() noexcept {
     const bool submitted = !slot.GetDevice().IsDeviceLost() && _pipeline->Submit(slot);
     if (!submitted) {
         if (!slot.GetDevice().IsDeviceLost()) RADRAY_ABORT("FrameScheduler: submission rejected on a healthy device");
-        _running = false;
-        return false;
+        return lost();
     }
     slot._inFlight = true;
     _slotBegun = false;
-    _running = false;
     ++_nextFrameId;
     _currentSlotIndex = (_currentSlotIndex + 1) % GetSlotCount();
-    return true;
+    return _pipeline->PresentSubmitted() && !device.IsDeviceLost() ? FrameRunResult::Submitted : FrameRunResult::DeviceLost;
+}
+
+void FrameScheduler::DrainSubmittedCommands() noexcept {
+    if (_running || _transitioning) RADRAY_ABORT("FrameScheduler: reentrant drain");
+    _transitioning = true;
+    for (auto& slot : _slots) WaitSlot(*slot);
+    const bool abandonCurrentCommands = _slots[_currentSlotIndex]->GetDevice().IsDeviceLost();
+    for (auto& slot : _slots)
+        if (!_slotBegun || slot->GetIndex() != _currentSlotIndex || abandonCurrentCommands) slot->ResetCommandStorage();
+    _transitioning = false;
 }
 
 void FrameScheduler::WaitIdle() noexcept {

@@ -1,4 +1,6 @@
 #include <radray/runtime/gpu_device.h>
+
+#include <algorithm>
 #include <radray/gpu_impl/factory.h>
 #include <radray/runtime/rdg.h>
 
@@ -31,7 +33,7 @@ bool DeviceContext::SupportsIndirect() const noexcept {
 }
 
 Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
-    Environment& environment) noexcept {
+    Environment& environment, [[maybe_unused]] const gpu::NativeSurfaceHandle& compatibleSurface) noexcept {
     const auto backend = environment.GetBackend();
     shared_ptr<gpu::Device> device;
     RADRAY_INFO_LOG("DeviceContext: creating {}", backend);
@@ -63,11 +65,36 @@ Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
         case gpu::GpuBackend::Vulkan: {
             auto* instance = &environment.GetVulkanInstance();
             auto adapter = instance->SelectHighPerformancePhysicalDevice();
+            std::optional<uint32_t> family;
+            if (compatibleSurface.IsValid()) {
+                adapter.reset();
+                auto candidates = instance->GetPhysicalDevices();
+                const auto priority = [](const gpu::VulkanPhysicalDeviceInfo& info) {
+                    int rank{};
+                    switch (info.Type) {
+                        case gpu::PhysicalDeviceType::DiscreteGpu: rank = 4; break;
+                        case gpu::PhysicalDeviceType::IntegratedGpu: rank = 3; break;
+                        case gpu::PhysicalDeviceType::VirtualGpu: rank = 2; break;
+                        case gpu::PhysicalDeviceType::Cpu: rank = 1; break;
+                        default: break;
+                    }
+                    return std::pair{rank, info.DeviceLocalMemoryBytes};
+                };
+                std::ranges::stable_sort(candidates, std::greater<>{}, priority);
+                for (const auto& candidate : candidates) {
+                    if (candidate.ApiVersionMajor < 1 || (candidate.ApiVersionMajor == 1 && candidate.ApiVersionMinor < 2)) continue;
+                    family = gpu::FindVulkanPresentQueueFamily(*instance, candidate.Index, compatibleSurface);
+                    if (family) {
+                        adapter = candidate.Index;
+                        break;
+                    }
+                }
+            }
             if (!adapter) {
                 RADRAY_ERR_LOG("Vulkan: no suitable high-performance physical device");
                 return nullptr;
             }
-            const gpu::VulkanCommandQueueDescriptor queues[]{{gpu::QueueType::Direct, 1}};
+            const gpu::VulkanCommandQueueDescriptor queues[]{{gpu::QueueType::Direct, 1, family}};
             gpu::VulkanDeviceDescriptor desc{};
             desc.PhysicalDeviceIndex = adapter;
             desc.Queues = queues;

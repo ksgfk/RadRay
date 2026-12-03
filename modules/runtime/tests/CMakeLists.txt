@@ -14,6 +14,7 @@ add_executable(test_radray_runtime
     test_frame_slot.cpp
     test_transient_parameter_pool.cpp
     test_frame_scheduler.cpp
+    test_surface_presenter.cpp
     test_geometry_buffer_pool.cpp
     test_mapped_buffer_pools.cpp
     test_rdg_upload_gpu.cpp

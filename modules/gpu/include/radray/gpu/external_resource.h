@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <variant>
 #include <limits>
 
@@ -166,13 +167,12 @@ struct ExternalFenceExport {
     OwnedExternalHandle Handle;
 };
 
-/// Destroy this extension before its device. Resources may outlive the extension.
 /// Import borrows the handle on both success and failure and never submits or waits.
 /// Caller guarantees valid descriptors, matching metadata and live objects from this device.
 /// Export requires a CreateExportable object. These preconditions are not validated.
-class ExternalResourceExtension {
+class ExternalResourceExtension : public DeviceExtension {
 public:
-    virtual ~ExternalResourceExtension() noexcept = default;
+    static constexpr std::string_view ExtensionName() noexcept { return "radray.gpu.external_resource"; }
     /// Returns an identity or its unavailability reason; queries never log an error.
     virtual ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept = 0;
     virtual ExternalSupport QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external = {}) const noexcept = 0;
@@ -187,6 +187,9 @@ public:
     virtual ExternalResult<unique_ptr<Buffer>> ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept = 0;
     virtual ExternalResult<unique_ptr<Texture>> ImportTexture(BorrowedExternalHandle handle, const ExternalTextureInfo& info) noexcept = 0;
     virtual ExternalResult<unique_ptr<Fence>> ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept = 0;
+
+protected:
+    ~ExternalResourceExtension() noexcept override = default;
 };
 
 }  // namespace radray::gpu

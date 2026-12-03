@@ -97,8 +97,8 @@ struct RDGImportSync {
     bool Texture;
     uint32_t Index;
     std::optional<RDGFenceSync> Wait{}, Signal{};
-    Nullable<const gpu::SwapChainFrame*> Frame{nullptr};
-    Nullable<gpu::SwapChainSyncObject*> Acquire{nullptr}, Present{nullptr};
+    std::optional<uint32_t> BackBufferImport{};
+    Nullable<gpu::VulkanBinarySemaphore*> Acquire{nullptr}, Present{nullptr};
     gpu::PipelineStages FirstStages{};
 };
 
@@ -157,6 +157,7 @@ struct RDGData {
     std::pmr::unordered_map<gpu::Texture*, uint32_t> TextureImports{&MemoryResource};
     std::pmr::unordered_map<gpu::Buffer*, uint32_t> BufferImports{&MemoryResource};
     std::pmr::vector<RDGImportSync> ImportSync{&MemoryResource};
+    std::pmr::vector<RDGBackBufferImportDescriptor> BackBufferImports{&MemoryResource};
     std::pmr::vector<gpu::FenceWaitDescriptor> Waits{&MemoryResource};
     std::pmr::vector<gpu::FenceSignalDescriptor> Signals{&MemoryResource};
     std::pmr::vector<RDGPass> Passes{&MemoryResource};
@@ -222,8 +223,8 @@ struct RDGExecution {
     std::pmr::vector<unique_ptr<gpu::TextureView>> ViewOwners{&Data.MemoryResource};
     std::pmr::vector<RDGBufferSlice> Slices{&Data.MemoryResource};
     std::pmr::vector<RDGPreparedUpload> PreparedUploads{&Data.MemoryResource};
-    std::pmr::vector<gpu::SwapChainWaitDescriptor> AcquireWaits{&Data.MemoryResource};
-    std::pmr::vector<gpu::SwapChainSyncObject*> PresentSignals{&Data.MemoryResource};
+    std::pmr::vector<gpu::VulkanBinarySemaphoreWaitDescriptor> AcquireWaits{&Data.MemoryResource};
+    std::pmr::vector<gpu::VulkanBinarySemaphore*> PresentSignals{&Data.MemoryResource};
 };
 
 }  // namespace detail
@@ -551,10 +552,15 @@ Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextu
     for (const auto& entry : execution.Views) {
         if (entry.Texture == handle && SameDescriptor(entry.Descriptor, descriptor)) return entry.View;
     }
-    if (!create) return nullptr;
     const auto& resource = execution.Data.Textures[handle.Index];
+    const auto imported = resource.Sync ? execution.Data.ImportSync[*resource.Sync].BackBufferImport : std::nullopt;
+    const auto* back = imported ? &execution.Data.BackBufferImports[*imported] : nullptr;
     Nullable<gpu::TextureView*> view;
-    if (resource.Persistent) {
+    if (back && back->ResolveCachedView) {
+        view = back->ResolveCachedView(back->ViewCacheContext, descriptor);
+    } else if (!create) {
+        return nullptr;
+    } else if (resource.Persistent) {
         view = resource.Persistent->GetOrCreateView(execution.Slot.GetDevice(), {dim, descriptor.Format, *normalized, usage});
     } else if (resource.Imported) {
         auto owner = execution.Slot.GetDevice().CreateTextureView(descriptor);
@@ -1420,7 +1426,7 @@ RDGTextureHandle RDGBuilder::ImportTexture(const RDGTextureImportDescriptor& des
     }
     auto& resource = _data.Textures[index];
     if (!inserted) {
-        if (resource.Sync && _data.ImportSync[*resource.Sync].Frame) Fail(_data, "back buffer also imported as an ordinary texture");
+        if (resource.Sync && _data.ImportSync[*resource.Sync].BackBufferImport) Fail(_data, "back buffer also imported as an ordinary texture");
         if (resource.InitialState != desc.InitialState || (resource.FinalState && desc.FinalState && resource.FinalState != desc.FinalState) || resource.Ownership != desc.Ownership)
             Fail(_data, "inconsistent duplicate texture import");
         if (desc.FinalState) resource.FinalState = desc.FinalState;
@@ -1455,27 +1461,27 @@ RDGBufferHandle RDGBuilder::ImportBuffer(const RDGBufferImportDescriptor& desc) 
     return {index};
 }
 
-RDGTextureHandle RDGBuilder::ImportBackBuffer(const gpu::SwapChainFrame& frame, gpu::TextureState initialState) {
+RDGTextureHandle RDGBuilder::ImportBackBuffer(const RDGBackBufferImportDescriptor& desc) {
     RequireOpen(_data);
-    if (!frame.IsValid() || !frame.GetBackBuffer()) {
-        Fail(_data, "invalid acquired swapchain frame");
+    if (!desc.Target || static_cast<bool>(desc.VulkanAcquireSemaphore) != static_cast<bool>(desc.VulkanReleaseSemaphore) ||
+        (desc.AcquiredFrameId && (!desc.ViewCacheContext || !desc.ResolveCachedView))) {
+        Fail(_data, "incomplete back buffer import");
         return {};
     }
-    if (const auto found = _data.TextureImports.find(frame.GetBackBuffer()); found != _data.TextureImports.end()) {
+    if (const auto found = _data.TextureImports.find(desc.Target); found != _data.TextureImports.end()) {
         const auto& resource = _data.Textures[found->second];
-        if (!resource.Sync || !_data.ImportSync[*resource.Sync].Frame) {
+        if (!resource.Sync || !_data.ImportSync[*resource.Sync].BackBufferImport) {
             Fail(_data, "ordinary texture also imported as a back buffer");
-        } else {
-            const auto& sync = _data.ImportSync[*resource.Sync];
-            if (sync.Frame.Get() != &frame || resource.InitialState != initialState || sync.Acquire.Get() != frame.GetWaitToDraw() || sync.Present.Get() != frame.GetReadyToPresent())
-                Fail(_data, "inconsistent duplicate back buffer import");
+        } else if (_data.BackBufferImports[*_data.ImportSync[*resource.Sync].BackBufferImport] != desc) {
+            Fail(_data, "inconsistent duplicate back buffer import");
         }
         return {found->second};
     }
-    const auto handle = ImportTexture(frame.GetBackBuffer(), initialState, gpu::TextureState::Present);
+    const auto handle = ImportTexture(desc.Target, desc.InitialState, gpu::TextureState::Present);
     auto& resource = _data.Textures[handle.Index];
     resource.Sync = static_cast<uint32_t>(_data.ImportSync.size());
-    _data.ImportSync.push_back({.Texture = true, .Index = handle.Index, .Frame = &frame, .Acquire = frame.GetWaitToDraw(), .Present = frame.GetReadyToPresent()});
+    _data.ImportSync.push_back({.Texture = true, .Index = handle.Index, .BackBufferImport = static_cast<uint32_t>(_data.BackBufferImports.size()), .Acquire = desc.VulkanAcquireSemaphore, .Present = desc.VulkanReleaseSemaphore});
+    _data.BackBufferImports.push_back(desc);
     MarkOutput(handle);
     return handle;
 }
@@ -1847,7 +1853,7 @@ namespace {
 bool ValidateImportSync(RDGData& data) {
     if (data.ImportSync.empty()) return true;
     std::pmr::vector<gpu::FenceSignalDescriptor> signals{data.Signals, &data.ScratchResource};
-    std::pmr::set<gpu::SwapChainSyncObject*> binary{&data.ScratchResource};
+    std::pmr::set<gpu::VulkanBinarySemaphore*> binary{&data.ScratchResource};
     for (const auto& sync : data.ImportSync) {
         if (sync.Wait && !sync.Wait->Target) Fail(data, "missing resource wait fence");
         if (sync.Signal && !MergeSignal(signals, sync.Signal->Target, sync.Signal->Value)) Fail(data, "invalid or conflicting resource fence signal");
@@ -2328,12 +2334,12 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
     return true;
 }
 
-RDGSubmitPlan::RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared)
+RDGSubmitPlan::RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared, std::span<const RDGBackBufferImportDescriptor> imports)
     : _queueType(slot.GetQueue().GetQueueType()),
       _commands(prepared.CmdBuffers.begin(), prepared.CmdBuffers.end(), &slot.GetMemoryResource()),
       _waits(prepared.WaitFences.begin(), prepared.WaitFences.end(), &slot.GetMemoryResource()),
       _signals(prepared.SignalFences.begin(), prepared.SignalFences.end(), &slot.GetMemoryResource()),
-      _acquire(prepared.WaitToExecute), _present(prepared.ReadyToPresent) {}
+      _acquire(prepared.VulkanWaitSemaphores), _present(prepared.VulkanSignalSemaphores), _imports(imports) {}
 
 void RDGSubmitPlan::AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages) {
     if (!fence || !gpu::AreWaitStagesSupported(_queueType, dstStages)) RADRAY_ABORT("RDG: invalid submit-time wait");
@@ -2344,14 +2350,15 @@ void RDGSubmitPlan::AddSignalFence(gpu::Fence* fence, uint64_t value) {
     if (!MergeSignal(_signals, fence, value)) RADRAY_ABORT("RDG: invalid or conflicting submit-time signal");
 }
 
+std::span<const RDGBackBufferImportDescriptor> RDGSubmitPlan::GetBackBufferImports() const noexcept { return _imports; }
+
 gpu::CommandQueueSubmitDescriptor RDGSubmitPlan::Build() const noexcept {
-    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals, .WaitToExecute = _acquire, .ReadyToPresent = _present};
+    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals, .VulkanWaitSemaphores = _acquire, .VulkanSignalSemaphores = _present};
 }
 
 RDGSubmitPlan CompiledRDG::CreateSubmitPlan(std::span<gpu::CommandBuffer* const> cmdBuffers) const {
     if (!_recorded || _committed) RADRAY_ABORT("RDG: create the submit plan after Record and before commit");
-    return RDGSubmitPlan{_execution->Slot, {.CmdBuffers = cmdBuffers, .WaitFences = _data.Waits, .SignalFences = _data.Signals,
-                                            .WaitToExecute = _execution->AcquireWaits, .ReadyToPresent = _execution->PresentSignals}};
+    return RDGSubmitPlan{_execution->Slot, {.CmdBuffers = cmdBuffers, .WaitFences = _data.Waits, .SignalFences = _data.Signals, .VulkanWaitSemaphores = _execution->AcquireWaits, .VulkanSignalSemaphores = _execution->PresentSignals}, _data.BackBufferImports};
 }
 
 void CompiledRDG::CommitSubmittedStates() noexcept {

@@ -78,8 +78,8 @@ protected:
         if (!_source) return;
         _destination = OpenDevice(GetParam().Destination).Get();
         if (!_destination) return;
-        _exporter = _source->CreateExternalResourceExtension().Release();
-        _importer = _destination->CreateExternalResourceExtension().Release();
+        _exporter = _source->GetExtension<ExternalResourceExtension>();
+        _importer = _destination->GetExtension<ExternalResourceExtension>();
         if (!_exporter || !_importer) GTEST_SKIP() << "external resource extension is unavailable";
         const auto sourceIdentity = _exporter->GetDeviceIdentity();
         const auto destinationIdentity = _importer->GetDeviceIdentity();
@@ -87,12 +87,6 @@ protected:
             if (const auto* error = std::get_if<ExternalError>(identity)) GTEST_SKIP() << error->Message;
         if (std::get<ExternalDeviceIdentity>(sourceIdentity) != std::get<ExternalDeviceIdentity>(destinationIdentity))
             GTEST_SKIP() << "devices are on different adapters";
-    }
-
-    void TearDown() override {
-        _importer.reset();
-        _exporter.reset();
-        GpuTest::TearDown();
     }
 
     // Skips when either side reports the route as unsupported.
@@ -105,8 +99,8 @@ protected:
 
     Device* _source{nullptr};
     Device* _destination{nullptr};
-    unique_ptr<ExternalResourceExtension> _exporter;
-    unique_ptr<ExternalResourceExtension> _importer;
+    Nullable<ExternalResourceExtension*> _exporter;
+    Nullable<ExternalResourceExtension*> _importer;
 };
 
 ResourceBarrierDescriptor BufferBarrier(Buffer& buffer, BufferStates before, BufferStates after,
@@ -203,11 +197,16 @@ TEST_P(ExternalResourceTest, BufferRoundTrip) {
     auto imported = Take(_importer->ImportBuffer(handle->Handle.Borrow(), handle->Info));
     ASSERT_TRUE(imported);
     handle.reset();
-    _exporter.reset();
-    _importer.reset();
 
+    _destination->Destroy();
+    ASSERT_TRUE(_destination->IsValid());
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_EQ(_destination->GetExtension<ExternalResourceExtension>().Get(), _importer.Get());
     EXPECT_EQ(BufferTurn(*_destination, *imported, true, backward), forward);
     EXPECT_EQ(BufferTurn(*_source, *exported, true, {}), backward);
+    imported.reset();
+    _destination->Destroy();
+    EXPECT_FALSE(_destination->IsValid());
 }
 
 TEST_P(ExternalResourceTest, TextureRoundTrip) {
@@ -234,7 +233,7 @@ using OpaqueFdTest = test::GpuTest;
 TEST_F(OpaqueFdTest, UnsupportedOpaqueFdFenceReturnsAnError) {
     auto* device = OpenDevice(GpuBackend::Vulkan).Get();
     if (!device) return;
-    auto extension = device->CreateExternalResourceExtension().Release();
+    auto extension = device->GetExtension<ExternalResourceExtension>();
     ASSERT_TRUE(extension);
     const auto support = extension->QueryFenceSupport(ExternalFenceHandleType::OpaqueFd);
     ASSERT_TRUE(QuerySucceeded(support));

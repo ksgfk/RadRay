@@ -3,6 +3,7 @@
 // GPU 契约与所有权见 docs/architecture/render-rhi.md。
 
 #include <cstddef>
+#include <concepts>
 #include <type_traits>
 #include <array>
 #include <cstdint>
@@ -442,26 +443,10 @@ enum class MemoryArchitecture : uint8_t {
     CacheCoherentUMA,
 };
 
-enum class PresentMode : int32_t {
-    FIFO,
-    Mailbox,
-    Immediate
-};
-
 enum class FenceStatus : uint8_t {
     Completed,
     NotReady,
     Timeout,
-    DeviceLost
-};
-
-enum class SwapChainStatus : int32_t {
-    Error,
-    Success,
-    RetryLater,
-    RequireRecreate,
-    Suboptimal,
-    SurfaceLost,
     DeviceLost
 };
 
@@ -533,15 +518,6 @@ enum class ExternalOwnershipTransfer : uint32_t {
     Release
 };
 
-enum class NativeSurfaceType : int32_t {
-    Unknown,
-    Win32,
-    Metal,
-    Xcb,
-    Xlib,
-    Wayland
-};
-
 enum class GpuObjectTag : uint32_t {
     UNKNOWN = 0x0,
     Device = 0x1,
@@ -571,7 +547,8 @@ enum class GpuObjectTag : uint32_t {
     Framebuffer = RenderPass << 1,
     VkInstance = Framebuffer << 1,
     DXGIFactory = VkInstance << 1,
-    PipelineCache = DXGIFactory << 1
+    PipelineCache = DXGIFactory << 1,
+    VulkanBinarySemaphore = PipelineCache << 1
 };
 
 }  // namespace radray::gpu
@@ -637,15 +614,13 @@ namespace radray::gpu {
 
 class DXGIDiagnosticContext;
 class Device;
-class ExternalResourceExtension;
 class CommandQueue;
 class CommandBuffer;
 class CommandAllocator;
 class GraphicsCommandEncoder;
 class ComputeCommandEncoder;
 class Fence;
-class SwapChain;
-class SwapChainSyncObject;
+class VulkanBinarySemaphore;
 class Resource;
 class Buffer;
 class Texture;
@@ -750,6 +725,7 @@ struct D3D12DeviceDescriptor {
 struct VulkanCommandQueueDescriptor {
     QueueType Type{QueueType::Direct};
     uint32_t Count{0};
+    std::optional<uint32_t> QueueFamilyIndex{};
 };
 
 struct QueryPoolDescriptor {
@@ -863,8 +839,8 @@ struct FenceSignalDescriptor {
     uint64_t Value{0};
 };
 
-struct SwapChainWaitDescriptor {
-    SwapChainSyncObject* Target{nullptr};
+struct VulkanBinarySemaphoreWaitDescriptor {
+    VulkanBinarySemaphore* Target{nullptr};
     PipelineStages DstStages{PipelineStage::AllCommands};
 };
 
@@ -872,8 +848,8 @@ struct CommandQueueSubmitDescriptor {
     std::span<CommandBuffer* const> CmdBuffers{};
     std::span<const FenceWaitDescriptor> WaitFences{};
     std::span<const FenceSignalDescriptor> SignalFences{};
-    std::span<const SwapChainWaitDescriptor> WaitToExecute{};
-    std::span<SwapChainSyncObject* const> ReadyToPresent{};
+    std::span<const VulkanBinarySemaphoreWaitDescriptor> VulkanWaitSemaphores{};
+    std::span<VulkanBinarySemaphore* const> VulkanSignalSemaphores{};
 };
 
 struct BufferRange {
@@ -1417,56 +1393,6 @@ struct AttachmentResolveSupport {
     bool IndependentResolve{false}, IndependentResolveNone{false};
 };
 
-// The acquire result stores the complete frame type.
-class SwapChainFrame {
-public:
-    SwapChainFrame() noexcept = default;
-    ~SwapChainFrame() noexcept = default;
-
-    SwapChainFrame(const SwapChainFrame&) = delete;
-    SwapChainFrame& operator=(const SwapChainFrame&) = delete;
-
-    SwapChainFrame(SwapChainFrame&& other) noexcept;
-    SwapChainFrame& operator=(SwapChainFrame&& other) noexcept;
-
-    Texture* GetBackBuffer() const noexcept;
-    uint32_t GetBackBufferIndex() const noexcept;
-    SwapChainSyncObject* GetWaitToDraw() const noexcept;
-    SwapChainSyncObject* GetReadyToPresent() const noexcept;
-    bool IsValid() const noexcept;
-    bool IsFrom(const SwapChain* owner) const noexcept;
-
-    friend constexpr void swap(SwapChainFrame& a, SwapChainFrame& b) noexcept {
-        std::swap(a._owner, b._owner);
-        std::swap(a._token, b._token);
-        std::swap(a._backBuffer, b._backBuffer);
-        std::swap(a._backBufferIndex, b._backBufferIndex);
-        std::swap(a._waitToDraw, b._waitToDraw);
-        std::swap(a._readyToPresent, b._readyToPresent);
-    }
-
-private:
-    SwapChain* _owner{nullptr};
-    uint64_t _token{0};
-    Texture* _backBuffer{nullptr};
-    uint32_t _backBufferIndex{std::numeric_limits<uint32_t>::max()};
-    SwapChainSyncObject* _waitToDraw{nullptr};
-    SwapChainSyncObject* _readyToPresent{nullptr};
-
-    friend class SwapChain;
-};
-
-struct SwapChainAcquireResult {
-    SwapChainStatus Status{SwapChainStatus::Error};
-    int64_t NativeStatusCode{0};
-    std::optional<SwapChainFrame> Frame{};
-};
-
-struct SwapChainPresentResult {
-    int64_t NativeStatusCode{0};
-    SwapChainStatus Status{SwapChainStatus::Error};
-};
-
 // Classes
 
 class VulkanDeviceDescriptor {
@@ -1476,27 +1402,6 @@ public:
 };
 
 using DeviceDescriptor = std::variant<D3D12DeviceDescriptor, VulkanDeviceDescriptor>;
-
-struct NativeSurfaceHandle {
-    NativeSurfaceType Type{NativeSurfaceType::Unknown};
-    const void* Display{nullptr};
-    const void* Handle{nullptr};
-
-    bool IsValid() const noexcept;
-    friend bool operator==(const NativeSurfaceHandle&, const NativeSurfaceHandle&) noexcept = default;
-};
-
-class SwapChainDescriptor {
-public:
-    CommandQueue* PresentQueue{nullptr};
-    // The underlying native objects must outlive the swapchain.
-    NativeSurfaceHandle Surface{};
-    uint32_t Width{0};
-    uint32_t Height{0};
-    uint32_t BackBufferCount{0};
-    TextureFormat Format{TextureFormat::UNKNOWN};
-    gpu::PresentMode PresentMode{gpu::PresentMode::FIFO};
-};
 
 class GpuObject {
 public:
@@ -1538,6 +1443,14 @@ protected:
     DXGIDiagnosticContext() noexcept = default;
 };
 
+class DeviceExtension {
+protected:
+    DeviceExtension() noexcept = default;
+    virtual ~DeviceExtension() noexcept = default;
+    DeviceExtension(const DeviceExtension&) = delete;
+    DeviceExtension& operator=(const DeviceExtension&) = delete;
+};
+
 class Device : public enable_shared_from_this<Device>, public GpuObject {
 public:
     virtual ~Device() noexcept = default;
@@ -1545,10 +1458,15 @@ public:
     GpuObjectTags GetTag() const noexcept final;
 
     virtual bool IsDeviceLost() const noexcept = 0;
+
     virtual GpuBackend GetBackend() noexcept = 0;
 
-    // Each extension is caller-owned and must be released before this device. Null on unsupported platforms.
-    virtual Nullable<unique_ptr<ExternalResourceExtension>> CreateExternalResourceExtension() noexcept = 0;
+    virtual Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept = 0;
+
+    template <std::derived_from<DeviceExtension> T>
+    [[nodiscard]] Nullable<T*> GetExtension() noexcept {
+        return dynamic_cast<T*>(QueryExtension(T::ExtensionName()).Get());
+    }
 
     virtual const GpuDeviceCapabilities& GetCapabilities() const noexcept = 0;
 
@@ -1568,8 +1486,7 @@ public:
 
     virtual Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept = 0;
 
-    /// The native surface must satisfy the presentation preconditions of SwapChain.
-    virtual Nullable<unique_ptr<SwapChain>> CreateSwapChain(const SwapChainDescriptor& desc) noexcept = 0;
+    virtual Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept = 0;
 
     virtual Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept = 0;
 
@@ -1770,55 +1687,10 @@ public:
     virtual void Wait(uint64_t value) noexcept = 0;
 };
 
-class SwapChainSyncObject : public GpuObject {
+class VulkanBinarySemaphore : public GpuObject, public IDebugName {
 public:
-    virtual ~SwapChainSyncObject() noexcept = default;
-
+    ~VulkanBinarySemaphore() noexcept override = default;
     GpuObjectTags GetTag() const noexcept final;
-};
-
-/// Serialize frame operations and recreation on each swapchain. CreateSwapChain and Recreate require nonzero
-/// dimensions and return null or false, respectively, if the surface is temporarily unavailable.
-/// Keep the native window and display handles alive. Before destroying the surface, stop acquiring frames,
-/// finish the outstanding frame, drain the queues and destroy the swapchain. Wayland requires the initial
-/// configure before the first present.
-class SwapChain : public GpuObject {
-public:
-    virtual ~SwapChain() noexcept = default;
-
-    GpuObjectTags GetTag() const noexcept final;
-
-    /// If a frame is returned, submit its work and present it even if window visibility or size changes.
-    virtual SwapChainAcquireResult AcquireNext(uint64_t timeoutMs = std::numeric_limits<uint64_t>::max()) noexcept = 0;
-
-    /// Takes ownership on entry. Every returned status consumes the frame; validation failure aborts.
-    virtual SwapChainPresentResult Present(SwapChainFrame frame) noexcept = 0;
-
-    /// Consumes the token after device loss or when abandoning a frame before submission.
-    /// Drop commands recorded for an abandoned frame, then recreate or close the chain before acquiring again.
-    virtual SwapChainPresentResult DiscardAcquiredFrame(SwapChainFrame frame) noexcept = 0;
-
-    /// Caller must finish the acquired frame, complete all GPU uses of old backbuffers,
-    /// and release their views/command references. A backend may invalidate old handles even on failure.
-    virtual bool Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept = 0;
-
-    virtual uint32_t GetBackBufferCount() const noexcept = 0;
-
-    /// Reports the actual backbuffer dimensions after successful creation or recreation.
-    virtual SwapChainDescriptor GetDesc() const noexcept = 0;
-
-protected:
-    static SwapChainFrame MakeFrame(
-        SwapChain* owner,
-        uint64_t token,
-        Texture* backBuffer,
-        uint32_t backBufferIndex,
-        SwapChainSyncObject* waitToDraw,
-        SwapChainSyncObject* readyToPresent) noexcept;
-
-    static bool ValidateFrame(const SwapChainFrame& frame, const SwapChain* expectedOwner, uint64_t expectedToken) noexcept;
-
-    static void InvalidateFrame(SwapChainFrame& frame) noexcept;
 };
 
 class Resource : public GpuObject, public IDebugName {
@@ -2011,10 +1883,7 @@ std::string_view format_as(ResolveMode v) noexcept;
 std::string_view format_as(TextureState v) noexcept;
 std::string_view format_as(TextureViewUsage v) noexcept;
 std::string_view format_as(GpuObjectTag v) noexcept;
-std::string_view format_as(PresentMode v) noexcept;
-std::string_view format_as(NativeSurfaceType v) noexcept;
 std::string_view format_as(FenceStatus v) noexcept;
-std::string_view format_as(SwapChainStatus v) noexcept;
 
 // Constant expressions
 

@@ -1027,14 +1027,6 @@ VkSamplerAddressMode MapType(AddressMode v) noexcept {
     Unreachable();
 }
 
-VkPresentModeKHR MapType(PresentMode v) noexcept {
-    switch (v) {
-        case PresentMode::FIFO: return VK_PRESENT_MODE_FIFO_KHR;
-        case PresentMode::Mailbox: return VK_PRESENT_MODE_MAILBOX_KHR;
-        case PresentMode::Immediate: return VK_PRESENT_MODE_IMMEDIATE_KHR;
-    }
-    Unreachable();
-}
 
 }  // namespace radray::gpu::vulkan
 

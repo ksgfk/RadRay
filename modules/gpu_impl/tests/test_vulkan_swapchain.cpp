@@ -1,22 +1,43 @@
 #include "gpu_test_fixture.h"
 
+#include <algorithm>
+
 #include <radray/platform.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu_impl/factory.h>
+#include <radray/scope_guard.h>
 
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include "../src/vk/swap_chain_vulkan.h"
 #if defined(RADRAY_PLATFORM_WINDOWS)
+#include "../src/rhi_validation.h"
 #include <radray/platform/win32_headers.h>
 #endif
 
 namespace radray::gpu {
 namespace {
 
-using vulkan::SwapChainRetirementVulkan;
+TEST(VulkanSwapChainFormat, SemanticFormatsRequireTheMatchingChannelOrderAndColorSpace) {
+    const VkSurfaceFormatKHR supported[]{
+        {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
+    EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_8BIT, supported), TextureFormat::BGRA8_UNORM);
+    EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_8BIT_SRGB, supported), TextureFormat::BGRA8_UNORM_SRGB);
+    EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_10BIT, supported), TextureFormat::RGB10A2_UNORM);
+    EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT2020_G2084_10BIT, supported), TextureFormat::RGB10A2_UNORM);
+    EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G10_16BIT, supported), TextureFormat::RGBA16_FLOAT);
+    const VkSurfaceFormatKHR reversed[]{{VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    EXPECT_FALSE(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_10BIT, reversed));
+}
 
 TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
     struct Probe {
         bool LoseCounter{};
-        int QueueIdles{}, Idles{}, Signals{}, Semaphores{}, Swapchains{}, Devices{};
+        int QueueIdles{}, Idles{}, Signals{}, Semaphores{}, Devices{};
         int CounterReads{}, Waits{};
     };
     enum class LossAt { Submit, Drain, Counter };
@@ -54,11 +75,6 @@ TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
                 EXPECT_EQ(trace.Idles, 1);
                 ++trace.Semaphores;
             };
-            device._ftb.vkDestroySwapchainKHR = +[](VkDevice d, VkSwapchainKHR, const VkAllocationCallbacks*) {
-                auto& trace = *reinterpret_cast<Probe*>(d);
-                EXPECT_EQ(trace.Idles, 1);
-                ++trace.Swapchains;
-            };
             device._ftb.vkDestroyDevice = +[](VkDevice d, const VkAllocationCallbacks*) {
                 auto& trace = *reinterpret_cast<Probe*>(d);
                 EXPECT_EQ(trace.Idles, 1);
@@ -66,7 +82,6 @@ TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
             };
             vulkan::QueueVulkan queue{&device, reinterpret_cast<VkQueue>(&probe), {}, QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0};
             vulkan::FenceVulkan fence{&device, make_unique<vulkan::TimelineSemaphoreVulkan>(&device, reinterpret_cast<VkSemaphore>(&probe))};
-            vulkan::SwapChainVulkan chain{&device, &queue, nullptr, reinterpret_cast<VkSwapchainKHR>(&probe), {}};
             EXPECT_EQ(fence.WaitForStatus(7, 0), FenceStatus::Completed);
             EXPECT_EQ(probe.CounterReads, 1);
             EXPECT_EQ(fence.WaitForStatus(8, 0), FenceStatus::NotReady);
@@ -76,7 +91,10 @@ TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
                 EXPECT_FALSE(device.IsDeviceLost());
                 EXPECT_EQ(fence.WaitForStatus(7, 0), FenceStatus::DeviceLost);
             } else if (lossAt == LossAt::Drain) {
-                chain.Destroy();
+                const auto result = device.WaitPresentationIdle(queue);
+                EXPECT_EQ(result, VK_ERROR_DEVICE_LOST);
+                EXPECT_TRUE(device.MarkDeviceLost(result, "presentation queue idle"));
+                device.EnsureLostDeviceDrained();
             } else {
                 FenceSignalDescriptor signal[]{{&fence, 8}};
                 EXPECT_FALSE(queue.Submit({.SignalFences = signal}));
@@ -97,313 +115,298 @@ TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
         }
         EXPECT_EQ(probe.Signals, lossAt == LossAt::Submit ? 1 : 0);
         EXPECT_EQ(probe.Semaphores, 1);
-        EXPECT_EQ(probe.Swapchains, 1);
         EXPECT_EQ(probe.Devices, 1);
     }
 }
 
-TEST(VulkanSwapChainRetirement, DestructionWaitsOnlyForPresentationQueueAndPendingAcquires) {
-    struct Probe { int QueueIdles{}, FenceWaits{}; };
-    for (const size_t queueCount : {1u, 2u}) {
-        Probe probes[2]{};
-        vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
-        vulkan::DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(probes)};
-        device._ftb.vkDeviceWaitIdle = +[](VkDevice) { ADD_FAILURE() << "unexpected device idle"; return VK_SUCCESS; };
-        device._ftb.vkQueueWaitIdle = +[](VkQueue q) {
-            ++reinterpret_cast<Probe*>(q)->QueueIdles;
-            return VK_SUCCESS;
-        };
-        device._ftb.vkWaitForFences = +[](VkDevice d, uint32_t n, const VkFence*, VkBool32, uint64_t) {
-            auto& probe = *reinterpret_cast<Probe*>(d);
-            EXPECT_EQ(probe.QueueIdles, 1);
-            probe.FenceWaits += n;
-            return VK_SUCCESS;
-        };
-        device._ftb.vkDestroyFence = +[](VkDevice d, VkFence, const VkAllocationCallbacks*) {
-            EXPECT_EQ(reinterpret_cast<Probe*>(d)->FenceWaits, 1);
-        };
-        device._ftb.vkDestroySwapchainKHR = +[](VkDevice d, VkSwapchainKHR, const VkAllocationCallbacks*) {
-            EXPECT_EQ(reinterpret_cast<Probe*>(d)->FenceWaits, 1);
-        };
-        device._ftb.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
-        auto& queues = device._queues[static_cast<size_t>(QueueType::Direct)];
-        for (size_t index = 0; index < queueCount; ++index)
-            queues.push_back(make_unique<vulkan::QueueVulkan>(&device, reinterpret_cast<VkQueue>(&probes[index]), vulkan::QueueIndexInFamily{},
-                QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, VkExtent3D{1, 1, 1}, 0));
-        vulkan::SwapChainVulkan chain{&device, queues.front().get(), nullptr, reinterpret_cast<VkSwapchainKHR>(probes), {}};
-        chain._pendingAcquires.push_back({1, make_unique<vulkan::LegacyFenceVulkan>(&device, reinterpret_cast<VkFence>(probes)), nullptr, false});
-        chain.Destroy();
-        EXPECT_EQ(probes[0].QueueIdles, 1);
-        EXPECT_EQ(probes[1].QueueIdles, 0);
-        EXPECT_EQ(probes[0].FenceWaits, 1);
-    }
-}
-
-TEST(VulkanSwapChainRetirement, RetiredGenerationWaitsForSuccessorPresentAndOwnAcquires) {
-    SwapChainRetirementVulkan tracker;
-    const auto old = tracker.BeginGeneration();
-    tracker.Acquire(old);
-    tracker.QueuePresent(old);
-    tracker.Retire(old);
-    const auto next = tracker.BeginGeneration();
-    tracker.Acquire(next);
-    EXPECT_TRUE(tracker.Collect().empty());
-
-    tracker.CompleteAcquire(next, true);
-    EXPECT_TRUE(tracker.Collect().empty());
-
-    tracker.CompleteAcquire(old, false);
-    EXPECT_EQ(tracker.Collect(), vector<uint64_t>{old});
-    EXPECT_TRUE(tracker.Collect().empty());
-}
-
-TEST(VulkanSwapChainRetirement, OwnPresentDoesNotReleaseRetiredGeneration) {
-    SwapChainRetirementVulkan tracker;
-    const auto generation = tracker.BeginGeneration();
-    tracker.QueuePresent(generation);
-    tracker.Acquire(generation);
-    tracker.CompleteAcquire(generation, true);
-    tracker.Retire(generation);
-
-    EXPECT_TRUE(tracker.Collect().empty());
-}
-
-TEST(VulkanSwapChainRetirement, SuccessorPresentReleasesAllPresentedAncestors) {
-    SwapChainRetirementVulkan tracker;
-    const auto first = tracker.BeginGeneration();
-    tracker.QueuePresent(first);
-    tracker.Retire(first);
-    const auto second = tracker.BeginGeneration();
-    tracker.QueuePresent(second);
-    tracker.Retire(second);
-    const auto current = tracker.BeginGeneration();
-    tracker.Acquire(current);
-    tracker.CompleteAcquire(current, false);
-    EXPECT_TRUE(tracker.Collect().empty());
-
-    tracker.QueuePresent(current);
-    tracker.Acquire(current);
-    tracker.CompleteAcquire(current, true);
-
-    EXPECT_EQ(tracker.Collect(), (vector<uint64_t>{first, second}));
-}
-
-TEST(VulkanSwapChainRetirement, UnpresentedGenerationOnlyWaitsForItsAcquires) {
-    SwapChainRetirementVulkan tracker;
-    const auto generation = tracker.BeginGeneration();
-    tracker.Acquire(generation);
-    tracker.Retire(generation);
-    EXPECT_TRUE(tracker.Collect().empty());
-
-    tracker.CompleteAcquire(generation, false);
-
-    EXPECT_EQ(tracker.Collect(), vector<uint64_t>{generation});
-}
-
-TEST(VulkanSwapChainRetirement, TrackersDoNotShareProof) {
-    SwapChainRetirementVulkan left, right;
-    const auto retired = left.BeginGeneration();
-    left.QueuePresent(retired);
-    left.Retire(retired);
-    right.BeginGeneration();
-    const auto presented = right.BeginGeneration();
-    right.Acquire(presented);
-    right.CompleteAcquire(presented, true);
-
-    EXPECT_TRUE(left.Collect().empty());
-}
-
 #if defined(RADRAY_PLATFORM_WINDOWS)
-
 class VulkanSwapChainWindowTest : public test::GpuTest {
 protected:
     void SetUp() override {
-        _device = OpenDevice(GpuBackend::Vulkan, DirectQueueCount()).Get();
-        if (!_device) return;
-        _window = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay swapchain test", WS_OVERLAPPEDWINDOW,
-                                    0, 0, 160, 120, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-        ASSERT_NE(_window, nullptr);
-        ::ShowWindow(_window, SW_SHOWNOACTIVATE);
-        PumpMessages();
+        auto dev = OpenDevice(GpuBackend::Vulkan, 1, false);
+        if (!dev) return;
+        DeviceRef = static_cast<vulkan::DeviceVulkan*>(dev.Get());
+        Window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay Vulkan presentation test",
+                                 WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ASSERT_TRUE(Window);
+        ASSERT_TRUE(SetWindowPos(Window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOMOVE));
+        Desc = {.PresentQueue = &test::DirectQueue(*DeviceRef), .Surface = {NativeSurfaceType::Win32, nullptr, Window}, .Width = 128, .Height = 96};
+        Extension = DeviceRef->GetExtension<SwapChainExtension>();
+        ASSERT_TRUE(Extension);
     }
-
     void TearDown() override {
-        _swapchain.reset();
-        if (_window) ::DestroyWindow(_window);
+        Chain.reset();
+        Releases.clear();
+        Acquire.reset();
+        if (Window) DestroyWindow(Window);
         GpuTest::TearDown();
     }
-
-    virtual uint32_t DirectQueueCount() const noexcept { return 1; }
-
-    static void PumpMessages() {
-        MSG message;
-        while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            ::TranslateMessage(&message);
-            ::DispatchMessageW(&message);
+    void Create() {
+        auto result = Extension->CreateSwapChain(Desc);
+        ASSERT_EQ(result.Status, SwapChainStatus::Success) << result.NativeStatusCode;
+        Chain = result.Value.Release();
+        Acquire = DeviceRef->CreateVulkanBinarySemaphore().Release();
+        ASSERT_TRUE(Acquire);
+        for (uint32_t i = 0; i < Chain->GetBackBufferCount(); ++i) {
+            Releases.push_back(DeviceRef->CreateVulkanBinarySemaphore().Release());
+            ASSERT_TRUE(Releases.back());
         }
     }
-
-    RECT ClientRect() const {
-        RECT client{};
-        ::GetClientRect(_window, &client);
-        return client;
+    void SubmitImage(const SwapChainAcquireResult& image) {
+        ASSERT_TRUE(image.BackBuffer);
+        auto record = test::BeginRecording(*DeviceRef);
+        test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = image.BackBuffer.Get(), .Before = TextureState::Undefined, .After = TextureState::Present}});
+        record.Commands->End();
+        CommandBuffer* command = record.Commands.get();
+        VulkanBinarySemaphoreWaitDescriptor wait{Acquire.get(), PipelineStage::BottomOfPipe};
+        VulkanBinarySemaphore* signal = Releases[image.BackBufferIndex].get();
+        ASSERT_TRUE(Desc.PresentQueue->Submit({.CmdBuffers = {&command, 1}, .VulkanWaitSemaphores = {&wait, 1}, .VulkanSignalSemaphores = {&signal, 1}}));
+        Desc.PresentQueue->Wait();
+        record.Allocator->Reset();
     }
-
-    // Acquires, transitions the backbuffer to Present and presents it.
-    SwapChainStatus PresentFrame(SwapChainStatus* acquiredStatus = nullptr) {
-        PumpMessages();
-        auto acquired = _swapchain->AcquireNext(1000);
-        if (acquiredStatus) *acquiredStatus = acquired.Status;
-        if (!acquired.Frame) return acquired.Status;
-        auto frame = std::move(*acquired.Frame);
-        auto recording = test::BeginRecording(*_device);
-        test::Barrier(*recording.Commands, {BarrierTextureDescriptor{.Target = frame.GetBackBuffer(), .Before = TextureState::Undefined, .After = TextureState::Present}});
-        recording.Commands->End();
-        CommandBuffer* commands[]{recording.Commands.get()};
-        SwapChainWaitDescriptor waits[]{{frame.GetWaitToDraw(), PipelineStage::BottomOfPipe}};
-        SwapChainSyncObject* signals[]{frame.GetReadyToPresent()};
-        auto& queue = test::DirectQueue(*_device);
-        queue.Submit({.CmdBuffers = commands, .WaitToExecute = waits, .ReadyToPresent = signals});
-        const auto presented = _swapchain->Present(std::move(frame));
-        queue.Wait();
-        return presented.Status;
-    }
-
-    Device* _device{nullptr};
-    HWND _window{nullptr};
-    unique_ptr<SwapChain> _swapchain;
+    vulkan::DeviceVulkan* DeviceRef{};
+    HWND Window{};
+    SwapChainDescriptor Desc;
+    Nullable<SwapChainExtension*> Extension;
+    unique_ptr<VulkanBinarySemaphore> Acquire;
+    vector<unique_ptr<VulkanBinarySemaphore>> Releases;
+    unique_ptr<SwapChain> Chain;
 };
 
 TEST_F(VulkanSwapChainWindowTest, FailedCreationLatchesOnlyDeviceLoss) {
-    const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, 1}};
-    auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
-    ASSERT_TRUE(device);
-    const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                   .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
-                                   .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
-
-    device->_ftb.vkCreateSwapchainKHR = +[](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) {
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    };
-    EXPECT_FALSE(device->CreateSwapChain(desc));
-    ASSERT_FALSE(device->IsDeviceLost());
-
-    device->_ftb.vkCreateSwapchainKHR = +[](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) {
-        return VK_ERROR_DEVICE_LOST;
-    };
-    EXPECT_FALSE(device->CreateSwapChain(desc));
-    EXPECT_TRUE(device->IsDeviceLost());
-    EXPECT_TRUE(device->_lostDrained.load());
-    EXPECT_FALSE(device->CreateBuffer({.Size = 16, .Memory = MemoryType::HostReadBack, .Usage = BufferUse::MapRead}));
+    auto validated = detail::CreateValidationDevice(DeviceRef->shared_from_this(), {});
+    ASSERT_TRUE(validated);
+    const auto wrapped = validated->GetExtension<SwapChainExtension>();
+    ASSERT_TRUE(wrapped);
+    EXPECT_NE(wrapped.Get(), Extension.Get());
+    auto& create = DeviceRef->_ftb.vkCreateSwapchainKHR;
+    const auto original = create;
+    auto restore = MakeScopeGuard([&] { create = original; });
+    create = +[](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+    EXPECT_EQ(Extension->CreateSwapChain(Desc).Status, SwapChainStatus::Error);
+    ASSERT_FALSE(DeviceRef->IsDeviceLost());
+    EXPECT_EQ(DeviceRef->GetExtension<SwapChainExtension>().Get(), Extension.Get());
+    EXPECT_EQ(validated->GetExtension<SwapChainExtension>().Get(), wrapped.Get());
+    create = +[](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) { return VK_ERROR_DEVICE_LOST; };
+    EXPECT_EQ(Extension->CreateSwapChain(Desc).Status, SwapChainStatus::DeviceLost);
+    EXPECT_TRUE(DeviceRef->IsDeviceLost());
+    EXPECT_FALSE(DeviceRef->GetExtension<SwapChainExtension>());
+    EXPECT_FALSE(validated->GetExtension<SwapChainExtension>());
 }
 
-class VulkanSwapChainCleanupWindowTest : public VulkanSwapChainWindowTest, public testing::WithParamInterface<uint32_t> {
-protected:
-    uint32_t DirectQueueCount() const noexcept override { return GetParam(); }
-};
-
-TEST_P(VulkanSwapChainCleanupWindowTest, SurfaceLossRecoversOnTheSameSwapChain) {
-    const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, GetParam()}};
-    auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
-    ASSERT_TRUE(device);
-    const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                   .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
-                                   .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
-    auto chain = device->CreateSwapChain(desc).Release();
-    ASSERT_TRUE(chain);
-    const auto acquire = device->_ftb.vkAcquireNextImageKHR;
-    device->_ftb.vkAcquireNextImageKHR = +[](VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*) {
-        return VK_ERROR_SURFACE_LOST_KHR;
-    };
-    const auto lost = chain->AcquireNext(0);
-    EXPECT_FALSE(lost.Frame);
-    EXPECT_EQ(lost.Status, SwapChainStatus::SurfaceLost);
-    EXPECT_EQ(chain->AcquireNext(0).Status, SwapChainStatus::SurfaceLost);
-    device->_ftb.vkAcquireNextImageKHR = acquire;
-    ASSERT_TRUE(chain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
-    _device = device.Get();
-    _swapchain = std::move(chain);
-    EXPECT_EQ(PresentFrame(), SwapChainStatus::Success);
-    _swapchain.reset();
-}
-
-TEST_P(VulkanSwapChainCleanupWindowTest, FailedRecreateDrainsAndCanRetryFromAnEmptyChain) {
-    const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, GetParam()}};
-    auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
-    ASSERT_TRUE(device);
-    const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                   .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
-                                   .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
-    auto chain = device->CreateSwapChain(desc).Unwrap();
-    const auto create = device->_ftb.vkCreateSwapchainKHR;
-    const auto idle = device->_ftb.vkDeviceWaitIdle;
-    device->_ftb.vkCreateSwapchainKHR = +[](VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*) {
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    };
-    device->_ftb.vkDeviceWaitIdle = +[](VkDevice) { ADD_FAILURE() << "healthy cleanup waited for device"; return VK_SUCCESS; };
-    EXPECT_FALSE(chain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
-    EXPECT_FALSE(device->IsDeviceLost());
-    EXPECT_EQ(chain->GetBackBufferCount(), 0u);
-    device->_ftb.vkCreateSwapchainKHR = create;
-    EXPECT_TRUE(chain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
-    chain.reset();
-    device->_ftb.vkDeviceWaitIdle = idle;
-}
-
-INSTANTIATE_TEST_SUITE_P(DirectQueueCounts, VulkanSwapChainCleanupWindowTest, testing::Values(1u, 2u));
-
-TEST_F(VulkanSwapChainWindowTest, SuboptimalAcquireDeliversAPresentableFrame) {
-    const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, 1}};
-    auto device = vulkan::CreateDeviceVulkan({.Queues = queues});
-    ASSERT_TRUE(device);
-    const auto client = ClientRect();
-    const SwapChainDescriptor desc{.PresentQueue = &test::DirectQueue(*device.Get()), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                   .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
-                                   .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO};
-    _device = device.Get();
-    _swapchain = device->CreateSwapChain(desc).Unwrap();
-    const auto acquire = device->_ftb.vkAcquireNextImageKHR;
-    device->_ftb.vkAcquireNextImageKHR = +[](VkDevice d, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore signal, VkFence fence, uint32_t* index) {
-        auto native = reinterpret_cast<PFN_vkAcquireNextImageKHR>(vkGetDeviceProcAddr(d, "vkAcquireNextImageKHR"));
-        const auto result = native(d, chain, timeout, signal, fence, index);
+TEST_F(VulkanSwapChainWindowTest, SuboptimalAcquisitionDeliversAnImageThatCanBePresented) {
+    ASSERT_NO_FATAL_FAILURE(Create());
+    auto& acquire = DeviceRef->_ftb.vkAcquireNextImageKHR;
+    const auto original = acquire;
+    auto restore = MakeScopeGuard([&] { acquire = original; });
+    acquire = +[](VkDevice device, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
+        const auto realAcquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(vkGetDeviceProcAddr(device, "vkAcquireNextImageKHR"));
+        const auto result = realAcquire(device, chain, timeout, sem, fence, index);
         return result == VK_SUCCESS ? VK_SUBOPTIMAL_KHR : result;
     };
-    SwapChainStatus status{};
-    EXPECT_EQ(PresentFrame(&status), SwapChainStatus::Success);
-    EXPECT_EQ(status, SwapChainStatus::Suboptimal);
-    device->_ftb.vkAcquireNextImageKHR = acquire;
-    const auto queueIdle = device->_ftb.vkQueueWaitIdle;
-    const auto deviceIdle = device->_ftb.vkDeviceWaitIdle;
-    device->_ftb.vkQueueWaitIdle = +[](VkQueue) { ADD_FAILURE() << "healthy recreate waited for queue"; return VK_SUCCESS; };
-    device->_ftb.vkDeviceWaitIdle = +[](VkDevice) { ADD_FAILURE() << "healthy recreate waited for device"; return VK_SUCCESS; };
-    EXPECT_TRUE(_swapchain->Recreate(desc.Width, desc.Height, desc.Format, desc.PresentMode));
-    device->_ftb.vkQueueWaitIdle = queueIdle;
-    device->_ftb.vkDeviceWaitIdle = deviceIdle;
-    EXPECT_EQ(PresentFrame(), SwapChainStatus::Success);
-    _swapchain.reset();
+    const auto image = Chain->AcquireNext(Acquire.get(), 2000);
+    ASSERT_EQ(image.Status, SwapChainStatus::Suboptimal);
+    ASSERT_NO_FATAL_FAILURE(SubmitImage(image));
+    const auto result = Chain->Present(Releases[image.BackBufferIndex].get(), 7);
+    EXPECT_TRUE(result.Status == SwapChainStatus::Success || result.Status == SwapChainStatus::Suboptimal);
 }
 
-TEST_F(VulkanSwapChainWindowTest, PresentsBeforeAndAfterResize) {
-    const auto client = ClientRect();
-    _swapchain = _device->CreateSwapChain({.PresentQueue = &test::DirectQueue(*_device), .Surface = {.Type = NativeSurfaceType::Win32, .Handle = _window},
-                                           .Width = uint32_t(client.right), .Height = uint32_t(client.bottom), .BackBufferCount = 3,
-                                           .Format = TextureFormat::BGRA8_UNORM, .PresentMode = PresentMode::FIFO})
-                     .Unwrap();
-    ASSERT_EQ(PresentFrame(), SwapChainStatus::Success);
-
-    ASSERT_TRUE(::SetWindowPos(_window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
-    PumpMessages();
-    const auto resized = ClientRect();
-    ASSERT_TRUE(_swapchain->Recreate(uint32_t(resized.right), uint32_t(resized.bottom), TextureFormat::BGRA8_UNORM, PresentMode::FIFO));
-
-    EXPECT_EQ(_swapchain->GetDesc().Width, uint32_t(resized.right));
-    EXPECT_EQ(_swapchain->GetDesc().Height, uint32_t(resized.bottom));
-    for (int frame = 0; frame < 3; ++frame) EXPECT_EQ(PresentFrame(), SwapChainStatus::Success) << "frame " << frame;
+TEST_F(VulkanSwapChainWindowTest, PresentOutOfMemoryPreservesTheImageForClose) {
+    const bool supported = DeviceRef->_swapChainMaintenance;
+    auto& present = DeviceRef->_ftb.vkQueuePresentKHR;
+    const auto original = present;
+    auto restore = MakeScopeGuard([&] { present = original; DeviceRef->_swapChainMaintenance = supported; });
+    for (const bool maintenance : {false, true}) {
+        if (maintenance && !supported) continue;
+        SCOPED_TRACE(maintenance);
+        DeviceRef->_swapChainMaintenance = maintenance;
+        ASSERT_NO_FATAL_FAILURE(Create());
+        const auto image = Chain->AcquireNext(Acquire.get(), 2000);
+        ASSERT_NO_FATAL_FAILURE(SubmitImage(image));
+        present = +[](VkQueue, const VkPresentInfoKHR*) { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+        auto result = Chain->Present(Releases[image.BackBufferIndex].get(), 7);
+        EXPECT_EQ(result.Status, SwapChainStatus::Error);
+        EXPECT_EQ(result.NativeStatusCode, VK_ERROR_OUT_OF_HOST_MEMORY);
+        EXPECT_FALSE(DeviceRef->IsDeviceLost());
+        EXPECT_EQ(Chain->AcquireNext(Acquire.get(), 0).Status, SwapChainStatus::Error);
+        Chain.reset();
+        Releases.clear();
+        present = original;
+    }
 }
 
+TEST_F(VulkanSwapChainWindowTest, FenceAllocationFailureAndUncertainLostPresentCloseWithoutWaitingForAnUnqueuedFence) {
+    if (!DeviceRef->_swapChainMaintenance) GTEST_SKIP() << "Driver lacks swapchain maintenance";
+    auto& api = DeviceRef->_ftb;
+    const auto createFence = api.vkCreateFence;
+    const auto present = api.vkQueuePresentKHR;
+    auto restore = MakeScopeGuard([&] { api.vkCreateFence = createFence; api.vkQueuePresentKHR = present; });
+    for (const bool loseDevice : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(Create());
+        const auto image = Chain->AcquireNext(Acquire.get(), 2000);
+        ASSERT_NO_FATAL_FAILURE(SubmitImage(image));
+        if (loseDevice) {
+            api.vkQueuePresentKHR = +[](VkQueue, const VkPresentInfoKHR*) { return VK_ERROR_DEVICE_LOST; };
+        } else {
+            api.vkCreateFence = +[](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+        }
+        const auto result = Chain->Present(Releases[image.BackBufferIndex].get(), 1);
+        EXPECT_EQ(result.Status, loseDevice ? SwapChainStatus::DeviceLost : SwapChainStatus::Error);
+        EXPECT_EQ(DeviceRef->IsDeviceLost(), loseDevice);
+        Chain.reset();
+        Releases.clear();
+        api.vkCreateFence = createFence;
+    }
+}
+
+TEST_F(VulkanSwapChainWindowTest, AcquiredImageCanBeReleasedAfterWaitingOnlyForItsAcquireSemaphore) {
+    if (!DeviceRef->_swapChainMaintenance) GTEST_SKIP() << "Driver lacks swapchain maintenance";
+    ASSERT_NO_FATAL_FAILURE(Create());
+    ASSERT_TRUE(Chain->AcquireNext(Acquire.get(), 2000).BackBuffer);
+    const VulkanBinarySemaphoreWaitDescriptor wait{Acquire.get(), PipelineStage::AllCommands};
+    ASSERT_TRUE(Desc.PresentQueue->Submit({.VulkanWaitSemaphores = {&wait, 1}}));
+    Desc.PresentQueue->Wait();
+    Chain.reset();
+    EXPECT_TRUE(Acquire->IsValid());
+}
+
+TEST_F(VulkanSwapChainWindowTest, ClosingWithoutMaintenanceWaitsOnlyForTheLastSuccessfulIdThenTheQueue) {
+    auto& api = DeviceRef->_ftb;
+    auto& queue = *static_cast<vulkan::QueueVulkan*>(Desc.PresentQueue);
+    const bool maintenance = DeviceRef->_swapChainMaintenance;
+    DeviceRef->_swapChainMaintenance = false;
+    auto restoreMaintenance = MakeScopeGuard([&] { DeviceRef->_swapChainMaintenance = maintenance; });
+    for (const bool requestWait : {true, false}) {
+        Desc.Flags = requestWait ? SwapChainFlag::Waitable | SwapChainFlag::Vsync : SwapChainFlags{SwapChainFlag::Vsync};
+        ASSERT_NO_FATAL_FAILURE(Create());
+        const bool canWait = Chain->GetDesc().Flags.HasFlag(SwapChainFlag::Waitable);
+        auto image = Chain->AcquireNext(Acquire.get(), 2000);
+        ASSERT_NO_FATAL_FAILURE(SubmitImage(image));
+        const auto success = Chain->Present(Releases[image.BackBufferIndex].get(), 7);
+        ASSERT_TRUE(success.Status == SwapChainStatus::Success || success.Status == SwapChainStatus::Suboptimal);
+        image = Chain->AcquireNext(Acquire.get(), 2000);
+        ASSERT_NO_FATAL_FAILURE(SubmitImage(image));
+        const auto original = api;
+        auto restoreDispatch = MakeScopeGuard([&] { api = original; });
+        api.vkQueuePresentKHR = +[](VkQueue, const VkPresentInfoKHR*) { return VK_ERROR_OUT_OF_DATE_KHR; };
+        EXPECT_EQ(Chain->Present(Releases[image.BackBufferIndex].get(), 8).Status, SwapChainStatus::RequireRecreate);
+        struct Trace {
+            VkDevice Device;
+            VkQueue Queue;
+            PFN_vkDestroySwapchainKHR Destroy;
+            PFN_vkQueueWaitIdle Idle;
+            uint32_t Waits{}, Idles{};
+            bool ExpectedId;
+            VkResult Wait(uint64_t id, uint64_t timeout) {
+                EXPECT_EQ(id, 7u);
+                EXPECT_EQ(timeout, 100'000'000u);
+                EXPECT_EQ(Idles, 0u);
+                ++Waits;
+                return VK_TIMEOUT;
+            }
+        } trace{DeviceRef->_device, queue._queue, original.vkDestroySwapchainKHR, original.vkQueueWaitIdle, 0, 0, canWait};
+        DeviceRef->_device = reinterpret_cast<VkDevice>(&trace);
+        queue._queue = reinterpret_cast<VkQueue>(&trace);
+        auto restoreHandles = MakeScopeGuard([&] { DeviceRef->_device = trace.Device; queue._queue = trace.Queue; });
+        api.vkWaitForPresentKHR = +[](VkDevice d, VkSwapchainKHR, uint64_t id, uint64_t timeout) {
+            return reinterpret_cast<Trace*>(d)->Wait(id, timeout);
+        };
+        api.vkWaitForPresent2KHR = +[](VkDevice d, VkSwapchainKHR, const VkPresentWait2InfoKHR* wait) {
+            return reinterpret_cast<Trace*>(d)->Wait(wait->presentId, wait->timeout);
+        };
+        api.vkQueueWaitIdle = +[](VkQueue q) {
+            auto& trace = *reinterpret_cast<Trace*>(q);
+            EXPECT_EQ(trace.Waits, trace.ExpectedId ? 1u : 0u);
+            ++trace.Idles;
+            return trace.Idle(trace.Queue);
+        };
+        api.vkDestroySwapchainKHR = +[](VkDevice d, VkSwapchainKHR chain, const VkAllocationCallbacks* allocator) {
+            auto& trace = *reinterpret_cast<Trace*>(d);
+            EXPECT_EQ(trace.Idles, 1u);
+            trace.Destroy(trace.Device, chain, allocator);
+        };
+        Chain.reset();
+        EXPECT_EQ(trace.Idles, 1u);
+        EXPECT_EQ(trace.Waits, canWait ? 1u : 0u);
+        DeviceRef->_device = trace.Device;
+        queue._queue = trace.Queue;
+        Releases.clear();
+    }
+}
+
+TEST_F(VulkanSwapChainWindowTest, WaitableNegotiationRespectsDeviceAndSurfaceCapabilities) {
+    struct Capture {
+        VkSwapchainCreateFlagsKHR Flags{};
+        bool Called{};
+    };
+    auto* instance = DeviceRef->_instance;
+    const auto extensions = instance->_exts;
+    const bool v1 = DeviceRef->_presentWait;
+    const bool v2 = DeviceRef->_presentWait2;
+    const bool maintenance = DeviceRef->_swapChainMaintenance;
+    const auto create = DeviceRef->_ftb.vkCreateSwapchainKHR;
+    const auto nativeDevice = DeviceRef->_device;
+    auto restore = MakeScopeGuard([&] {
+        DeviceRef->_presentWait = v1;
+        DeviceRef->_presentWait2 = v2;
+        DeviceRef->_swapChainMaintenance = maintenance;
+        DeviceRef->_device = nativeDevice;
+        DeviceRef->_ftb.vkCreateSwapchainKHR = create;
+        instance->_exts = extensions;
+    });
+    struct Case {
+        bool Caps2, V2, V1;
+    };
+    for (const auto test : {Case{true, true, false}, Case{true, false, true}, Case{false, true, true}, Case{false, false, false}}) {
+        instance->_exts = extensions;
+        if (!test.Caps2) std::erase(instance->_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        DeviceRef->_presentWait = test.V1 && v1;
+        DeviceRef->_presentWait2 = test.V2 && v2 && test.Caps2;
+        DeviceRef->_swapChainMaintenance = maintenance && test.Caps2;
+        auto result = Extension->CreateSwapChain(Desc);
+        ASSERT_TRUE(result.Value) << result.NativeStatusCode;
+        const bool waitable = result.Value->GetDesc().Flags.HasFlag(SwapChainFlag::Waitable);
+        if (!DeviceRef->_presentWait2) EXPECT_EQ(waitable, DeviceRef->_presentWait);
+        EXPECT_EQ(result.Value->WaitForPresent(0, 0).Status, waitable ? SwapChainStatus::Success : SwapChainStatus::Unsupported);
+        result.Value.Release().reset();
+
+        Capture capture;
+        DeviceRef->_device = reinterpret_cast<VkDevice>(&capture);
+        DeviceRef->_ftb.vkCreateSwapchainKHR = +[](VkDevice d, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks*, VkSwapchainKHR*) {
+            auto& attempt = *reinterpret_cast<Capture*>(d);
+            attempt.Flags = info->flags;
+            attempt.Called = true;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        const auto rejected = Extension->CreateSwapChain(Desc);
+        DeviceRef->_device = nativeDevice;
+        DeviceRef->_ftb.vkCreateSwapchainKHR = create;
+        EXPECT_EQ(rejected.Status, SwapChainStatus::Error);
+        EXPECT_TRUE(capture.Called);
+        const auto bits = VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+        EXPECT_EQ((capture.Flags & bits), (DeviceRef->_presentWait2 && waitable) ? bits : 0u);
+    }
+}
+
+TEST_F(VulkanSwapChainWindowTest, FamilySelectedForTheSurfaceCanActuallyPresent) {
+    const auto devices = DeviceRef->_instance->GetPhysicalDevices();
+    const auto it = std::ranges::find_if(devices, [&](const auto& info) {
+        return DeviceRef->_instance->GetPhysicalDeviceHandle(info.Index) == DeviceRef->_physicalDevice;
+    });
+    ASSERT_NE(it, devices.end());
+    const auto family = FindVulkanPresentQueueFamily(*DeviceRef->_instance, it->Index, Desc.Surface);
+    ASSERT_TRUE(family);
+    EXPECT_TRUE(IsVulkanSurfaceSupported(*DeviceRef->_instance, it->Index, *family, Desc.Surface));
+    const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, 1, family}};
+    auto selected = vulkan::CreateDeviceVulkan({.PhysicalDeviceIndex = it->Index, .Queues = queues});
+    ASSERT_TRUE(selected);
+    auto queue = selected->GetCommandQueue(QueueType::Direct, 0);
+    ASSERT_TRUE(queue);
+    EXPECT_EQ(static_cast<vulkan::QueueVulkan*>(queue.Get())->_family.Family, *family);
+    auto extension = selected->GetExtension<SwapChainExtension>();
+    ASSERT_TRUE(extension);
+    EXPECT_TRUE(extension->QuerySurfaceSupport(queue.Get(), Desc.Surface).CanPresent);
+}
 #endif
 
 }  // namespace

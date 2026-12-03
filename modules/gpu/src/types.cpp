@@ -12,31 +12,11 @@
 
 namespace radray::gpu {
 
-SwapChainFrame::SwapChainFrame(SwapChainFrame&& other) noexcept {
-    swap(*this, other);
-}
-
-SwapChainFrame& SwapChainFrame::operator=(SwapChainFrame&& other) noexcept {
-    SwapChainFrame tmp{std::move(other)};
-    swap(*this, tmp);
-    return *this;
-}
-
-Texture* SwapChainFrame::GetBackBuffer() const noexcept { return _backBuffer; }
-
-uint32_t SwapChainFrame::GetBackBufferIndex() const noexcept { return _backBufferIndex; }
-
-SwapChainSyncObject* SwapChainFrame::GetWaitToDraw() const noexcept { return _waitToDraw; }
-
-SwapChainSyncObject* SwapChainFrame::GetReadyToPresent() const noexcept { return _readyToPresent; }
-
-bool SwapChainFrame::IsValid() const noexcept { return _owner != nullptr; }
-
-bool SwapChainFrame::IsFrom(const SwapChain* owner) const noexcept { return IsValid() && _owner == owner; }
-
 GpuObjectTags PipelineCache::GetTag() const noexcept { return GpuObjectTag::PipelineCache; }
 
 GpuObjectTags Device::GetTag() const noexcept { return GpuObjectTag::Device; }
+
+Nullable<DeviceExtension*> Device::QueryExtension(std::string_view) noexcept { return nullptr; }
 
 Nullable<unique_ptr<PipelineCache>> Device::CreatePipelineCache(std::span<const byte>) noexcept { return nullptr; }
 
@@ -58,34 +38,7 @@ GpuObjectTags ComputeCommandEncoder::GetTag() const noexcept { return GpuObjectT
 
 GpuObjectTags Fence::GetTag() const noexcept { return GpuObjectTag::Fence; }
 
-GpuObjectTags SwapChainSyncObject::GetTag() const noexcept { return GpuObjectTag::UNKNOWN; }
-
-GpuObjectTags SwapChain::GetTag() const noexcept { return GpuObjectTag::SwapChain; }
-
-SwapChainFrame SwapChain::MakeFrame(
-    SwapChain* owner,
-    uint64_t token,
-    Texture* backBuffer,
-    uint32_t backBufferIndex,
-    SwapChainSyncObject* waitToDraw,
-    SwapChainSyncObject* readyToPresent) noexcept {
-    SwapChainFrame f{};
-    f._owner = owner;
-    f._token = token;
-    f._backBuffer = backBuffer;
-    f._backBufferIndex = backBufferIndex;
-    f._waitToDraw = waitToDraw;
-    f._readyToPresent = readyToPresent;
-    return f;
-}
-
-bool SwapChain::ValidateFrame(const SwapChainFrame& frame, const SwapChain* expectedOwner, uint64_t expectedToken) noexcept {
-    return frame.IsValid() && frame._owner == expectedOwner && frame._token == expectedToken;
-}
-
-void SwapChain::InvalidateFrame(SwapChainFrame& frame) noexcept {
-    frame = SwapChainFrame{};
-}
+GpuObjectTags VulkanBinarySemaphore::GetTag() const noexcept { return GpuObjectTag::VulkanBinarySemaphore; }
 
 GpuObjectTags Buffer::GetTag() const noexcept { return GpuObjectTag::Buffer; }
 
@@ -558,6 +511,7 @@ std::string_view format_as(GpuObjectTag v) noexcept {
         case GpuObjectTag::PipelineState: return "PipelineState";
         case GpuObjectTag::GraphicsPipelineState: return "GraphicsPipelineState";
         case GpuObjectTag::ComputePipelineState: return "ComputePipelineState";
+        case GpuObjectTag::VulkanBinarySemaphore: return "VulkanBinarySemaphore";
         case GpuObjectTag::SwapChain: return "SwapChain";
         case GpuObjectTag::Resource: return "Resource";
         case GpuObjectTag::Buffer: return "Buffer";
@@ -573,32 +527,7 @@ std::string_view format_as(GpuObjectTag v) noexcept {
     }
 }
 
-bool NativeSurfaceHandle::IsValid() const noexcept {
-    switch (Type) {
-        case NativeSurfaceType::Win32:
-        case NativeSurfaceType::Metal: return Handle != nullptr;
-        case NativeSurfaceType::Xcb:
-            return Display != nullptr && Handle != nullptr &&
-                   reinterpret_cast<uintptr_t>(Handle) <= std::numeric_limits<uint32_t>::max();
-        case NativeSurfaceType::Xlib:
-        case NativeSurfaceType::Wayland: return Display != nullptr && Handle != nullptr;
-        default: return false;
-    }
-}
-
-std::string_view format_as(NativeSurfaceType v) noexcept {
-    return EnumNameOr(v);
-}
-
-std::string_view format_as(PresentMode v) noexcept {
-    return EnumNameOr(v);
-}
-
 std::string_view format_as(FenceStatus v) noexcept {
-    return EnumNameOr(v);
-}
-
-std::string_view format_as(SwapChainStatus v) noexcept {
     return EnumNameOr(v);
 }
 

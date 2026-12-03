@@ -30,6 +30,8 @@
 namespace radray::gpu::d3d12 {
 
 class DeviceD3D12;
+class ExternalResourceD3D12;
+class SwapChainExtensionD3D12;
 class CmdQueueD3D12;
 class FenceD3D12;
 class TextureD3D12;
@@ -345,7 +347,7 @@ public:
     std::atomic<bool> _deviceLost{false};
     GpuBackend GetBackend() noexcept override;
 
-    Nullable<unique_ptr<ExternalResourceExtension>> CreateExternalResourceExtension() noexcept override;
+    Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override;
 
     const GpuDeviceCapabilities& GetCapabilities() const noexcept override;
     GpuMemoryBudget QueryMemoryBudget() const noexcept override;
@@ -365,7 +367,7 @@ public:
 
     Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept override;
 
-    Nullable<unique_ptr<SwapChain>> CreateSwapChain(const SwapChainDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override;
 
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override;
 
@@ -425,6 +427,11 @@ public:
 
     shared_ptr<detail::DiagnosticSession> _diagnostics;
     shared_ptr<detail::DiagnosticChannel> _diagnosticChannel;
+
+private:
+    std::mutex _extensionMutex;
+    unique_ptr<ExternalResourceD3D12> _externalResourceExtension;
+    unique_ptr<SwapChainExtensionD3D12> _swapChainExtension;
 };
 
 class CmdQueueD3D12 final : public CommandQueue {
@@ -657,50 +664,6 @@ public:
     CmdListD3D12* _cmdList;
     ComputePsoD3D12* _boundPso{nullptr};
     RootSigD3D12* _boundRs{nullptr};
-};
-
-class SwapChainD3D12 final : public SwapChain {
-public:
-    SwapChainD3D12(
-        DeviceD3D12* device,
-        ComPtr<IDXGISwapChain3> swapchain,
-        const SwapChainDescriptor& desc) noexcept;
-    ~SwapChainD3D12() noexcept override;
-
-    bool IsValid() const noexcept override;
-
-    void Destroy() noexcept override;
-
-    SwapChainAcquireResult AcquireNext(uint64_t timeoutMs) noexcept override;
-
-    SwapChainPresentResult Present(SwapChainFrame frame) noexcept override;
-
-    SwapChainPresentResult DiscardAcquiredFrame(SwapChainFrame frame) noexcept override;
-
-    bool Recreate(uint32_t width, uint32_t height, TextureFormat format, PresentMode presentMode) noexcept override;
-
-    uint32_t GetBackBufferCount() const noexcept override;
-
-    SwapChainDescriptor GetDesc() const noexcept override;
-
-public:
-    class Frame {
-    public:
-        unique_ptr<TextureD3D12> image;
-    };
-
-    DeviceD3D12* _device;
-    CmdQueueD3D12* _presentQueue{nullptr};
-    ComPtr<IDXGISwapChain3> _swapchain;
-    HANDLE _frameLatencyEvent{nullptr};
-    vector<Frame> _frames;
-    NativeSurfaceHandle _nativeSurface{};
-    PresentMode _mode{PresentMode::FIFO};
-    uint64_t _outstandingFrameToken{0};
-    // Set while acquisition requires a rebuild. S_OK records an unsubmitted discard.
-    std::optional<HRESULT> _recreateReason;
-    bool _frameLatencyReady{false};
-    TextureFormat _reqFormat{TextureFormat::UNKNOWN};
 };
 
 class BufferD3D12 final : public Buffer {

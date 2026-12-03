@@ -12,7 +12,6 @@
 #include <utility>
 #include <variant>
 
-#include <radray/gpu/external_resource.h>
 #include <radray/gpu/types.h>
 #include <radray/hash.h>
 #include <radray/logger.h>
@@ -66,7 +65,7 @@ public:
     void Destroy() noexcept override {}
     bool IsDeviceLost() const noexcept override { return false; }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::D3D12; }
-    Nullable<unique_ptr<gpu::ExternalResourceExtension>> CreateExternalResourceExtension() noexcept override { return nullptr; }
+    Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view) noexcept override { return nullptr; }
     const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return _caps; }
     gpu::GpuMemoryBudget QueryMemoryBudget() const noexcept override { return {}; }
     gpu::TextureSupport QueryTextureSupport(const gpu::TextureSupportQuery&) const noexcept override { return {}; }
@@ -76,7 +75,7 @@ public:
     Nullable<unique_ptr<gpu::CommandBuffer>> CreateCommandBuffer(gpu::CommandAllocator*) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::QueryPool>> CreateQueryPool(const gpu::QueryPoolDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<gpu::SwapChain>> CreateSwapChain(const gpu::SwapChainDescriptor&) noexcept override { return nullptr; }
+    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Buffer>> CreateBuffer(const gpu::BufferDescriptor&) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Texture>> CreateTexture(const gpu::TextureDescriptor&) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::TextureView>> CreateTextureView(const gpu::TextureViewDescriptor&) noexcept override { return nullptr; }

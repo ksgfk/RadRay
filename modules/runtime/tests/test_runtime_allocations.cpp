@@ -155,7 +155,7 @@ TEST(RuntimeAllocationsTest, O2ProbeCalibrationAndSteadyStateZeroAllocations) {
         for (uint32_t i = 0; i < kKeyCount; ++i) {
             ASSERT_TRUE(slot.AcquireParameterSet(layout, keys[i]));
         }
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // Warmup
@@ -214,7 +214,7 @@ TEST(RuntimeAllocationsTest, O1SteadyStateRdgBuildAndInlineGeneratorZeroGlobalAl
         auto compiled = graph.Compile();
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // Warmup settles 128 KiB slot buffer, scratch pool chunks, transient pool, and upload arena.
@@ -259,7 +259,7 @@ TEST(RuntimeAllocationsTest, SteadyStateReadbackReusesRequestsAndStagingAcrossFr
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
         ASSERT_TRUE(compiled->Record(command));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         reads.MarkSubmitted(id);
         array<byte, 16> data{};
         ReadbackResultInfo info{};
@@ -360,7 +360,7 @@ TEST(RuntimeAllocationsTest, C4DenseBucketedRdgPassSteadyStateZeroGlobalAllocati
         auto compiled = graph.Compile();
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // 预热让 128 KiB 初始槽缓冲、scratch pool 与瞬态池进入稳态；40 项访问激活 AccessBuckets 64->128 扩桶均落在槽线性内存。

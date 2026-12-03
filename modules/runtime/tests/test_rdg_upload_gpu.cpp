@@ -315,7 +315,7 @@ TEST_P(BufferUploadGpuTest, UploadPageUsageTracksEachPoolAndFrameSlot) {
         graph.MarkOutput(dst);
     };
     auto& first = scheduler->BeginFrame();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     const auto staging = runner->GetUploadPageUsage(first);
     EXPECT_EQ(staging.StagingUsed, bytes.size());
     EXPECT_EQ(staging.StagingCapacity, 1024u);
@@ -327,7 +327,7 @@ TEST_P(BufferUploadGpuTest, UploadPageUsageTracksEachPoolAndFrameSlot) {
         graph.MarkOutput(vertex);
     };
     auto& second = scheduler->BeginFrame();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     const auto dynamic = runner->GetUploadPageUsage(second);
     EXPECT_EQ(dynamic.StagingUsed, 0u);
     EXPECT_EQ(dynamic.StagingCapacity, 0u);
@@ -336,7 +336,7 @@ TEST_P(BufferUploadGpuTest, UploadPageUsageTracksEachPoolAndFrameSlot) {
     EXPECT_EQ(runner->GetUploadPageUsage(first).StagingUsed, bytes.size());
 
     runner->Build = [](RDGBuilder&, FrameSlot&) {};
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     const auto recycled = runner->GetUploadPageUsage(first);
     EXPECT_EQ(recycled.StagingUsed, 0u);
     EXPECT_EQ(recycled.StagingCapacity, staging.StagingCapacity);

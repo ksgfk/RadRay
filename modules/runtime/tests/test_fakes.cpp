@@ -8,6 +8,8 @@ gpu::BufferMemoryProperties FakeBuffer::GetMemoryProperties() const noexcept {
             Desc.Memory == gpu::MemoryType::HostReadBack};
 }
 
+Nullable<gpu::DeviceExtension*> FakeDevice::QueryExtension(std::string_view) noexcept { return nullptr; }
+
 gpu::GpuMemoryBudget FakeDevice::QueryMemoryBudget() const noexcept { return Budget; }
 
 }  // namespace radray::test

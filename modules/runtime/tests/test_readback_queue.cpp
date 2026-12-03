@@ -218,7 +218,7 @@ TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
     ASSERT_TRUE(pipeline->Upload);
     ASSERT_TRUE(pipeline->Upload->FlushMappedRange({4, payload.size()}));
     auto scheduler = FrameScheduler::Create(ctx, std::move(pipeline), 1).Unwrap();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     ReadbackResultInfo info{};
     EXPECT_EQ(reads.Poll(8, 0, info), ReadbackStatus::Pending);
     EXPECT_TRUE(reads.HasRequest(8));

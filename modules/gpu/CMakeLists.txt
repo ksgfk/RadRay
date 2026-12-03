@@ -1,5 +1,6 @@
 add_library(radraygpu STATIC
     src/types.cpp
+    src/swap_chain.cpp
     src/external_resource.cpp)
 add_library(RadRay::gpu ALIAS radraygpu)
 set_target_properties(radraygpu PROPERTIES EXPORT_NAME gpu)

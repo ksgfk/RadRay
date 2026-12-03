@@ -3,15 +3,24 @@
 // 帧循环与所有权契约见 docs/architecture/runtime.md。
 
 #include <span>
+#include <radray/gpu/swap_chain.h>
+#include <radray/nullable.h>
 
 namespace radray {
 
 class FrameSlot;
+class FrameScheduler;
 struct MeshPassRegistration;
 
 class FramePipeline {
 public:
     virtual ~FramePipeline() noexcept;
+
+    // A pipeline without presenters runs offscreen by default.
+    virtual bool PreparePresenters(bool& needDrain) noexcept;
+    virtual bool RecreatePresenters() noexcept;
+    virtual gpu::SwapChainStatus AcquirePresenters(FrameSlot& slot) noexcept;
+    virtual bool PresentSubmitted() noexcept;
 
     // 同步更新缓存期间持续借用登记项与处理器。
     virtual std::span<const MeshPassRegistration> GetMeshPassRegistrations() noexcept;
@@ -28,6 +37,10 @@ public:
     virtual void Wait(FrameSlot& slot) noexcept = 0;
     // 调度器在 Wait 返回后、命令与帧对象回收前发布本槽的完成结果。
     virtual void OnSlotRetired(FrameSlot& slot, bool deviceLost) noexcept;
+
+protected:
+    friend class FrameScheduler;
+    Nullable<FrameScheduler*> _scheduler{nullptr};
 };
 
 }  // namespace radray
