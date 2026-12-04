@@ -10,6 +10,7 @@
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/render_graph_pipeline.h>
 #include <radray/scope_guard.h>
+#include "../../gpu_impl/src/rhi_validation.h"
 #include "test_fakes.h"
 #include <radray/platform.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
@@ -162,7 +163,7 @@ private:
     TestExtension _extension{*this};
 };
 
-class SurfacePipeline final : public RenderGraphFramePipeline {
+class SurfacePipeline : public RenderGraphFramePipeline {
 public:
     using RenderGraphFramePipeline::RenderGraphFramePipeline;
     void Wait(FrameSlot& slot) noexcept override {
@@ -170,6 +171,7 @@ public:
         if (OnWait) OnWait();
     }
     bool HasOffscreenWork() const noexcept override { return Offscreen || RenderGraphFramePipeline::HasOffscreenWork(); }
+    bool AllowPresentWait() const noexcept override { return WaitWithOffscreenWork || RenderGraphFramePipeline::AllowPresentWait(); }
     void OnFrameSlotRetired(FrameSlot&, const RDGGpuTimingSnapshot&) noexcept override {
         if (OnRetired) OnRetired();
     }
@@ -190,7 +192,7 @@ public:
     vector<RDGBackBufferImportDescriptor> LastImports;
     std::function<void()> OnWait, OnRetired;
     std::function<void(RDGBuilder&, FrameSlot&)> Setup;
-    bool Offscreen{};
+    bool Offscreen{}, WaitWithOffscreenWork{};
 };
 
 class SurfacePresenterTest : public testing::Test {
@@ -382,6 +384,71 @@ TEST_F(SurfacePresenterTest, RetriedPresentationSkipsTheIdButKeepsAllSubmittedSl
     EXPECT_EQ(retired, 4);  // One reused slot, then three outstanding submissions.
 }
 
+TEST_F(SurfacePresenterTest, OffscreenPassRunsOnceWhetherOrNotThePacedWindowIsReady) {
+    A = Attach(First);
+    Pipe->Offscreen = true;
+    uint32_t recorded = 0;
+    Pipe->Setup = [&](RDGBuilder& graph, FrameSlot&) {
+        if (A->HasAcquiredFrame()) A->ImportBackBuffer(graph);
+        graph.AddCopyPass("Offscreen", &recorded, +[](uint32_t* const& count, RDGCopyPassContext&) noexcept {
+            ++*count;
+            return true;
+        }).NeverCull();
+    };
+    ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Submitted);
+    EXPECT_EQ(First.AcquireTimeouts.back(), 0u);
+    Pipe->WaitWithOffscreenWork = true;
+    ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Submitted);
+    EXPECT_GT(First.AcquireTimeouts.back(), 0u);
+    EXPECT_EQ(First.PresentIds.size(), 2u);
+    EXPECT_EQ(Pipe->LastImports.size(), 1u);
+    First.AcquireStatus = Status::RetryLater;
+    ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Submitted);
+    EXPECT_GT(First.AcquireTimeouts.back(), 0u);
+    EXPECT_TRUE(Pipe->LastImports.empty());
+    EXPECT_EQ(First.PresentIds.size(), 2u);
+    EXPECT_EQ(recorded, 3u);
+}
+
+TEST_F(SurfacePresenterTest, ExplicitRecreateReusesSlotAcquireSemaphoresAndUnblocksCreation) {
+    Device->Backend = gpu::GpuBackend::Vulkan;
+    A = Attach(First);
+    First.CreateStatus = Status::Unsupported;
+    ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Skipped);
+    First.CreateStatus = Status::Success;
+    A->RequestRecreate();
+    vector<gpu::VulkanBinarySemaphore*> acquire;
+    for (uint32_t i = 0; i < Scheduler->GetSlotCount(); ++i) {
+        ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(Pipe->Waits.size(), 1u);
+        acquire.push_back(Pipe->Waits.front());
+    }
+    A->RequestRecreate();
+    for (auto* original : acquire) {
+        ASSERT_EQ(Scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(Pipe->Waits.size(), 1u);
+        EXPECT_EQ(Pipe->Waits.front(), original);
+    }
+    EXPECT_EQ(First.Creates, 3u);
+    EXPECT_EQ(First.ChainsDestroyed, 1u);
+    EXPECT_EQ(Device->SemaphoreCreates, Scheduler->GetSlotCount() + 2u * A->GetActiveSwapChainDesc().BackBufferCount);
+}
+
+TEST_F(SurfacePresenterTest, UnqueuedPresentCanBeDestroyedAfterRenderingCompletes) {
+    auto device = gpu::detail::CreateValidationDevice(Device, {}).Unwrap();
+    auto queue = device->GetCommandQueue(gpu::QueueType::Direct, 0).Unwrap();
+    auto ext = device->GetExtension<gpu::SwapChainExtension>().Unwrap();
+    auto chain = ext->CreateSwapChain({.PresentQueue = queue, .Surface = {gpu::NativeSurfaceType::Win32, nullptr, &First},
+                                       .Width = 32, .Height = 32}).Value.Unwrap();
+    First.PresentStatus = Status::RetryLater;
+    ASSERT_EQ(chain->AcquireNext().Status, Status::Success);
+    ASSERT_TRUE(queue->Submit({}));
+    queue->Wait();
+    ASSERT_EQ(chain->Present().Status, Status::RetryLater);
+    chain->Destroy();
+    EXPECT_FALSE(chain->IsValid());
+}
+
 TEST_F(SurfacePresenterTest, BothTeardownOrdersDrainCommandsAndPreserveSlotOwners) {
     Device->Backend = gpu::GpuBackend::Vulkan;
     A = Attach(First);
@@ -512,18 +579,50 @@ TEST_F(SurfacePresenterTest, AnAbandonedGraphCannotAuthorizePresentation) {
 #if defined(RADRAY_PLATFORM_WINDOWS)
 class SurfacePresenterGpuTest : public gpu::test::BackendTest {};
 
+struct TestWindow {
+    HWND Handle{CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay Runtime WSI",
+                                WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr)};
+    ~TestWindow() {
+        if (Handle) DestroyWindow(Handle);
+    }
+    bool Show() const {
+        return Handle && SetWindowPos(Handle, HWND_BOTTOM, 0, 0, 0, 0,
+                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+};
+
+class FencedSurfacePipeline final : public SurfacePipeline {
+public:
+    FencedSurfacePipeline(DeviceContext& device, uint32_t slotCount) : SurfacePipeline(device, slotCount), Values(slotCount) {
+        for (uint32_t i = 0; i < slotCount; ++i) Fences.push_back(device.GetDevice().CreateFence().Unwrap());
+    }
+    void Wait(FrameSlot& slot) noexcept override {
+        Fences[slot.GetIndex()]->Wait(Values[slot.GetIndex()]);
+    }
+    bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
+        auto& value = Values[slot.GetIndex()];
+        plan.AddSignalFence(Fences[slot.GetIndex()].get(), value + 1);
+        auto desc = plan.Build();
+        vector<gpu::CommandBuffer*> commands;
+        if (BeforeGraph) {
+            commands.push_back(BeforeGraph.Get());
+            commands.insert(commands.end(), desc.CmdBuffers.begin(), desc.CmdBuffers.end());
+            desc.CmdBuffers = commands;
+            BeforeGraph = nullptr;
+        }
+        if (!slot.GetQueue().Submit(desc)) return false;
+        ++value;
+        return true;
+    }
+    Nullable<gpu::CommandBuffer*> BeforeGraph{nullptr};
+
+private:
+    vector<unique_ptr<gpu::Fence>> Fences;
+    vector<uint64_t> Values;
+};
+
 TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames) {
-    struct Window {
-        HWND Handle{CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay Runtime WSI",
-                                    WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr)};
-        ~Window() {
-            if (Handle) DestroyWindow(Handle);
-        }
-        bool Show() const {
-            return Handle && SetWindowPos(Handle, HWND_BOTTOM, 0, 0, 0, 0,
-                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-    } first, second;
+    TestWindow first, second;
     ASSERT_TRUE(first.Show());
     ASSERT_TRUE(second.Show());
     auto& device = GetDevice();
@@ -570,6 +669,61 @@ TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames)
     EXPECT_TRUE(canPresent(b));
     scheduler.reset();
     b.Shutdown();
+}
+
+TEST_P(SurfacePresenterGpuTest, ResizeAndImmediateShutdownRetirePresentAfterSlotFences) {
+    TestWindow window;
+    ASSERT_TRUE(window.Show());
+    auto& device = GetDevice();
+    DeviceContext context{shared_ptr<gpu::Device>{&device, [](gpu::Device*) {}}, &gpu::test::DirectQueue(device)};
+    SurfacePresenter presenter{context, {.Surface = {gpu::NativeSurfaceType::Win32, nullptr, window.Handle},
+                                        .Flags = gpu::SwapChainFlag::Vsync, .ResizeSettleFrames = 2}};
+    auto pipeline = make_unique<FencedSurfacePipeline>(context, 2);
+    auto& pipe = *pipeline;
+    pipe.RegisterPresenter(presenter);
+    pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) {
+        graph.AddClearColor(presenter.ImportBackBuffer(graph), {0.25f, 0.5f, 0.75f, 1.0f});
+    };
+    const array payload{byte{1}, byte{2}, byte{3}, byte{4}};
+    auto upload = gpu::test::CreateUploadBuffer(device, payload, gpu::BufferUse::CopySource).Unwrap();
+    auto readback = gpu::test::CreateReadbackBuffer(device, payload.size()).Unwrap();
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 2).Unwrap();
+    for (int width : {160, 192, 224}) {
+        ASSERT_TRUE(SetWindowPos(window.Handle, nullptr, 0, 0, width, 140, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+        RECT rect{};
+        ASSERT_TRUE(GetClientRect(window.Handle, &rect));
+        const auto clientWidth = static_cast<uint32_t>(rect.right);
+        presenter.UpdateHostState({clientWidth, static_cast<uint32_t>(rect.bottom), true});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+        do {
+            const auto frame = scheduler->RunFrame();
+            ASSERT_NE(frame, FrameRunResult::DeviceLost);
+            if (frame == FrameRunResult::Submitted && presenter.GetLastStatus() == Status::RetryLater) {
+                context.GetQueue().Wait();
+                if (!gpu::test::IsBackendRequired(GetParam())) GTEST_SKIP() << "Native presentation unavailable on this desktop";
+                FAIL() << "A presentable desktop is required for the resize regression";
+            }
+        } while (presenter.GetActiveSwapChainDesc().Width != clientWidth && std::chrono::steady_clock::now() < deadline);
+        ASSERT_EQ(presenter.GetActiveSwapChainDesc().Width, clientWidth);
+    }
+    auto command = scheduler->BeginFrame().AcquireCommandBuffer();
+    ASSERT_TRUE(command);
+    command->Begin();
+    gpu::test::Barrier(*command.Get(), {gpu::BarrierBufferDescriptor{upload.get(), gpu::BufferState::HostWrite, gpu::BufferState::CopySource},
+                                       gpu::BarrierBufferDescriptor{readback.get(), gpu::BufferState::Undefined, gpu::BufferState::CopyDestination}});
+    command->CopyBufferToBuffer(readback.get(), 0, upload.get(), 0, payload.size());
+    gpu::test::Barrier(*command.Get(), {gpu::BarrierBufferDescriptor{readback.get(), gpu::BufferState::CopyDestination, gpu::BufferState::HostRead}});
+    command->End();
+    pipe.BeforeGraph = command;
+    presenter.RequestRecreate();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    const auto status = presenter.GetLastStatus();
+    if (status == Status::RetryLater) context.GetQueue().Wait();
+    presenter.Shutdown();
+    EXPECT_EQ(gpu::test::MapAndRead(*readback), (vector<byte>{payload.begin(), payload.end()}));
+    if (status == Status::RetryLater && !gpu::test::IsBackendRequired(GetParam()))
+        GTEST_SKIP() << "Native presentation unavailable on this desktop";
+    EXPECT_TRUE(status == Status::Success || status == Status::Suboptimal) << gpu::format_as(status);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, SurfacePresenterGpuTest, testing::ValuesIn(gpu::test::AllBackends), gpu::test::BackendParamName);

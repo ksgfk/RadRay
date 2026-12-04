@@ -48,6 +48,8 @@ public:
     void UpdateHostState(const SurfaceHostState& state) noexcept;
     void SetConfig(const SurfacePresenterConfig& config) noexcept;
     void RequestCreateRetry() noexcept;
+    // 在下次可呈现帧重建交换链或重试建链，保留槽级取图信号量。
+    void RequestRecreate() noexcept;
     gpu::SwapChainStatus GetLastStatus() const noexcept;
     bool HasAcquiredFrame() const noexcept;
     gpu::SwapChainDescriptor GetActiveSwapChainDesc() const noexcept;
@@ -90,6 +92,7 @@ private:
     bool _createBlocked{};
     bool _needsBuild{};
     bool _submitted{};
+    bool _hasQueuedPresent{};
     gpu::SwapChainStatus _lastStatus{gpu::SwapChainStatus::RetryLater};
     struct AcquiredBackBuffer {
         RDGBackBufferImportDescriptor Import;

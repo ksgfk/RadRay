@@ -147,6 +147,8 @@ struct SwapChainPresentResult {
 /// 创建后配置不可变。同一原生表面同一时刻最多绑定一条存活的 SwapChain。
 /// 每条 SwapChain 同一时刻至多允许一个尚未 Present 的有效 AcquireNext（Success 或 Suboptimal）。
 /// 销毁前须完成访问后备缓冲的队列工作、重置相关 CommandAllocator 并释放借用纹理的视图。
+/// 健康的非 Vulkan 设备上，Success/Suboptimal 的 Present 向 PresentQueue 入队。销毁前须等待该队列，
+/// 或观测到末次 Present 之后的 GPU 围栏信号完成（可经其他队列的 WaitFences 传递）。
 /// 健康 Vulkan 设备上，交给 Present 的 releaseSemaphore 须存活到所属 SwapChain 销毁完成。
 class SwapChain : public GpuObject, public IDebugName {
 public:

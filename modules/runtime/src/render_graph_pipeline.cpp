@@ -179,7 +179,7 @@ void RenderGraphFramePipeline::UnregisterPresenter(SurfacePresenter& presenter) 
     if (presenter._registeredPipeline.Get() != this) return;
     if (_scheduler && (_scheduler.Get()->_running || _scheduler.Get()->_transitioning))
         RADRAY_ABORT("RenderGraphFramePipeline: unregister presenters outside frame callbacks");
-    if (_scheduler && (presenter._submitted || (presenter.HasAcquiredFrame() && _device.GetDevice().IsDeviceLost())))
+    if (_scheduler && (presenter._submitted || presenter._hasQueuedPresent || (presenter.HasAcquiredFrame() && _device.GetDevice().IsDeviceLost())))
         _scheduler.Get()->DrainSubmittedCommands();
     presenter._submitted = false;
     std::erase(_presenters, &presenter);
@@ -187,6 +187,7 @@ void RenderGraphFramePipeline::UnregisterPresenter(SurfacePresenter& presenter) 
 }
 
 bool RenderGraphFramePipeline::HasOffscreenWork() const noexcept { return _presenters.empty(); }
+bool RenderGraphFramePipeline::AllowPresentWait() const noexcept { return !HasOffscreenWork(); }
 
 bool RenderGraphFramePipeline::PreparePresenters(bool& needDrain) noexcept {
     needDrain = false;
@@ -207,6 +208,7 @@ gpu::SwapChainStatus RenderGraphFramePipeline::AcquirePresenters(FrameSlot& slot
     using Status = gpu::SwapChainStatus;
     if (slot.GetIndex() >= _slotStates.size()) RADRAY_ABORT("RenderGraphFramePipeline: invalid slot index");
     const bool offscreen = HasOffscreenWork();
+    const bool allowWait = AllowPresentWait();
     const auto visible = std::ranges::count_if(_presenters, [](auto* presenter) { return presenter->CanAcquire(); });
     const auto bounded = [&slot](SurfacePresenter& presenter) {
         const auto now = Clock::now();
@@ -217,11 +219,11 @@ gpu::SwapChainStatus RenderGraphFramePipeline::AcquirePresenters(FrameSlot& slot
     bool acquired = false;
     for (auto* presenter : _presenters) {
         if (!presenter->CanAcquire()) continue;
-        const auto result = visible == 1 && !offscreen ? bounded(*presenter) : presenter->TryAcquire(slot, Clock::now());
+        const auto result = visible == 1 && allowWait ? bounded(*presenter) : presenter->TryAcquire(slot, Clock::now());
         if (result == Status::DeviceLost) return result;
         acquired |= presenter->HasAcquiredFrame();
     }
-    if (!offscreen && !acquired && visible > 1) {
+    if (allowWait && !acquired && visible > 1) {
         for (size_t offset = 0; offset < _presenters.size(); ++offset) {
             const auto index = (_pacingCursor + offset) % _presenters.size();
             if (!_presenters[index]->CanAcquire()) continue;

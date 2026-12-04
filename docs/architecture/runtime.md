@@ -106,11 +106,12 @@ FrameScheduler 的调用与析构由宿主串行组织，回调期间禁止重�
 
 宿主将借用原生窗口的 `SurfacePresenter` 注册到 `RenderGraphFramePipeline`，通过 `UpdateHostState` 上报宽、高与可见性。Runtime 借用句柄，宿主拥有窗口。Vulkan 宿主可在 `DeviceContext::Create` 时传入首个表面，让设备选择满足呈现要求的物理设备与 Direct 队列族。
 
-Presenter 在可运行的帧从设备借用 `SwapChainExtension`，用自己的表面和呈现队列创建交换链。同一设备上的 Presenter 共享扩展，各自拥有交换链、信号量和重试状态。尺寸变化和 `Suboptimal` 在 Stretch 下按 `ResizeSettleFrames` 合并，配置变化或表面丢失触发重建。尺寸比较使用上次成功建链的宿主请求，渲染使用 `GetActiveSwapChainDesc()` 返回的实际尺寸。`Unsupported` 或 `InvalidArgument` 锁存建链失败，输出能力改变时宿主可调用 `RequestCreateRetry()`。
+Presenter 在可运行的帧从设备借用 `SwapChainExtension`，用自己的表面和呈现队列创建交换链。同一设备上的 Presenter 共享扩展，各自拥有交换链、信号量和重试状态。尺寸变化和 `Suboptimal` 在 Stretch 下按 `ResizeSettleFrames` 合并，配置变化或表面丢失触发重建。尺寸比较使用上次成功建链的宿主请求，渲染使用 `GetActiveSwapChainDesc()` 返回的实际尺寸。`Unsupported` 或 `InvalidArgument` 锁存建链失败。无链时，宿主可用 `RequestCreateRetry()` 解除锁存。窗口重显等场景可用 `RequestRecreate()` 在下一个可呈现帧重建现有链或重试建链。槽数相同时复用 Vulkan 的槽级 acquire 信号量。
 
-单可见窗口独享有限等待预算。多个窗口先以零预算轮询，全部未就绪时轮流选择一个窗口等待，随后补查其余窗口。有离屏工作时只轮询。每个表面的 `WaitForPresent` 和 `AcquireNext` 共用一次截止时间。在 `SetupGraph` 中为每个已获取的表面调用 `presenter.ImportBackBuffer(graph)`。
+`AllowPresentWait()` 决定是否使用 `PresentWaitTimeoutMs`，默认返回 `!HasOffscreenWork()`。允许等待时，单可见窗口独享预算。多个窗口先轮询，全部未就绪时轮流选择一个窗口等待，再补查其余窗口。每个表面的 `WaitForPresent` 和 `AcquireNext` 共用一次截止时间。
+宿主可同时让 `HasOffscreenWork()` 和 `AllowPresentWait()` 返回 `true`。同一次 `RunFrame()` 会在有限等待后继续执行离屏图，即使所有窗口都未取到图像。在 `SetupGraph` 中仅为本帧已取图的表面调用 `presenter.ImportBackBuffer(graph)`。
 
-重建与提前注销使用 `DrainSubmittedCommands()` 等待已提交槽并重置命令存储。槽内用户对象保留到正常的槽复用或 `WaitIdle()`。Presenter 先释放缓存视图，再销毁交换链，最后释放关联信号量。宿主在帧回调之外注销或调用 `Shutdown()`，随后销毁窗口。调度器先析构时会退休在途槽并解除双向登记。
+重建与提前注销使用 `DrainSubmittedCommands()` 排空已提交槽。健康设备上，已开启的当前槽保留预录制命令，槽内用户对象保留到正常复用或 `WaitIdle()`。Presenter 先释放缓存视图。健康 D3D12 设备上，若旧链曾返回 `Success` 或 `Suboptimal` 的呈现结果，Presenter 接着等待一次 Direct 队列。随后销毁旧链并释放按图像持有的信号量。Vulkan 由后端退休呈现工作。宿主在帧回调之外调用 `Shutdown()` 后可销毁窗口。调度器先析构时会退休在途槽并解除双向登记。
 
 ### 帧内分配与资源释放
 
@@ -337,11 +338,13 @@ CPU 验证在 `test_rdg.cpp`、`test_mapped_buffer_pools.cpp`；GPU 验证在 `t
 `geometry_buffer_pool.h/.cpp` 提供对称的 VertexBufferPool 与 IndexBufferPool。Create 借用设备并复制布局、属性和调试名前缀；
 Allocate 按描述符的 Memory 策略创建 GpuBuffer 页，默认使用 DeviceLocal，池持有页面强引用，空闲区间由 [BestFitAllocator](core-facilities.md#bestfitallocator) 管理。
 池与设备必须晚于所有子分配句柄销毁；释放区间前须完成 GPU 使用并重置相关 command allocator，可将旧 mesh owner 移入 FrameSlot::Emplace。
-分配零元素或创建页失败返回空值；超过默认页容量的请求创建可容纳整段的大页，不跨页切分一次分配。
+分配零元素或创建页失败返回空值。单次请求占用同一页上的连续区间。
 `GetPageCount()` 返回已提交页数。`GetCapacityBytes()`、`GetFreeBytes()`、`GetAllocatedBytes()` 分别返回已提交容量、页内可复用空间和活跃区间的字节数，三者满足容量等于空闲加已分配。Release 下均为 O(1)，Debug 的空闲量查询会逐页核账。所有操作串行调用。
 `TrimEmptyPages()` 撤销全部整页空闲的提交，返回撤销页数，并释放池持有的页面强引用。存活子分配保留原槽号、缓冲与偏移。
 `GetPageIndex()` 返回池内稀疏槽号，空句柄（含移动后的源）返回 0。存活槽号可以大于或等于已提交页数。
 分配按槽号优先尝试已提交页，随后重用首个空槽或追加新页，超大请求也可重提交到空槽。
+
+`MaxPageVertexCapacity` 和 `MaxPageIndexCapacity` 控制对应池的页增长。上限为零或等于初始容量时目标页大小固定，非零上限小于初始容量时 `Create` 返回空值。更大的上限使目标容量从槽 0 的初始值起逐槽翻倍，到上限后保持，空槽重提交仍按原槽号计算。单次请求可超过增长上限。最终页大小受设备非零 `MaxBufferSize` 和顶点流的 32 位字节上限约束，容纳不下整段请求时分配失败。容量统计和 `TrimEmptyPages()` 均按每页实际提交的元素数计算。
 
 VertexBufferPoolDescriptor 指定 VertexStride、VertexStreamBinding、PageVertexCapacity（默认 150,000）、AdditionalUsage 和布局/属性。
 布局必须恰有一个 Vertex 流，binding/stride 与描述符一致，另可有一个 Instance 流；所有布局和属性通过纯几何校验，不依赖 shader Location。
@@ -524,6 +527,8 @@ Frame 0 后更新绿色材质，调用方以当前 registrations 显式同步增
 两个入图方法也接受 `gpu::TextureRegion2D`，可选择单采样颜色纹理的局部矩形或体纹理切片。预留计划须与该区域的宽高深和格式匹配。只指定 mip 和数组层时，预留计划须匹配整个子资源。`Poll` 按块行去掉设备行距填充，返回紧凑字节。
 
 队列独占暂存缓冲。构图至执行期间须保持队列有效，销毁前等待所有已提交读回的 GPU 工作完成，例如调用 `FrameScheduler::WaitIdle()`。取消与提交均推进批次代次。同一请求 ID 可在取消后重用，旧图再调用 Prepare 会失败。放弃的图应停止录制与提交。
+
+宿主在每个实际建图帧的 `ExtractFrameData` 或 `SetupGraph` 中调用一次 `AsyncReadbackQueue::BeginFrame()`。归还的暂存缓冲连续空闲满 8 次调用即释放，`RunFrame()` 跳过建图时保留当前帧龄。预留时选择容量足够且位于请求桶内的最小空闲缓冲。请求不超过 4096 字节时，桶上限按 256 字节向上取整，更大请求取下一个可容纳它的二次幂，上限受设备的非零 `MaxBufferSize` 约束。未命中时按实际请求字节数新建缓冲，其他空闲缓冲继续按帧龄淘汰。
 
 `ReserveBuffer` 按字节数预留，`EnqueueReservedBuffer` 在逻辑缓冲的指定偏移登记拷贝，`EnqueueBuffer` 合并两步。源须声明 CopySource 并满足拷贝偏移对齐。Prepare 解析实际源和目标切片，动态源过短时跳过拷贝，屏障仍会使用暂存缓冲。结果的 Texture.Width 为零，PackedByteSize 为请求字节数。
 

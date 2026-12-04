@@ -56,7 +56,8 @@ public:
             << format_as(LastPresent.Status) << " " << LastPresent.NativeStatusCode;
         if (HasImage(LastPresent.Status)) ++SuccessfulPresents;
     }
-    void SubmitImage(const SwapChainAcquireResult& image, bool copy = false, Nullable<Buffer*> readback = nullptr, std::optional<uint64_t> id = std::nullopt) {
+    void SubmitImage(const SwapChainAcquireResult& image, bool copy = false, Nullable<Buffer*> readback = nullptr,
+                     std::optional<uint64_t> id = std::nullopt, Nullable<Fence*> renderFence = nullptr) {
         ASSERT_TRUE(image.BackBuffer);
         ASSERT_LT(image.BackBufferIndex, Chain->GetBackBufferCount());
         auto* texture = image.BackBuffer.Get();
@@ -91,10 +92,13 @@ public:
         CommandBuffer* commands[]{record.Commands.get()};
         VulkanBinarySemaphore* signal = Releases.empty() ? nullptr : Releases[image.BackBufferIndex].get();
         VulkanBinarySemaphoreWaitDescriptor wait{Acquire.get(), useCopy ? PipelineStage::Copy : PipelineStage::ColorAttachment};
-        ASSERT_TRUE(Queue.Submit({.CmdBuffers = commands, .VulkanWaitSemaphores = {&wait, Acquire ? 1u : 0u}, .VulkanSignalSemaphores = {&signal, signal ? 1u : 0u}}));
+        const FenceSignalDescriptor rendered{renderFence.Get(), 1};
+        ASSERT_TRUE(Queue.Submit({.CmdBuffers = commands, .SignalFences = {&rendered, renderFence ? 1u : 0u},
+                                  .VulkanWaitSemaphores = {&wait, Acquire ? 1u : 0u}, .VulkanSignalSemaphores = {&signal, signal ? 1u : 0u}}));
+        if (renderFence) renderFence->Wait(1);
         NextId = id.value_or(NextId + 1);
         LastPresent = Chain->Present(signal, NextId);
-        Queue.Wait();
+        if (!renderFence) Queue.Wait();
         record.Allocator->Reset();
     }
     Device& DeviceRef;
@@ -177,6 +181,75 @@ TEST_P(SwapChainBackBufferTest, OnlyTheLiveChainPreventsDeviceDestruction) {
     chain.reset();
     device.Destroy();
     EXPECT_FALSE(device.IsValid());
+}
+
+TEST_P(SwapChainBackBufferTest, OnlyGpuCompletionAfterPresentRetiresTheChain) {
+    if (GetParam() != GpuBackend::D3D12) GTEST_SKIP() << "DXGI presentation queue";
+    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
+    auto& chain = *Resources->Chain;
+    auto& queue = Resources->Queue;
+    auto fence = GetDevice().CreateFence().Unwrap();
+    const auto drain = MakeScopeGuard([&] { queue.Wait(); });
+    auto image = chain.AcquireNext(nullptr, 2000);
+    ASSERT_TRUE(HasImage(image.Status));
+    ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image, false, nullptr, {}, fence.get()));
+    if (Resources->LastPresent.Status == SwapChainStatus::RetryLater && !test::IsBackendRequired(GetParam()))
+        GTEST_SKIP() << "DXGI present was not queued: " << Resources->LastPresent.NativeStatusCode;
+    ASSERT_TRUE(HasImage(Resources->LastPresent.Status)) << Resources->LastPresent.NativeStatusCode;
+    chain.Destroy();
+    ASSERT_TRUE(chain.IsValid());
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+
+    FenceSignalDescriptor signal{fence.get(), 2};
+    ASSERT_TRUE(queue.Submit({.SignalFences = {&signal, 1}}));
+    ASSERT_TRUE(fence->Signal(2));
+    ASSERT_EQ(fence->WaitForStatus(2, 0), FenceStatus::Completed);
+    chain.Destroy();
+    ASSERT_TRUE(chain.IsValid());
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+
+    signal.Value = 3;
+    ASSERT_TRUE(queue.Submit({.SignalFences = {&signal, 1}}));
+    ASSERT_EQ(fence->WaitForStatus(3, UINT64_MAX), FenceStatus::Completed);
+    chain.Destroy();
+    EXPECT_FALSE(chain.IsValid());
+}
+
+TEST_P(SwapChainBackBufferTest, CopyQueueCanRelayPresentationCompletion) {
+    if (GetParam() != GpuBackend::D3D12) GTEST_SKIP() << "DXGI presentation queue";
+    auto device = OpenDevice(GetParam(), 1, true, 1);
+    ASSERT_TRUE(device);
+    PresentationResources resources{*device.Get()};
+    Request.PresentQueue = &resources.Queue;
+    ASSERT_NO_FATAL_FAILURE(resources.Create(Request));
+    auto copy = device->GetCommandQueue(QueueType::Copy, 0);
+    ASSERT_TRUE(copy);
+    auto a = device->CreateFence().Unwrap();
+    auto b = device->CreateFence().Unwrap();
+    const auto drain = MakeScopeGuard([&] { resources.Queue.Wait(); copy->Wait(); });
+    auto image = resources.Chain->AcquireNext(nullptr, 2000);
+    ASSERT_TRUE(HasImage(image.Status));
+    ASSERT_NO_FATAL_FAILURE(resources.SubmitImage(image, false, nullptr, {}, a.get()));
+    if (resources.LastPresent.Status == SwapChainStatus::RetryLater && !test::IsBackendRequired(GetParam()))
+        GTEST_SKIP() << "DXGI present was not queued";
+    ASSERT_TRUE(HasImage(resources.LastPresent.Status)) << resources.LastPresent.NativeStatusCode;
+    FenceSignalDescriptor presented{a.get(), 2}, relayed{b.get(), 1};
+    FenceWaitDescriptor wait{a.get(), 2};
+    ASSERT_TRUE(resources.Queue.Submit({.SignalFences = {&presented, 1}}));
+    ASSERT_TRUE(copy->Submit({.WaitFences = {&wait, 1}, .SignalFences = {&relayed, 1}}));
+    ASSERT_TRUE(a->Signal(2));
+    b->Wait(1);
+    resources.Chain->Destroy();
+    ASSERT_TRUE(resources.Chain->IsValid());
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+
+    presented.Value = wait.Value = 3;
+    relayed.Value = 2;
+    ASSERT_TRUE(resources.Queue.Submit({.SignalFences = {&presented, 1}}));
+    ASSERT_TRUE(copy->Submit({.WaitFences = {&wait, 1}, .SignalFences = {&relayed, 1}}));
+    b->Wait(2);
+    resources.Chain->Destroy();
+    EXPECT_FALSE(resources.Chain->IsValid());
 }
 
 TEST_P(SwapChainBackBufferTest, ManagedViewsAndPresentationWaitsRetainTheirOwners) {

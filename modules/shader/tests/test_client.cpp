@@ -4,9 +4,11 @@
 #include "compiler_test_utils.h"
 #include "dxc_test_environment.h"
 
+#include <algorithm>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <radray/file.h>
+#include <radray/gpu/types.h>
 #ifdef __linux__
 #include <csignal>
 #include <fstream>
@@ -67,8 +69,6 @@ TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvInWorkerAndPreservesHostSt
 #endif
     Client client;
     ASSERT_TRUE(client.IsAvailable());
-    CompileVariantRequest request;
-    request.SourceName = "isolation.hlsl";
     constexpr std::string_view source = R"hlsl(
 struct Element { float4 Value; };
 struct Params { float4x4 Transform; Element Entries[2]; };
@@ -86,28 +86,57 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     return result;
 }
 )hlsl";
-    request.RootSource = ToBytes(source);
-    request.Targets = ShaderTargetMask::All;
-    ASSERT_TRUE(Discover(client, source).Succeeded());
-    auto compiled = client.CompileVariant(request, {});
+    const VariantInput variantInput{
+        .SourceName = "isolation.hlsl",
+        .Source = ToBytes(source),
+        .Targets = ShaderTargetMask::All,
+        .Policy = {.ShaderModel = 610}};
+    const auto compiled = DiscoverAndCompile(client, variantInput, {});
     ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
-    const auto& stage = compiled.Value->back().Stages.front();
+    const auto& lanes = *compiled.Value;
+    ASSERT_EQ(lanes.size(), 2u);
+    for (const auto& lane : lanes) {
+        SCOPED_TRACE(static_cast<uint32_t>(lane.Target));
+        ASSERT_FALSE(lane.Bytecode.empty());
+        ASSERT_EQ(lane.Stages.size(), 1u);
+        EXPECT_EQ(lane.Stages.front().Stage, ShaderStage::Vertex);
+        EXPECT_EQ(lane.Stages.front().EntryPoint, "VSMain");
+        ASSERT_FALSE(lane.Stages.front().Bytecode.empty());
+    }
+    const auto dxLane = std::ranges::find(lanes, ShaderTarget::DXIL, &CompileTargetLane::Target);
+    const auto vkLane = std::ranges::find(lanes, ShaderTarget::SPIRV, &CompileTargetLane::Target);
+    ASSERT_NE(dxLane, lanes.end());
+    ASSERT_NE(vkLane, lanes.end());
+    const auto& stage = vkLane->Stages.front();
     SpirvImportRequest input{{{stage.Stage, stage.EntryPoint, stage.Bytecode}}, {{0, "POSITION", 0}}};
     auto imported = client.ImportSpirv(input);
     ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
     EXPECT_EQ(imported.Value->Bytecode, stage.Bytecode);
+    ASSERT_EQ(imported.Value->Stages.size(), 1u);
     EXPECT_EQ(imported.Value->Stages.front().EntryPoint, stage.EntryPoint);
     const auto options = [](const CompileTargetLane& lane) {
         WireMetadataEnvelope envelope{};
         DecodeShaderMetadataEnvelope(std::span{lane.Metadata}.first(sizeof(envelope)), envelope);
         return ShaderArtifactDecodeOptions{lane.Target, envelope.GpuArtifact, kShaderToolchainIdentity};
     };
-    const auto& dxLane = compiled.Value->front();
-    auto dx = DecodeDxilShaderArtifact(dxLane.Metadata, options(dxLane));
-    auto vk = DecodeSpirvShaderArtifact(imported.Value->Metadata, options(*imported.Value));
+    auto dx = DecodeDxilShaderArtifact(dxLane->Metadata, options(*dxLane));
+    auto vk = DecodeSpirvShaderArtifact(vkLane->Metadata, options(*vkLane));
     ASSERT_TRUE(dx.Succeeded()) << dx.Diagnostics;
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
-    ShaderVariantArtifacts variant{"Default", &*dx.Value, &*vk.Value};
+    for (const auto* artifact : {&dx.Value->Generic(), &vk.Value->Generic()}) {
+        SCOPED_TRACE(static_cast<uint32_t>(artifact->Envelope().Target));
+        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, kShaderToolchainIdentity);
+        EXPECT_EQ(artifact->Envelope().StageMask, kVertexBit);
+        const auto constants = artifact->FindBinding("Constants");
+        ASSERT_TRUE(constants.has_value());
+        EXPECT_EQ(DecodeBindingKind(constants->Record.Type), gpu::BindingKind::CBuffer);
+        EXPECT_EQ(constants->Record.Group, 0u);
+        EXPECT_EQ(constants->Record.Binding, 0u);
+        EXPECT_EQ(constants->Record.StageMask, kVertexBit);
+    }
+    auto importedVk = DecodeSpirvShaderArtifact(imported.Value->Metadata, options(*imported.Value));
+    ASSERT_TRUE(importedVk.Succeeded()) << importedVk.Diagnostics;
+    ShaderVariantArtifacts variant{"Default", &*dx.Value, &*importedVk.Value};
     auto family = ReflectShaderFamily(std::span{&variant, 1}, {.AllowTargetOnlyBindings = true});
     ASSERT_TRUE(family.Succeeded()) << family.Diagnostics;
     ASSERT_EQ(family.Value->SharedLayout.PushConstants.size(), 1u);
@@ -168,7 +197,11 @@ TEST(RadRayShaderCompilerClient, LoadsCanonicalCompilerLibrary) {
     const Client client;
 
     EXPECT_EQ(client.IsAvailable(), test::IsDxcRuntimeExpected());
-    EXPECT_EQ(client.GetToolchainIdentity().has_value(), test::IsDxcRuntimeExpected());
+    const auto identity = client.GetToolchainIdentity();
+    ASSERT_EQ(identity.has_value(), test::IsDxcRuntimeExpected());
+    if (identity) {
+        EXPECT_EQ(identity->ToHex(), "19020a017261647261792d312e313000");
+    }
 }
 
 TEST(RadRayShaderCompilerClient, MissingLibraryIsUnavailable) {
@@ -303,17 +336,21 @@ TEST(RadRayShaderCompilerClient, DiscoveryAcceptsEverySupportedShaderModel) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
     ASSERT_TRUE(client.IsAvailable());
-    for (uint32_t shaderModel = 60; shaderModel <= 69; ++shaderModel) {
-        const auto discovery = client.DiscoverSourceContract(
-            shader::SourceContractRequest{
-                .SourceName = "client/vertex_only.hlsl",
-                .RootSource = ToBytes(kVertexOnlySource),
-                .Defines = {},
-                .Targets = shader::ShaderTargetMask::All,
-                .Policy = {.ShaderModel = shaderModel}},
-            {});
-
+    SourceContractRequest request{
+        .SourceName = "client/vertex_only.hlsl",
+        .RootSource = ToBytes(kVertexOnlySource),
+        .Defines = {},
+        .Targets = ShaderTargetMask::All};
+    for (const uint32_t shaderModel : {60u, 61u, 62u, 63u, 64u, 65u, 66u, 67u, 68u, 69u, 610u}) {
+        request.Policy.ShaderModel = shaderModel;
+        const auto discovery = client.DiscoverSourceContract(request, {});
         EXPECT_TRUE(discovery.Succeeded()) << "SM " << shaderModel << ": " << discovery.Diagnostics;
+    }
+    for (const uint32_t shaderModel : {600u, 611u, 70u}) {
+        request.Policy.ShaderModel = shaderModel;
+        const auto discovery = client.DiscoverSourceContract(request, {});
+        EXPECT_FALSE(discovery.Succeeded()) << "SM " << shaderModel;
+        EXPECT_FALSE(discovery.Diagnostics.empty()) << "SM " << shaderModel;
     }
 }
 

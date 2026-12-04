@@ -935,6 +935,12 @@ DXGI 按所请求的色彩空间查询交换链的呈现支持度。输出的活
 
 成功呈现释放当前令牌。`DXGI_ERROR_WAS_STILL_DRAWING` 和 `DXGI_STATUS_OCCLUDED` 映射为 `RetryLater`，消耗本次 Acquire、保留令牌，调用方下次重新取图。结果保留原始 HRESULT。[DXGI 呈现标志](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-present)
 
+健康设备销毁交换链前，调用方须确认呈现队列已完成末次 `Success` 或 `Suboptimal` 的 `Present`。可调用 `PresentQueue->Wait()`，也可在该次呈现之后提交 GPU 围栏信号，通过 `Fence::Wait`、`WaitForStatus` 或 `GetCompletedValue` 观测完成值。另一条队列可用 `WaitFences` 等待源信号、发出自己的信号，将完成信息传给宿主。
+
+RHI 校验为已入队的呈现记录队列世代。`RetryLater` 保留上一次的世代。CPU 的 `Fence::Signal` 会使其覆盖的待确认 GPU 信号失去证明作用，包括已经转交其他队列的等待。销毁时，若已观测的完成世代仍落后于末次呈现，校验层拒绝销毁，交换链保持有效。
+
+在非活动 Win32 桌面上，`DXGI_STATUS_OCCLUDED` 映射为 `RetryLater` 后，原生队列仍可能引用后备缓冲。需要紧接着销毁旧链的宿主可显式等待呈现队列。
+
 ## 视口：两个后端都原样透传
 
 `SetViewport(Viewport)` 在 D3D12 直填 `D3D12_VIEWPORT`，在 Vulkan 直填 `VkViewport`，
@@ -1085,7 +1091,7 @@ Vulkan 的平台 WSI 头只在后端实现中使用。Linux 的 XCB、Xlib 与 W
 | `test_texture_view.cpp` | `TextureViewTest` |
 | `test_external_resource.cpp` | `ExternalResourceTest`（实例名 `Routes`） |
 | `test_vulkan_device_features.cpp` | `VulkanDeviceFeaturePolicy` |
-| `test_swapchain.cpp` | 真实窗口取呈与重建、托管视图、allocator 引用、sRGB 像素读回与 DXGI 延迟令牌 |
+| `test_swapchain.cpp` | 真实窗口取呈与重建、托管视图、allocator 引用、sRGB 像素读回、DXGI 延迟令牌及直接与跨队列的呈现退休 |
 | `test_vulkan_swapchain.cpp` | Vulkan 格式、呈现队列族、故障注入与关闭顺序 |
 
 各 suite 的覆盖内容、GPU 测试环境变量与跳过规则见[gpu_impl 测试](../guide/build-test.md#gpu_impl-测试)。

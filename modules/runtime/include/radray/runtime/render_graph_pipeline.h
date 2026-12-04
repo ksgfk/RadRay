@@ -39,6 +39,8 @@ public:
     void RegisterPresenter(SurfacePresenter& presenter);
     void UnregisterPresenter(SurfacePresenter& presenter) noexcept;
     virtual bool HasOffscreenWork() const noexcept;
+    // 是否给可见表面分配等待预算。默认在有离屏工作时轮询。
+    virtual bool AllowPresentWait() const noexcept;
     bool PreparePresenters(bool& needDrain) noexcept final;
     bool RecreatePresenters() noexcept final;
     gpu::SwapChainStatus AcquirePresenters(FrameSlot& slot) noexcept final;

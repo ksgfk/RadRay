@@ -127,6 +127,100 @@ TEST(GeometryBufferPool, SparseSlotsPreserveLivePagesAndCommittedBytes) {
     CheckSparsePageAccounting(*indices, device);
 }
 
+TEST(GeometryBufferPool, SteppedVertexPagesAccountForTrimAndRecommitBySlot) {
+    PoolDevice device;
+    const array layouts{VertexBufferLayout{0, 4, VertexStepMode::Vertex}};
+    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32}};
+    VertexBufferPoolDescriptor desc{.VertexStride = 4, .PageVertexCapacity = 64, .Layouts = layouts, .Attributes = attributes};
+    desc.MaxPageVertexCapacity = 63;
+    EXPECT_FALSE(VertexBufferPool::Create(device, desc));
+    desc.MaxPageVertexCapacity = 256;
+    auto pool = VertexBufferPool::Create(device, desc).Unwrap();
+    const array<uint32_t, 4> capacities{64, 128, 256, 256};
+    vector<VertexBufferSubAllocation> pages;
+    for (auto capacity : capacities) {
+        auto first = pool->Allocate(1);
+        ASSERT_TRUE(first);
+        EXPECT_EQ(first->GetBuffer()->GetDesc().Size, capacity * 4u);
+        auto rest = pool->Allocate(capacity - 1);
+        ASSERT_TRUE(rest);
+        EXPECT_EQ(first->GetPageIndex(), rest->GetPageIndex());
+        pages.push_back(std::move(*first));
+        pages.push_back(std::move(*rest));
+    }
+    const auto expectBytes = [&](uint32_t capacity, uint32_t free, uint32_t allocated) {
+        EXPECT_EQ(pool->GetCapacityBytes(), capacity * 4u);
+        EXPECT_EQ(pool->GetFreeBytes(), free * 4u);
+        EXPECT_EQ(pool->GetAllocatedBytes(), allocated * 4u);
+    };
+    expectBytes(704, 0, 704);
+    pages[2] = {};
+    pages[3] = {};
+    expectBytes(704, 128, 576);
+    EXPECT_EQ(pool->TrimEmptyPages(), 1u);
+    expectBytes(576, 0, 576);
+    auto recommitted = pool->Allocate(1);
+    ASSERT_TRUE(recommitted);
+    EXPECT_EQ(recommitted->GetPageIndex(), 1u);
+    EXPECT_EQ(recommitted->GetBuffer()->GetDesc().Size, 128u * 4);
+    expectBytes(704, 127, 577);
+}
+
+TEST(GeometryBufferPool, IndexPageGrowthSaturatesEvenAtHighSlots) {
+    PoolDevice device;
+    auto pool = IndexBufferPool::Create(device, {.PageIndexCapacity = 65536, .MaxPageIndexCapacity = 100000}).Unwrap();
+    vector<IndexBufferSubAllocation> pages;
+    for (uint32_t slot = 0; slot <= 64; ++slot) {
+        const auto capacity = slot == 0 ? 65536u : 100000u;
+        auto first = pool->Allocate(1);
+        ASSERT_TRUE(first);
+        ASSERT_EQ(first->GetBuffer()->GetDesc().Size, uint64_t{capacity} * 4);
+        EXPECT_EQ(first->GetPageIndex(), slot);
+        auto rest = pool->Allocate(capacity - 1);
+        ASSERT_TRUE(rest);
+        pages.push_back(std::move(*first));
+        pages.push_back(std::move(*rest));
+    }
+}
+
+TEST(GeometryBufferPool, PageTargetsRespectRequestsAndDeviceLimits) {
+    PoolDevice device;
+    device.Capabilities.Limits.MaxBufferSize = 50;
+    IndexBufferPoolDescriptor desc{.IndexStride = 4, .PageIndexCapacity = 8, .MaxPageIndexCapacity = 7};
+    EXPECT_FALSE(IndexBufferPool::Create(device, desc));
+    desc.MaxPageIndexCapacity = 8;
+    auto fixed = IndexBufferPool::Create(device, desc).Unwrap();
+    auto full = fixed->Allocate(8);
+    auto next = fixed->Allocate(1);
+    ASSERT_TRUE(full && next);
+    EXPECT_EQ(next->GetBuffer()->GetDesc().Size, 32u);
+    auto large = fixed->Allocate(12);
+    ASSERT_TRUE(large);
+    EXPECT_EQ(large->GetBuffer()->GetDesc().Size, 48u);
+    desc.MaxPageIndexCapacity = UINT32_MAX;
+    auto growing = IndexBufferPool::Create(device, desc).Unwrap();
+    auto first = growing->Allocate(8);
+    auto second = growing->Allocate(1);
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(second->GetBuffer()->GetDesc().Size, 48u);
+    EXPECT_FALSE(growing->Allocate(13));
+    EXPECT_EQ(growing->GetPageCount(), 2u);
+}
+
+TEST(GeometryBufferPool, VertexPageGrowthFitsThe32BitStreamSize) {
+    PoolDevice device;
+    const array layouts{VertexBufferLayout{0, 4, VertexStepMode::Vertex}};
+    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32}};
+    constexpr uint32_t initial = (UINT32_MAX / 4) / 2 + 1;
+    auto pool = VertexBufferPool::Create(device, {.VertexStride = 4, .PageVertexCapacity = initial, .Layouts = layouts,
+                                                 .Attributes = attributes, .MaxPageVertexCapacity = UINT32_MAX}).Unwrap();
+    auto first = pool->Allocate(initial);
+    auto next = pool->Allocate(1);
+    ASSERT_TRUE(first && next);
+    EXPECT_EQ(next->GetBuffer()->GetDesc().Size, (uint64_t{UINT32_MAX} / 4) * 4);
+    EXPECT_FALSE(pool->Allocate(UINT32_MAX / 4 + 1));
+}
+
 TEST(GeometryBufferPool, RecommittedVertexPageBindsItsNewBuffer) {
     PoolDevice device;
     const array layouts{VertexBufferLayout{3, 12, VertexStepMode::Vertex}};

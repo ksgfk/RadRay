@@ -40,7 +40,8 @@ protected:
     // Returns null after skipping when the backend is not built or has no usable adapter,
     // and after failing when the backend is listed in RADRAY_TEST_REQUIRED_BACKENDS or
     // initialization fails on an available adapter.
-    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true);
+    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true,
+                                 uint32_t d3d12CopyQueueCount = 0);
 
     uint32_t TakeRhiValidationErrors() noexcept { return _rhiErrors.exchange(0); }
 
@@ -50,7 +51,7 @@ private:
                             UnsupportedTopology,
                             Failed };
 
-    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
+    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation, uint32_t copyQueueCount);
     OpenStatus CreateVulkanDevice(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
     OpenStatus AddDevice(Nullable<shared_ptr<Device>> device, string& reason);
 

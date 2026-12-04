@@ -12,8 +12,9 @@ target lanes，将已解码 artifact 合并为拥有型布局。runtime 的 Shad
 布局与参数 ABI、稳定槽位、原生兼容性和共享策略由调用方负责，见 [RHI 绑定模型](render-rhi.md#绑定模型)。
 
 当前 metadata schema 为 10，decoder 拒绝其他 schema 版本。
-RadRay DXC package 为 `1.9.2609.radray.5`（基于 upstream `v1.9.2609`），extension ABI 为 6，
-wire 的 `kShaderToolchainIdentity` 为 `0x0000000001090217`。`project_manifest.json` 按 `EnforceHash` 固定正式发布归档的 hash。
+RadRay DXC package 为 `1.10.2611.radray.2`（基于 upstream `v1.10.2611`），extension ABI 为 6，
+compile 请求的 wire schema 为 2，discovery 请求的 wire schema 为 3。
+artifact metadata 的 64 位 `kShaderToolchainIdentity` 为 `0x00000000010a0219`。`project_manifest.json` 按 `EnforceHash` 固定正式发布归档的 hash。
 
 正式 SDK 是独立构建并安装的 RadRay DXC fork package。
 `radrayshader` / `RadRay::shader` 统一提供编译契约、DXC client、artifact 解码、类型树、布局和家族反射，
@@ -67,6 +68,10 @@ Variant 是一组 target-independent keyword assignments；Compiled Variant arti
 entry topology 在合法 keyword domain 内保持不变；keyword 可以改变资源使用和函数体，不能
 让 entry 声明只在部分 Variant 出现。discovery 与 compile 共享 Defines、CompilePolicy 和
 include 配置，语义由 Clang/DXC frontend 校验，不再建立独立的 source/metadata scanner。
+
+`CompilePolicy::ShaderModel` 默认为 60。discovery 与 compile 原样传递这个 `uint32_t`，
+由 SDK 内的 DXC 原生 profile 表判定支持范围。当前 SDK 接受 60 至 69（SM 6.0 至 6.9）
+以及 610（SM 6.10），拒绝非规范编码 600，以及尚未支持的 611（SM 6.11）和 70（SM 7.0）。
 
 `ShaderAsset::Compile` 将 `virtual://host/path` 映射为逻辑源名 `host/path`，使用外部 Client 发现一次契约，再以相同编译选项编译当前设备目标的各变体。typed artifact 解码后由 `ReflectShaderFamily` 生成布局，stage 字节码经 `ShaderAsset::Create` 创建 GPU 对象。诊断随结果返回。
 
@@ -302,7 +307,7 @@ gpu_impl 测试覆盖手写显式布局和双后端真实 compute PSO、dispatch
 runtime 要求 gpu_impl 与 shader；examples 要求 runtime。gpu 随 core 提供，没有独立构建开关。
 
 compiler 配置通过 `find_package(RadRayDXC CONFIG REQUIRED GLOBAL COMPONENTS Headers)`
-检查版本 `1.9.2609.radray.5` 和 `RadRayDXC::Headers` 提供的 `dxc/dxcapi_radrayext.h`。
+精确检查上述包版本和 `RadRayDXC::Headers` 提供的 `dxc/dxcapi_radrayext.h`。
 设置仓库依赖三元组时，查找提示为 `SDKs/radray_dxc/extracted`，也可用 `RADRAY_DXC_ROOT` 指定包。
 `tools/fetch_sdks.py restore` 负责 manifest 的版本锁定与 SHA-256 校验；主工程不自动恢复或构建依赖。
 
@@ -312,10 +317,11 @@ compiler 配置通过 `find_package(RadRayDXC CONFIG REQUIRED GLOBAL COMPONENTS 
 
 Linux x64 通过 ELF 加载 `libdxcompiler.so`，SDK 的 `lib/` 同时提供 `libdxil.so`。Linux preset 在构建与测试时设置 `LD_LIBRARY_PATH`，Windows preset 设置 `PATH`。Linux 的 ZIP restore 保留 `bin/dxc` 的执行权限。归档文件名、版本与 SHA-256 见仓库根的 `project_manifest.json`。IDE 和手动运行入口见[开发时加载运行库](../guide/build-test.md#开发时加载运行库)。
 
-client handshake 校验 RadRay extension 的 ABI、schema、工具链主次版本 1.9 及非零工具链身份；
-它不将整个 128 位身份与固定值比较。artifact decoder 只在调用方传入非零 `ExpectedToolchainIdentity` 时
-比较 wire 的 64 位工具链身份，该选项默认 0。stock DXC
-不会被当作兼容 compiler。
+worker 通过 `GetAbiInfo` 校验 extension ABI、metadata schema、工具链主次版本 1.10 和非零的 128 位运行时身份。
+client 握手时核对 ABI、schema 和主次版本，并通过 `GetToolchainIdentity()` 返回 worker 加载的身份。
+该 SDK 的身份按字节顺序为 `19 02 0a 01 72 61 64 72 61 79 2d 31 2e 31 30 00`。
+artifact decoder 在调用方传入非零 `ExpectedToolchainIdentity` 时比较 metadata 的 64 位身份，
+不匹配即拒绝解码。该选项默认 0，表示跳过身份比较。
 子工程默认开启 shader、关闭 shader CLI；功能开关和宿主示例见
 [作为子工程引用](../guide/build-test.md#作为子工程引用)。
 
@@ -330,8 +336,8 @@ client handshake 校验 RadRay extension 的 ABI、schema、工具链主次版�
   "version": 1,
   "variants": [{
     "name": "Default",
-    "dxil": {"path": "shader.dxil.bin", "gpuArtifactHash": "32位十六进制字符串", "toolchainIdentity": 17367573},
-    "spirv": {"path": "shader.spirv.bin", "gpuArtifactHash": "32位十六进制字符串", "toolchainIdentity": 17367573}
+    "dxil": {"path": "shader.dxil.bin", "gpuArtifactHash": "32位十六进制字符串", "toolchainIdentity": 17433113},
+    "spirv": {"path": "shader.spirv.bin", "gpuArtifactHash": "32位十六进制字符串", "toolchainIdentity": 17433113}
   }],
   "policy": {
     "allowTargetOnlyBindings": false,

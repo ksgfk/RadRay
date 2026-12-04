@@ -231,14 +231,17 @@ TEST(RadRayShaderArtifact, RejectsUnexpectedGpuArtifact) {
     EXPECT_FALSE(decoded.Diagnostics.empty());
 }
 
-TEST(RadRayShaderArtifact, RejectsToolchainIdentityMismatch) {
-    SyntheticArtifact artifact = MakeArtifact();
-    artifact.ToolchainIdentity = kShaderToolchainIdentity + 1;
+TEST(RadRayShaderArtifact, RejectsPreviousToolchainIdentity) {
+    for (const auto target : {ShaderTarget::DXIL, ShaderTarget::SPIRV}) {
+        SCOPED_TRACE(static_cast<uint32_t>(target));
+        SyntheticArtifact artifact = MakeArtifact(target);
+        artifact.ToolchainIdentity = 0x0000000001090217ull;
 
-    const auto decoded = Decode(artifact);
+        const auto decoded = Decode(artifact);
 
-    EXPECT_FALSE(decoded.Succeeded());
-    EXPECT_NE(decoded.Diagnostics.find("toolchain"), string::npos);
+        EXPECT_FALSE(decoded.Succeeded());
+        EXPECT_NE(decoded.Diagnostics.find("toolchain identity mismatch"), string::npos);
+    }
 }
 
 TEST(RadRayShaderArtifact, ZeroExpectedToolchainIdentitySkipsCheck) {

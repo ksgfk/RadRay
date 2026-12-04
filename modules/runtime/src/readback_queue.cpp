@@ -1,6 +1,7 @@
 #include <radray/runtime/readback_queue.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -29,6 +30,11 @@ AsyncReadbackQueue::AsyncReadbackQueue(gpu::Device& device, size_t maxActiveRequ
 bool AsyncReadbackQueue::HasRequest(uint64_t id) const noexcept { return _requests.contains(id); }
 size_t AsyncReadbackQueue::GetActiveRequestCount() const noexcept { return _requests.size(); }
 
+void AsyncReadbackQueue::BeginFrame() noexcept {
+    for (auto& storage : _free) ++storage.IdleFrames;
+    std::erase_if(_free, [](const Storage& storage) { return storage.IdleFrames >= 8; });
+}
+
 bool AsyncReadbackQueue::ReserveTexture(uint64_t id, const ReadbackTexturePlan& plan) {
     if (!plan.Width || !plan.Height || !plan.Depth || gpu::IsDepthStencilFormat(plan.Format)) return false;
     const auto block = gpu::GetTextureFormatBlockInfo(plan.Format);
@@ -51,14 +57,20 @@ bool AsyncReadbackQueue::Reserve(uint64_t id, const ReadbackResultInfo& info, ui
     const uint64_t size = pitch * rows;
     const auto limit = _device.GetCapabilities().Limits.MaxBufferSize;
     if (limit && size > limit) return false;
+    uint64_t maxReusable = limit ? limit : std::numeric_limits<uint64_t>::max();
+    if (size <= 4096)
+        maxReusable = std::min(maxReusable, ((size + 255) / 256) * 256);
+    else if (size <= (uint64_t{1} << 63))
+        maxReusable = std::min(maxReusable, std::bit_ceil(size));
     Storage staging;
     auto best = _free.end();
     for (auto it = _free.begin(); it != _free.end(); ++it) {
         const auto available = it->Buffer->GetDesc().Size;
-        if (available >= size && (best == _free.end() || available < best->Buffer->GetDesc().Size)) best = it;
+        if (available >= size && available <= maxReusable && (best == _free.end() || available < best->Buffer->GetDesc().Size)) best = it;
     }
     if (best != _free.end()) {
         staging = std::move(*best);
+        staging.IdleFrames = 0;
         _free.erase(best);
     } else {
         auto buffer = _device.CreateBuffer({.Size = size, .Memory = gpu::MemoryType::HostReadBack, .Usage = gpu::BufferUse::CopyDestination | gpu::BufferUse::MapRead});
@@ -66,7 +78,6 @@ bool AsyncReadbackQueue::Reserve(uint64_t id, const ReadbackResultInfo& info, ui
         staging.Mapped = static_cast<const byte*>(buffer->GetMappedData().Get());
         if (!staging.Mapped) return false;
         staging.Buffer = buffer.Release();
-        if (!_free.empty()) _free.pop_back();
     }
     _requests.emplace(id, Request{info, std::move(staging), pitch, rows});
     return true;
@@ -171,9 +182,14 @@ bool AsyncReadbackQueue::EnqueueTexture(RDGBuilder& graph, uint64_t id, RDGTextu
     return false;
 }
 
+void AsyncReadbackQueue::Recycle(Storage&& storage) noexcept {
+    storage.IdleFrames = 0;
+    _free.push_back(std::move(storage));
+}
+
 void AsyncReadbackQueue::ReleaseReservation(uint64_t id) noexcept {
     auto found = _requests.find(id);
-    _free.push_back(std::move(found->second.Staging));
+    Recycle(std::move(found->second.Staging));
     _requests.erase(found);
 }
 
@@ -182,7 +198,7 @@ void AsyncReadbackQueue::CancelUnsubmitted() noexcept {
         if (it->second.Progress == State::Submitted) {
             ++it;
         } else {
-            _free.push_back(std::move(it->second.Staging));
+            Recycle(std::move(it->second.Staging));
             it = _requests.erase(it);
         }
     }
@@ -222,7 +238,7 @@ ReadbackStatus AsyncReadbackQueue::Poll(uint64_t id, uint64_t completed, Readbac
         for (uint64_t row = 0; row < request.Rows; ++row) {
             std::memcpy(destination.Get() + row * result.PackedRowPitch, data + row * request.RowPitch, result.PackedRowPitch);
         }
-        _free.push_back(std::move(request.Staging));
+        Recycle(std::move(request.Staging));
         _requests.erase(found);
     }
     info = result;

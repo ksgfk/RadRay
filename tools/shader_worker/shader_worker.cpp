@@ -49,7 +49,7 @@ private:
 bool IsValidForkAbi(const shader::RadRayDxcAbiInfo& info) noexcept {
     if (info.AbiVersion != shader::kShaderCompilerAbiVersion ||
         info.MetadataSchemaVersion != shader::kShaderMetadataSchemaVersion ||
-        info.ToolchainMajor != 1 || info.ToolchainMinor != 9) {
+        info.ToolchainMajor != 1 || info.ToolchainMinor != 10) {
         return false;
     }
     for (const uint8_t value : info.ToolchainIdentity.Bytes) {

@@ -37,6 +37,7 @@ struct ValidationContext {
     unordered_map<const GpuObject*, ObjectRecord*> Objects;
     size_t LiveOwned{0};
     std::mutex BinaryMutex;
+    std::mutex QueueEpochMutex;
     vector<NativeSurfaceHandle> SwapChainSurfaces;
 
     bool Reject(std::string_view operation, std::string_view reason) const noexcept {
@@ -344,31 +345,100 @@ public:
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
 };
 
+struct QueueTimeline;
+
+struct QueueEpoch {
+    QueueTimeline* Queue;
+    uint64_t Epoch;
+};
+
+struct QueueTimeline {
+    std::atomic<uint64_t> SubmittedEpoch{0}, CompletedEpoch{0};
+    struct Wait {
+        uint64_t Epoch;
+        shared_ptr<QueueEpoch> Source;
+    };
+    vector<Wait> Waits;
+
+    uint64_t NextEpoch() noexcept {
+        const uint64_t epoch = ++SubmittedEpoch;
+        if (!epoch) RADRAY_ABORT("RHI validation: queue epochs exhausted");
+        return epoch;
+    }
+
+    // The device's QueueEpochMutex protects relayed waits and all completion updates.
+    void RetireThrough(uint64_t epoch) noexcept {
+        if (epoch <= CompletedEpoch.load()) return;
+        CompletedEpoch.store(epoch);
+        auto it = Waits.begin();
+        while (it != Waits.end() && it->Epoch <= epoch) {
+            it->Source->Queue->RetireThrough(it->Source->Epoch);
+            ++it;
+        }
+        Waits.erase(Waits.begin(), it);
+    }
+};
+
 class FenceValidation final : public ValidatedObject<Fence> {
 public:
     using ValidatedObject::ValidatedObject;
-    std::mutex SignalMutex;
+    struct GpuSignal {
+        uint64_t Value;
+        QueueEpoch Source;
+        // Created only when another queue waits. A CPU signal can still supersede that wait.
+        shared_ptr<QueueEpoch> Relay;
+    };
+    mutable std::mutex SignalMutex;
+    mutable vector<GpuSignal> PendingGpuSignals;
     uint64_t LastSignal{0};
     bool Signal(uint64_t value) noexcept override {
         if (!Ready("Signal")) return false;
         std::lock_guard lock{SignalMutex};
         if (value < Real()->GetCompletedValue()) return Context->Reject("Signal", "fence timeline value would decrease");
+        std::unique_lock epochLock{Context->QueueEpochMutex, std::defer_lock};
+        if (!PendingGpuSignals.empty()) epochLock.lock();
         if (!Real()->Signal(value)) return false;
+        std::erase_if(PendingGpuSignals, [value](const GpuSignal& signal) {
+            if (signal.Value > value) return false;
+            if (signal.Relay) signal.Relay->Epoch = 0;
+            return true;
+        });
         LastSignal = std::max(LastSignal, value);
         return true;
     }
     FenceStatus WaitForStatus(uint64_t value, uint64_t timeoutNs) noexcept override {
         if (!Ready("WaitForStatus")) Context->Fatal("WaitForStatus", "cannot wait on a destroyed fence");
-        return Real()->WaitForStatus(value, timeoutNs);
+        const auto result = Real()->WaitForStatus(value, timeoutNs);
+        if (result != FenceStatus::DeviceLost) ObserveGpuSignals();
+        return result;
     }
     uint64_t GetCompletedValue() const noexcept override {
         if (!Ready("GetCompletedValue")) Context->Fatal("GetCompletedValue", "cannot query a destroyed fence");
-        return Real()->GetCompletedValue();
+        std::lock_guard lock{SignalMutex};
+        const auto completed = Real()->GetCompletedValue();
+        RetireGpuSignals(completed);
+        return completed;
     }
     void Wait(uint64_t value) noexcept override {
-        if (Ready("Wait")) Real()->Wait(value);
+        if (!Ready("Wait")) return;
+        Real()->Wait(value);
+        ObserveGpuSignals();
     }
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
+
+private:
+    void ObserveGpuSignals() const noexcept {
+        std::lock_guard lock{SignalMutex};
+        if (!PendingGpuSignals.empty()) RetireGpuSignals(Real()->GetCompletedValue());
+    }
+    void RetireGpuSignals(uint64_t completed) const noexcept {
+        if (PendingGpuSignals.empty() || completed < PendingGpuSignals.front().Value || Context->NativeDevice->IsDeviceLost()) return;
+        std::lock_guard lock{Context->QueueEpochMutex};
+        const auto end = std::ranges::upper_bound(PendingGpuSignals, completed, {}, &GpuSignal::Value);
+        for (auto it = PendingGpuSignals.begin(); it != end; ++it)
+            it->Source.Queue->RetireThrough(it->Source.Epoch);
+        PendingGpuSignals.erase(PendingGpuSignals.begin(), end);
+    }
 };
 
 class QueryPoolValidation final : public ValidatedObject<QueryPool> {
@@ -1691,6 +1761,7 @@ public:
 class QueueValidation final : public ValidatedObject<CommandQueue> {
 public:
     using ValidatedObject::ValidatedObject;
+    QueueTimeline Timeline;
     QueueType GetQueueType() const noexcept override {
         if (!Ready("GetQueueType")) Context->Fatal("GetQueueType", "cannot query a destroyed queue");
         return Real()->GetQueueType();
@@ -1703,7 +1774,12 @@ public:
         return Real()->GetTimestampClockCalibration();
     }
     void Wait() noexcept override {
-        if (Ready("Wait")) Real()->Wait();
+        if (!Ready("Wait")) return;
+        Real()->Wait();
+        if (Timeline.CompletedEpoch.load() < Timeline.SubmittedEpoch.load() && !Context->NativeDevice->IsDeviceLost()) {
+            std::lock_guard lock{Context->QueueEpochMutex};
+            Timeline.RetireThrough(Timeline.SubmittedEpoch.load());
+        }
     }
     bool Submit(const CommandQueueSubmitDescriptor& desc) noexcept override {
         if (!Ready("Submit") || Context->NativeDevice->IsDeviceLost()) return false;
@@ -1789,10 +1865,14 @@ public:
         converted.SignalFences = signals;
         converted.VulkanWaitSemaphores = nativeWaits;
         converted.VulkanSignalSemaphores = nativeSignals;
-        // A fence can be signaled from different queues. Lock only the signal set, in a stable order.
+        const bool trackEpochs = Context->NativeDevice->GetBackend() != GpuBackend::Vulkan;
+        // A fence may occur in both sets or be shared with another queue.
         vector<FenceValidation*> ordered;
         for (const auto& signal : desc.SignalFences) ordered.push_back(static_cast<FenceValidation*>(signal.Target));
+        if (trackEpochs)
+            for (const auto& wait : desc.WaitFences) ordered.push_back(static_cast<FenceValidation*>(wait.Target));
         std::ranges::sort(ordered, {}, &ObjectRecord::ObjectId);
+        ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
         vector<std::unique_lock<std::mutex>> locks;
         for (auto* fence : ordered) locks.emplace_back(fence->SignalMutex);
         for (const auto& signal : desc.SignalFences) {
@@ -1802,6 +1882,7 @@ public:
             }
         }
         if (!Real()->Submit(converted)) return false;
+        if (trackEpochs) TrackSubmission(desc);
         for (auto* state : binaryWaits) {
             if (state->Signal == BinarySignalState::SignaledByAcquire) state->ConsumedAcquireEpoch = state->AcquireEpoch;
             state->Signal = BinarySignalState::Unsignaled;
@@ -1819,13 +1900,43 @@ public:
         }
         return true;
     }
+
+private:
+    void TrackSubmission(const CommandQueueSubmitDescriptor& desc) {
+        const auto epoch = Timeline.NextEpoch();
+        if (desc.WaitFences.empty() && desc.SignalFences.empty()) return;
+        std::lock_guard lock{Context->QueueEpochMutex};
+        vector<QueueTimeline*> sources;
+        for (const auto& wait : desc.WaitFences) {
+            auto& pending = static_cast<FenceValidation*>(wait.Target)->PendingGpuSignals;
+            sources.clear();
+            // Within one fence the latest covered signal from each queue subsumes its earlier signals.
+            auto it = std::ranges::upper_bound(pending, wait.Value, {}, &FenceValidation::GpuSignal::Value);
+            while (it != pending.begin()) {
+                auto& signal = *--it;
+                const auto& source = signal.Source;
+                if (source.Queue == &Timeline || source.Epoch <= source.Queue->CompletedEpoch.load()) continue;
+                if (std::ranges::find(sources, source.Queue) != sources.end()) continue;
+                sources.push_back(source.Queue);
+                if (!signal.Relay) signal.Relay = make_shared<QueueEpoch>(source);
+                if (std::ranges::find(Timeline.Waits, signal.Relay, &QueueTimeline::Wait::Source) == Timeline.Waits.end())
+                    Timeline.Waits.push_back({epoch, signal.Relay});
+            }
+        }
+        for (const auto& signal : desc.SignalFences) {
+            auto& pending = static_cast<FenceValidation*>(signal.Target)->PendingGpuSignals;
+            const auto retired = [](const auto& record) { return record.Source.Epoch <= record.Source.Queue->CompletedEpoch.load(); };
+            if (!pending.empty() && retired(pending.front())) std::erase_if(pending, retired);
+            pending.push_back({signal.Value, {&Timeline, epoch}, {}});
+        }
+    }
 };
 
 class SwapChainValidation final : public ValidatedObject<SwapChain> {
 public:
-    SwapChainValidation(shared_ptr<ValidationContext> context, unique_ptr<SwapChain> native, CommandQueue* queue)
+    SwapChainValidation(shared_ptr<ValidationContext> context, unique_ptr<SwapChain> native, QueueValidation* queue)
         : ValidatedObject(std::move(context), std::move(native)), Desc(Real()->GetDesc()),
-          Vulkan(Context->NativeDevice->GetBackend() == GpuBackend::Vulkan), LastRelease(Desc.BackBufferCount) {
+          PresentQueueWrapper(queue), Vulkan(Context->NativeDevice->GetBackend() == GpuBackend::Vulkan), LastRelease(Desc.BackBufferCount) {
         Desc.PresentQueue = queue;
         AddDependency(Context->Find(queue).Get());
 #ifdef RADRAY_ENABLE_VULKAN
@@ -1834,10 +1945,14 @@ public:
     }
     ~SwapChainValidation() noexcept override {
         Destroy();
-        if (Live) Context->Fatal("swapchain destructor", "release the acquired image, its views and recorded commands first");
+        if (Live) Context->Fatal("swapchain destructor", "retire presentation work and release acquired images, views and recorded commands first");
     }
     void Destroy() noexcept override {
         if (!Live) return;
+        if (!Vulkan && !Context->NativeDevice->IsDeviceLost() && LastPresentEpoch > PresentQueueWrapper->Timeline.CompletedEpoch.load()) {
+            Context->Reject("Destroy", "swapchain still has unretired presentation work on its present queue");
+            return;
+        }
         if (Acquired && !Context->NativeDevice->IsDeviceLost()) {
             bool mayRelease = CanReleaseImage;
             if (AcquiredSignal) {
@@ -1974,6 +2089,9 @@ public:
         }
         if (numbered) LastId = id;
         const auto result = Real()->Present(wrapper ? wrapper.Get()->Real() : nullptr, id);
+        if (!Vulkan && !Context->NativeDevice->IsDeviceLost() &&
+            (result.Status == SwapChainStatus::Success || result.Status == SwapChainStatus::Suboptimal))
+            LastPresentEpoch = PresentQueueWrapper->Timeline.NextEpoch();
         if (wrapper) {
             std::lock_guard lock{Context->BinaryMutex};
             if (result.Status == SwapChainStatus::Error || result.Status == SwapChainStatus::DeviceLost) {
@@ -2001,6 +2119,8 @@ private:
         uint64_t Last;
     };
     SwapChainDescriptor Desc;
+    QueueValidation* PresentQueueWrapper;
+    uint64_t LastPresentEpoch{};
     bool Vulkan{};
     bool CanReleaseImage{};
     bool Terminal{};
@@ -2052,7 +2172,7 @@ public:
         converted.PresentQueue = queue.Get();
         auto result = Native->CreateSwapChain(converted);
         if (result.Value) {
-            result.Value = make_unique<SwapChainValidation>(Context, result.Value.Release(), desc.PresentQueue);
+            result.Value = make_unique<SwapChainValidation>(Context, result.Value.Release(), static_cast<QueueValidation*>(desc.PresentQueue));
         } else {
             std::lock_guard lock{Context->Mutex};
             std::erase(Context->SwapChainSurfaces, desc.Surface);

@@ -2,6 +2,7 @@
 
 // 缓冲池、上传与帧所有权契约见 docs/architecture/runtime.md。
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -96,6 +97,8 @@ struct VertexBufferPoolDescriptor {
     std::span<const VertexInputAttribute> Attributes{};
     std::string_view DebugNamePrefix{"VertexBufferPool"};
     GpuBufferMemory Memory{GpuBufferMemory::DeviceLocal};
+    // 零或等于初始容量时使用固定页，更大值允许按槽位倍增。
+    uint32_t MaxPageVertexCapacity{0};
 };
 
 struct IndexBufferPoolDescriptor {
@@ -104,6 +107,8 @@ struct IndexBufferPoolDescriptor {
     gpu::BufferUses AdditionalUsage{};
     std::string_view DebugNamePrefix{"IndexBufferPool"};
     GpuBufferMemory Memory{GpuBufferMemory::DeviceLocal};
+    // 零或等于初始容量时使用固定页，更大值允许按槽位倍增。
+    uint32_t MaxPageIndexCapacity{0};
 };
 
 // 池借用设备，所有调用必须串行。

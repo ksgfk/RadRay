@@ -30,6 +30,11 @@ void SurfacePresenter::RequestCreateRetry() noexcept {
     if (!_swapChain) _createBlocked = false;
 }
 
+void SurfacePresenter::RequestRecreate() noexcept {
+    if (_swapChain) _hardRecreate = true;
+    _createBlocked = false;
+}
+
 gpu::SwapChainStatus SurfacePresenter::GetLastStatus() const noexcept { return _lastStatus; }
 bool SurfacePresenter::HasAcquiredFrame() const noexcept { return _frame.has_value(); }
 gpu::SwapChainDescriptor SurfacePresenter::GetActiveSwapChainDesc() const noexcept { return _active; }
@@ -54,6 +59,9 @@ bool SurfacePresenter::PrepareSurface(bool& drain) noexcept {
 
 void SurfacePresenter::DropSwapChain() noexcept {
     _views.clear();
+    if (_swapChain && _hasQueuedPresent && !_device.GetDevice().IsDeviceLost() && _device.GetDevice().GetBackend() == gpu::GpuBackend::D3D12)
+        _device.GetQueue().Wait();
+    _hasQueuedPresent = false;
     _swapChain.reset();
     _imageReleaseSemaphores.clear();
     _frame.reset();
@@ -165,7 +173,9 @@ gpu::SwapChainStatus SurfacePresenter::PresentFrame() noexcept {
     const auto result = _swapChain->Present(release, id);
     _frame.reset();
     HandleStatus(result.Status);
-    if (numbered && (result.Status == gpu::SwapChainStatus::Success || result.Status == gpu::SwapChainStatus::Suboptimal)) {
+    const bool queued = result.Status == gpu::SwapChainStatus::Success || result.Status == gpu::SwapChainStatus::Suboptimal;
+    if (queued && !_device.GetDevice().IsDeviceLost()) _hasQueuedPresent = true;
+    if (numbered && queued) {
         if (_successfulPresentIds.size() < _active.QueuedFrameCount)
             _successfulPresentIds.push_back(id);
         else {

@@ -56,8 +56,9 @@ public:
 
 class FakeMappedBuffer final : public FakeBuffer {
 public:
-    FakeMappedBuffer(gpu::Device& device, const gpu::BufferDescriptor& desc, std::function<void(gpu::BufferRange)>& onFlush, std::function<void(gpu::BufferRange)>& onInvalidate)
-        : FakeBuffer(desc.Size, desc.Usage), Bytes(static_cast<size_t>(desc.Size)), _device(device), _onFlush(onFlush), _onInvalidate(onInvalidate) { Desc = desc; }
+    FakeMappedBuffer(gpu::Device& device, const gpu::BufferDescriptor& desc, std::function<void(gpu::BufferRange)>& onFlush,
+                     std::function<void(gpu::BufferRange)>& onInvalidate, std::function<void(const gpu::BufferDescriptor&)>& onDestroy);
+    ~FakeMappedBuffer() noexcept override;
     Nullable<void*> GetMappedData() noexcept override { return Desc.Memory == gpu::MemoryType::DeviceLocal ? nullptr : Bytes.data(); }
     bool FlushMappedRange(gpu::BufferRange range) noexcept override {
         if (_onFlush) _onFlush(range);
@@ -73,6 +74,7 @@ private:
     gpu::Device& _device;
     std::function<void(gpu::BufferRange)>& _onFlush;
     std::function<void(gpu::BufferRange)>& _onInvalidate;
+    std::function<void(const gpu::BufferDescriptor&)>& _onDestroy;
 };
 
 class FakeTexture final : public gpu::Texture {
@@ -287,7 +289,7 @@ public:
             if (OnMap) OnMap();
             if (FailMaps || IsDeviceLost()) return nullptr;
         }
-        return make_unique<FakeMappedBuffer>(*this, desc, OnFlush, OnInvalidate);
+        return make_unique<FakeMappedBuffer>(*this, desc, OnFlush, OnInvalidate, OnBufferDestroyed);
     }
     Nullable<unique_ptr<gpu::Texture>> CreateTexture(const gpu::TextureDescriptor& desc) noexcept override {
         if (!EnableTextures || FailTextures) return nullptr;
@@ -315,7 +317,7 @@ public:
     bool FailMaps{false}, FailTextures{false}, FailViews{false};
     std::function<void()> OnMap, OnTextureDestroyed, OnViewDestroyed;
     std::function<void(gpu::BufferRange)> OnFlush, OnInvalidate;
-    std::function<void(const gpu::BufferDescriptor&)> OnCreateBuffer;
+    std::function<void(const gpu::BufferDescriptor&)> OnCreateBuffer, OnBufferDestroyed;
 };
 
 // 将各阶段转发到可选的测试回调。

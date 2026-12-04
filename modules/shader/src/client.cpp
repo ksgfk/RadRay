@@ -95,7 +95,7 @@ Client::Client(const ClientOptions& options) {
     uint32_t abi, schema, major, minor;
     std::span<const byte> identity;
     if (!reader.U32(abi) || abi != kShaderCompilerAbiVersion || !reader.U32(schema) || schema != kShaderMetadataSchemaVersion ||
-        !reader.U32(major) || major != 1 || !reader.U32(minor) || minor != 9 || !reader.Bytes(16, identity) || !reader.AtEnd()) return;
+        !reader.U32(major) || major != 1 || !reader.U32(minor) || minor != 10 || !reader.Bytes(16, identity) || !reader.AtEnd()) return;
     _toolchainIdentity.emplace();
     std::memcpy(_toolchainIdentity->Bytes.data(), identity.data(), identity.size());
     _worker = std::move(process);

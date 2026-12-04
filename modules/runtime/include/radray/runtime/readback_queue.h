@@ -40,6 +40,8 @@ public:
 
     bool HasRequest(uint64_t requestId) const noexcept;
     size_t GetActiveRequestCount() const noexcept;
+    // 由宿主在每个实际建图帧调用一次，推进空闲暂存缓冲的八帧淘汰窗口。
+    void BeginFrame() noexcept;
     bool ReserveBuffer(uint64_t requestId, uint64_t size);
     bool EnqueueReservedBuffer(RDGBuilder& graph, uint64_t requestId, RDGBufferHandle source, uint64_t offset = 0);
     bool EnqueueBuffer(RDGBuilder& graph, uint64_t requestId, RDGBufferHandle source, uint64_t offset, uint64_t size);
@@ -58,6 +60,7 @@ private:
         unique_ptr<gpu::Buffer> Buffer;
         Nullable<const byte*> Mapped{nullptr};
         gpu::BufferStates LastState{gpu::BufferState::Undefined};
+        uint32_t IdleFrames{0};
     };
     struct Request {
         ReadbackResultInfo Info;
@@ -67,6 +70,7 @@ private:
         bool SourceInBounds{true};
     };
     bool Reserve(uint64_t id, const ReadbackResultInfo& info, uint64_t pitch, uint64_t rows);
+    void Recycle(Storage&& storage) noexcept;
     bool SetSourceInBounds(uint64_t epoch, uint64_t id, bool inBounds) noexcept;
     void ReleaseReservation(uint64_t id) noexcept;
     gpu::Device& _device;

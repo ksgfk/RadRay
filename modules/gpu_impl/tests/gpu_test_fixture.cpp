@@ -93,12 +93,13 @@ void GpuTest::TearDown() {
     EXPECT_EQ(_rhiErrors.load(), 0u) << "RHI validation reported diagnostics the test did not expect";
 }
 
-Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCount, bool enableRhiValidation) {
+Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCount, bool enableRhiValidation,
+                                      [[maybe_unused]] uint32_t d3d12CopyQueueCount) {
     string reason;
     OpenStatus status = OpenStatus::Unavailable;
     if (backend == GpuBackend::D3D12) {
 #if defined(RADRAY_ENABLE_D3D12)
-        status = CreateD3D12Device(reason, directQueueCount, enableRhiValidation);
+        status = CreateD3D12Device(reason, directQueueCount, enableRhiValidation, d3d12CopyQueueCount);
 #else
         reason = "D3D12 backend is not built";
 #endif
@@ -117,7 +118,7 @@ Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCo
     return nullptr;
 }
 
-GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation) {
+GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation, [[maybe_unused]] uint32_t copyQueueCount) {
 #if defined(RADRAY_ENABLE_D3D12)
     if (!_dxgiFactory) {
         auto context = CreateDXGIDiagnosticContext();
@@ -152,7 +153,7 @@ GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, [[maybe_unused]] 
         reason = "no D3D12 adapter is available";
         return OpenStatus::Unavailable;
     }
-    const D3D12DeviceDescriptor desc{.Factory = _dxgiFactory.get(), .AdapterIndex = adapter, .QueueCounts = {directQueueCount, 0, 0}};
+    const D3D12DeviceDescriptor desc{.Factory = _dxgiFactory.get(), .AdapterIndex = adapter, .QueueCounts = {directQueueCount, 0, copyQueueCount}};
     return AddDevice(CreateDevice(desc, {.IsEnabled = enableRhiValidation, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
 #else
     reason = "D3D12 backend is not built";
