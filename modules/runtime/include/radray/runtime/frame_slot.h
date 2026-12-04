@@ -44,9 +44,16 @@ public:
     DynamicMeshPassDrawListContext DynamicContext;
     PreparedMeshPassIndirectDraws IndirectDraws;
 
+    // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
+    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
+    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
+    void WaitCompletion() noexcept;
+
 private:
     vector<VisibleMeshDrawCommand> _scratchCommands;
 };
+
+class FrameScheduler;
 
 class FrameSlot final {
 public:
@@ -122,6 +129,11 @@ public:
     Nullable<gpu::ShaderParameterSet*> AcquireParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout, std::span<const TransientParameterBinding> bindings);
     Nullable<gpu::ShaderParameterSet*> AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout);
 
+    // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
+    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
+    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
+    void WaitCompletion() noexcept;
+
 private:
     friend class FrameScheduler;
 
@@ -152,7 +164,12 @@ private:
         explicit CountingResource(std::pmr::memory_resource& upstream) noexcept;
         AllocationCounts Counts{};
 
-    private:
+        // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
+    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
+    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
+    void WaitCompletion() noexcept;
+
+private:
         void* do_allocate(size_t bytes, size_t alignment) override;
         void do_deallocate(void* data, size_t bytes, size_t alignment) override;
         bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
@@ -177,6 +194,9 @@ private:
     vector<MeshPassFrameDrawList> _passDrawLists;
     size_t _nextCommandIndex{0};
     const uint32_t _index;
+    Nullable<FrameScheduler*> _scheduler{nullptr};
+    std::optional<gpu::FenceSignalDescriptor> _standaloneCompletion;
+    std::optional<gpu::FenceSignalDescriptor> _sharedCompletion;
     bool _inFlight{false};
 #if RADRAY_IS_DEBUG
     bool _inFrameCallback{false};

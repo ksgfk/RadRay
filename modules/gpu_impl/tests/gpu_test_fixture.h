@@ -27,6 +27,7 @@ namespace radray::gpu::test {
 
 inline constexpr GpuBackend AllBackends[]{GpuBackend::D3D12, GpuBackend::Vulkan};
 
+bool IsInactiveTestDesktop() noexcept;
 bool IsBackendRequired(GpuBackend backend) noexcept;
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info);
 

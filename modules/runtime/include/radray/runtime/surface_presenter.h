@@ -1,104 +1,113 @@
 #pragma once
 
-#include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
-#include <radray/runtime/gpu_device.h>
 #include <radray/runtime/rdg.h>
 #include <radray/types.h>
 
 namespace radray {
 
-class FrameSlot;
-class RenderGraphFramePipeline;
+class DeviceContext;
+class FrameScheduler;
+class SurfacePresenter;
 
-struct SurfaceHostState {
-    uint32_t Width{};
-    uint32_t Height{};
-    bool Visible{true};
-    friend bool operator==(const SurfaceHostState&, const SurfaceHostState&) noexcept = default;
+enum class SurfaceAcquireStatus {
+    Acquired,
+    Skipped,
+    Unsupported,
+    DeviceLost
 };
 
-struct SurfacePresenterConfig {
-    gpu::NativeSurfaceHandle Surface{};
+enum class SurfacePacingStatus {
+    Ready,
+    Skipped,
+    Unsupported,
+    DeviceLost
+};
+
+enum class SurfaceLatencyPacing {
+    Auto,
+    Enabled,
+    Disabled
+};
+
+enum class SurfacePresentStatus {
+    Presented,
+    Skipped,
+    DeviceLost
+};
+
+struct SurfaceFrameRequest {
+    uint32_t Width{}, Height{};
     gpu::SwapChainFormat Format{gpu::SwapChainFormat::BT709_G22_8BIT};
-    gpu::SwapChainFlags Flags{gpu::SwapChainFlag::Vsync | gpu::SwapChainFlag::Waitable};
     gpu::SwapChainScaling Scaling{gpu::SwapChainScaling::Stretch};
     gpu::SwapChainGravity GravityX{gpu::SwapChainGravity::Centered};
     gpu::SwapChainGravity GravityY{gpu::SwapChainGravity::Centered};
     uint32_t BackBufferCount{3};
-    uint32_t QueuedFrameCount{2};
+    uint32_t MaxFrameLatency{2};
     uint32_t ResizeSettleFrames{3};
-    uint64_t PresentWaitTimeoutMs{100};
-    friend bool operator==(const SurfacePresenterConfig&, const SurfacePresenterConfig&) noexcept = default;
+    uint64_t WaitTimeoutMs{100};
+    bool Vsync{true};
+    bool AllowTearing{};
+    bool ForceRecreate{};
+    SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
+    std::optional<gpu::HdrMetadataDescriptor> HdrMetadata{};
 };
 
-// Device and native surface outlive the chain. Host updates are serialized with the frame loop.
+class SurfaceFrame final {
+public:
+    SurfaceFrame() noexcept = default;
+    ~SurfaceFrame() noexcept;
+    SurfaceFrame(SurfaceFrame&& other) noexcept;
+    SurfaceFrame& operator=(SurfaceFrame&& other) noexcept;
+    SurfaceFrame(const SurfaceFrame&) = delete;
+    SurfaceFrame& operator=(const SurfaceFrame&) = delete;
+
+    bool HasImage() const noexcept;
+    Nullable<gpu::Texture*> GetTexture() const noexcept;
+    uint32_t GetWidth() const noexcept;
+    uint32_t GetHeight() const noexcept;
+    gpu::TextureFormat GetFormat() const noexcept;
+    // 图提交或丢弃前会借用此图像；此期间须保留令牌。
+    RDGTextureHandle ImportToGraph(RDGBuilder& graph, gpu::TextureState initialState = gpu::TextureState::Undefined);
+
+private:
+    friend class SurfacePresenter;
+    explicit SurfaceFrame(SurfacePresenter& owner) noexcept;
+    Nullable<SurfacePresenter*> _owner{nullptr};
+};
+
+struct SurfaceAcquireResult {
+    SurfaceAcquireStatus Status{SurfaceAcquireStatus::Skipped};
+    SurfaceFrame Frame{};
+};
+
+// 宿主调用与帧循环串行；表面、设备和调度器的生命周期须覆盖 Presenter。
 class SurfacePresenter final {
 public:
-    SurfacePresenter(DeviceContext& device, const SurfacePresenterConfig& config);
+    static Nullable<unique_ptr<SurfacePresenter>> Create(DeviceContext& device, FrameScheduler& scheduler, const gpu::NativeSurfaceHandle& surface);
     ~SurfacePresenter() noexcept;
     SurfacePresenter(const SurfacePresenter&) = delete;
     SurfacePresenter& operator=(const SurfacePresenter&) = delete;
-
-    void UpdateHostState(const SurfaceHostState& state) noexcept;
-    void SetConfig(const SurfacePresenterConfig& config) noexcept;
-    void RequestCreateRetry() noexcept;
-    // 在下次可呈现帧重建交换链或重试建链，保留槽级取图信号量。
-    void RequestRecreate() noexcept;
-    gpu::SwapChainStatus GetLastStatus() const noexcept;
-    bool HasAcquiredFrame() const noexcept;
-    gpu::SwapChainDescriptor GetActiveSwapChainDesc() const noexcept;
-    RDGTextureHandle ImportBackBuffer(RDGBuilder& graph, gpu::TextureState initialState = gpu::TextureState::Undefined);
+    // 可选：在每帧采样输入前提前等待呈现准入，不锁定交换链图像。
+    // 同帧随后调用 AcquireFrame 时复用本次准入，不重复等待。
+    SurfacePacingStatus WaitForPacing(const SurfaceFrameRequest& request) noexcept;
+    // 只取得当前窗口的图像，帧槽由宿主或 RunFrame 开启。
+    SurfaceAcquireResult AcquireFrame(const SurfaceFrameRequest& request) noexcept;
+    SurfacePresentStatus Present(SurfaceFrame&& frame) noexcept;
+    void AbortFrame(SurfaceFrame&& frame) noexcept;
+    void NotifyHidden() noexcept;
+    std::optional<gpu::DisplayDescriptor> GetDisplayDesc() const noexcept;
     void Shutdown() noexcept;
 
 private:
-    friend class RenderGraphFramePipeline;
-    using Clock = std::chrono::steady_clock;
-    struct CachedView {
-        gpu::TextureViewDescriptor Descriptor;
-        unique_ptr<gpu::TextureView> Owner;
-    };
-    bool PrepareSurface(bool& drain) noexcept;
-    bool BuildSwapChain(uint32_t slotCount) noexcept;
-    bool CanAcquire() const noexcept;
-    gpu::SwapChainStatus TryAcquire(FrameSlot& slot, Clock::time_point deadline) noexcept;
-    gpu::SwapChainStatus PresentFrame() noexcept;
-    void HandleStatus(gpu::SwapChainStatus status) noexcept;
-    void DropSwapChain() noexcept;
-    static Nullable<gpu::TextureView*> ResolveView(void* context, const gpu::TextureViewDescriptor& desc) noexcept;
-
-    DeviceContext& _device;
-    SurfacePresenterConfig _config;
-    SurfaceHostState _host{};
-    Nullable<RenderGraphFramePipeline*> _registeredPipeline{nullptr};
-    unique_ptr<gpu::SwapChain> _swapChain;
-    gpu::SwapChainDescriptor _active{};
-    vector<unique_ptr<gpu::VulkanBinarySemaphore>> _slotAcquireSemaphores;
-    vector<unique_ptr<gpu::VulkanBinarySemaphore>> _imageReleaseSemaphores;
-    vector<CachedView> _views;
-    vector<uint64_t> _successfulPresentIds;
-    size_t _oldestId{};
-    uint64_t _nextPresentId{};
-    uint32_t _builtWidth{};
-    uint32_t _builtHeight{};
-    uint32_t _stableFrames{};
-    bool _hardRecreate{};
-    bool _suboptimal{};
-    bool _createBlocked{};
-    bool _needsBuild{};
-    bool _submitted{};
-    bool _hasQueuedPresent{};
-    gpu::SwapChainStatus _lastStatus{gpu::SwapChainStatus::RetryLater};
-    struct AcquiredBackBuffer {
-        RDGBackBufferImportDescriptor Import;
-        uint32_t Index;
-    };
-    std::optional<AcquiredBackBuffer> _frame;
+    friend class SurfaceFrame;
+    class State;
+    explicit SurfacePresenter(unique_ptr<State> state) noexcept;
+    unique_ptr<State> _state;
 };
 
 }  // namespace radray

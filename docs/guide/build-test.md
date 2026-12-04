@@ -67,9 +67,9 @@ Xlib 呈现用例通过 XCB 创建窗口，因此同时要求开启 XCB 和 Xlib
 
 ```bash
 export RADRAY_TEST_REQUIRED_BACKENDS=vulkan
-ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump(Native)?|Presentation)Test.*Xcb'
+ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump(Native)?|Presentation|SurfacePresenter)Test.*Xcb'
 ctest --preset linux-x64-debug --no-tests=error -R 'LinuxPresentationTest.*Xlib'
-ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation)Test.*Wayland'
+ctest --preset linux-x64-debug --no-tests=error -R 'Linux(EventPump|Presentation|SurfacePresenter)Test.*Wayland'
 python3 examples/mesh_drawing_pipeline/compile_shaders.py
 sample=build/linux-x64-gcc/Debug/_build/Debug/radray_mesh_drawing_sample
 env -u DISPLAY -u WAYLAND_DISPLAY "$sample" --backend vulkan --output build/mesh.png
@@ -392,7 +392,7 @@ GPU suite 以后端参数化，测试名为 `Backends/<Suite>.<Case>/D3D12` 或 
 | Suite | 验证内容 |
 |---|---|
 | `Routes/ExternalResourceTest` | 同进程外部资源往返，`BufferRoundTrip`、`TextureRoundTrip`（2D RGBA8）各覆盖 `D3D12ToD3D12`、`D3D12ToVulkan`、`VulkanToD3D12`、`VulkanToVulkan`；VK→VK 使用 `OpaqueWin32` 句柄，其余使用 `D3D12Resource`。每个 route 使用独立 device，能力查询不支持时跳过 |
-| `VulkanSwapChainFormat`、`DxgiSwapChain` | 通道顺序、色彩空间、HDR10 单位与 DXGI 撕裂标志 |
+| `VulkanSwapChainFormat`、`DxgiSwapChain` | 通道顺序、色彩空间与 HDR10 单位 |
 | `SwapChainBackBufferTest`、`VulkanSwapChainWindowTest`、`SurfacePresenterGpuTest`（Win32） | 真实窗口取图、提交、呈现、像素读回、故障清理和多窗口退出 |
 | `VulkanDeviceFeaturePolicy` | 必需/可选 feature 的请求选择，不需要 GPU |
 
@@ -419,10 +419,14 @@ ctest --preset win-x64-debug-clangcl -R 'Backends/|Routes/|Vulkan' --output-on-f
 
 ```powershell
 $env:RADRAY_TEST_REQUIRED_BACKENDS = 'd3d12,vulkan'
-python tools/run_on_test_desktop.py ctest --preset win-x64-debug --no-tests=error --output-on-failure --timeout 60 -R 'SwapChain|SurfacePresenter'
+python tools/run_on_test_desktop.py ctest --preset win-x64-debug --no-tests=error --output-on-failure --timeout 60 -R 'SwapChain|SurfacePresenter|DxgiPresenter'
 ```
 
-真实呈现用例单独检查成功入队的次数。若指定的后端仅返回遮挡或超时，保留原生状态码，并在有可呈现输出的专用图形会话补验。像素读回、重试与故障注入用例可在非活动桌面独立验证。
+非活动桌面上，DXGI 双窗口用例验证遮挡后可继续离屏提交并安全关窗。要求真实上屏的原始交换链用例遇到持续遮挡会报告跳过。在有可呈现输出的桌面直接运行以下命令，验证两个后端的真实呈现和中途关窗。
+
+```powershell
+ctest --preset win-x64-debug --no-tests=error --output-on-failure -R 'PresentsAcrossRecreationWithPerImageSemaphores|TwoNativeWindowsRenderAndOneClosesBetweenFrames'
+```
 
 ### 本地测试 shader
 

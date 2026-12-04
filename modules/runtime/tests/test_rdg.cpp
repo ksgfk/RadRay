@@ -13,7 +13,7 @@
 #include <radray/runtime/gpu_resource.h>
 
 #include "test_fakes.h"
-#include "../../gpu_impl/src/rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 
 using namespace radray;
 using namespace radray::test;

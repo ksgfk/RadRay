@@ -5,6 +5,10 @@
 #endif
 
 #include <radray/logger.h>
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/platform/win32_headers.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -55,6 +59,15 @@ void FailTest(std::string_view reason) {
 }
 
 }  // namespace
+
+bool IsInactiveTestDesktop() noexcept {
+#ifdef RADRAY_PLATFORM_WINDOWS
+    BOOL input{};
+    return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO, &input, sizeof(input), nullptr) && !input;
+#else
+    return false;
+#endif
+}
 
 bool IsBackendRequired(GpuBackend backend) noexcept {
     const std::string_view expected = backend == GpuBackend::D3D12 ? "d3d12" : "vulkan";

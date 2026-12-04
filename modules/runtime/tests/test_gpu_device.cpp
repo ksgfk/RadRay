@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <string_view>
-#include "../../gpu_impl/src/rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
 #include <radray/runtime/gpu_device.h>
@@ -165,7 +165,7 @@ TEST_P(DeviceContextFactoryGpuTest, ChoosesAPresentQueueForTheSuppliedSurface) {
     auto extension = context->GetDevice().GetExtension<gpu::SwapChainExtension>();
     ASSERT_TRUE(extension);
     const auto support = extension->QuerySurfaceSupport(&context->GetQueue(), surface);
-    ASSERT_EQ(support.Status, gpu::SwapChainStatus::Success) << support.NativeStatusCode;
+    ASSERT_EQ(support.Status, gpu::SwapChainResultCode::Ok) << support.NativeStatusCode;
     EXPECT_TRUE(support.CanPresent);
 }
 #endif

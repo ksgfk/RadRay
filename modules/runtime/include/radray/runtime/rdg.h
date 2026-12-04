@@ -475,18 +475,23 @@ private:
     uint32_t _pass;
 };
 
-// The plan borrows its frame slot. Build() spans are valid until the plan is modified or destroyed.
-struct RDGBackBufferImportDescriptor {
+class RDGBackBufferImportDescriptor {
+public:
     gpu::Texture* Target{nullptr};
     gpu::TextureState InitialState{gpu::TextureState::Undefined};
     Nullable<gpu::VulkanBinarySemaphore*> VulkanAcquireSemaphore{nullptr};
     Nullable<gpu::VulkanBinarySemaphore*> VulkanReleaseSemaphore{nullptr};
     std::optional<uint64_t> AcquiredFrameId{};
-    void* ViewCacheContext{nullptr};
-    Nullable<gpu::TextureView*> (*ResolveCachedView)(void*, const gpu::TextureViewDescriptor&) noexcept {nullptr};
+    using ViewResolver = Nullable<gpu::TextureView*> (*)(Nullable<void*>, const gpu::TextureViewDescriptor&) noexcept;
+    using SubmissionCallback = void (*)(Nullable<void*>, uint64_t slotIndex) noexcept;
+    Nullable<void*> ViewCacheContext{nullptr};
+    Nullable<ViewResolver> ResolveCachedView{nullptr};
+    Nullable<void*> SubmissionContext{nullptr};
+    Nullable<SubmissionCallback> OnSubmitted{nullptr};
     friend bool operator==(const RDGBackBufferImportDescriptor&, const RDGBackBufferImportDescriptor&) noexcept = default;
 };
 
+// 提交计划借用帧槽；Build() 返回的 span 在计划修改或销毁前有效。
 class RDGSubmitPlan final {
 public:
     RDGSubmitPlan(const RDGSubmitPlan&) = delete;
@@ -581,14 +586,15 @@ public:
                                  std::optional<gpu::BufferStates> finalState = std::nullopt);
     RDGTextureHandle ImportTexture(const RDGTextureImportDescriptor& desc);
     RDGBufferHandle ImportBuffer(const RDGBufferImportDescriptor& desc);
-    // The image and its optional view cache remain borrowed through submission.
+    // 图像和可选视图缓存由图借用至提交完成。
+    const FrameSlot& GetFrameSlot() const noexcept;
     RDGTextureHandle ImportBackBuffer(const RDGBackBufferImportDescriptor& desc);
     void AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages = gpu::PipelineStage::AllCommands);
     void AddSignalFence(gpu::Fence* fence, uint64_t value);
     RDGTextureHandle CreateTexture(const gpu::TextureDescriptor& desc);
     RDGBlackboard& GetBlackboard() noexcept;
     bool IsDynamicBuffer(RDGBufferHandle buffer) const noexcept;
-    // Dynamic descriptors report the size limit and preferred domain. ResolveBuffer gives the actual slice.
+    // 动态缓冲描述给出大小上限与首选内存域，ResolveBuffer 提供实际切片。
     std::optional<gpu::BufferDescriptor> GetBufferDescriptor(RDGBufferHandle buffer) const noexcept;
     std::optional<gpu::TextureDescriptor> GetTextureDescriptor(RDGTextureHandle texture) const noexcept;
     RDGPassHandle AddClearColor(RDGTextureHandle texture, gpu::ColorClearValue value);

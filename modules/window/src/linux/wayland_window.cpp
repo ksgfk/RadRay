@@ -173,6 +173,10 @@ void WaylandWindow::InitListeners() noexcept {
     };
     _xdgListener.configure = +[](void* data, xdg_surface* surface, uint32_t serial) {
         auto& self = *static_cast<WaylandWindow*>(data);
+        if (self._pendingSize) {
+            self.ConfigureSize(self._pendingSize->x(), self._pendingSize->y());
+            self._pendingSize.reset();
+        }
         xdg_surface_ack_configure(surface, serial);
         self._occluded = self._pendingSuspended;
         self._configured = true;
@@ -184,7 +188,7 @@ void WaylandWindow::InitListeners() noexcept {
         const std::span values{static_cast<const uint32_t*>(states->data), states->size / sizeof(uint32_t)};
         self._pendingSuspended = std::ranges::find(values, XDG_TOPLEVEL_STATE_SUSPENDED) != values.end();
 #endif
-        self.ConfigureSize(w, h);
+        self._pendingSize.emplace(w, h);
     };
     _topListener.close = +[](void* data, xdg_toplevel*) {
         auto& self = *static_cast<WaylandWindow*>(data);
@@ -283,7 +287,8 @@ void WaylandWindow::Scale() {
 }
 
 void WaylandWindow::ConfigureSize(int width, int height) {
-    if (width > 0 && height > 0) _logicalSize = {width, height};
+    if (width > 0) _logicalSize.x() = width;
+    if (height > 0) _logicalSize.y() = height;
     xdg_surface_set_window_geometry(_xdgSurface, 0, 0, _logicalSize.x(), _logicalSize.y());
     Resize(_logicalSize * int(_scale));
 }
@@ -431,6 +436,7 @@ NativeWindowType WaylandWindow::GetType() const noexcept { return NativeWindowTy
 int WaylandWindow::FileDescriptor() const noexcept { return wl_display_get_fd(_display); }
 
 void WaylandWindow::AppendWriteDescriptors(vector<int>& descriptors) const {
+    if (_flushBlocked) descriptors.push_back(FileDescriptor());
     for (const auto& item : _writes) descriptors.push_back(item.Fd);
 }
 
@@ -451,7 +457,13 @@ void WaylandWindow::ReadEvents(uint32_t limit) noexcept {
             CloseRequested();
             return;
         }
-    wl_display_flush(_display);
+    const auto sent = wl_display_flush(_display);
+    _flushBlocked = sent < 0 && errno == EAGAIN;
+    if (sent < 0 && !_flushBlocked) {
+        wl_display_cancel_read(_display);
+        CloseRequested();
+        return;
+    }
     pollfd file{FileDescriptor(), POLLIN, 0};
     if (poll(&file, 1, 0) <= 0) {
         wl_display_cancel_read(_display);

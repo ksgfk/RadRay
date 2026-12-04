@@ -1,5 +1,5 @@
 #include "test_asset_fakes.h"
-#include "../../gpu_impl/src/rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 #include <gtest/gtest.h>
 
 #include <radray/runtime/gpu_pipeline_layout.h>

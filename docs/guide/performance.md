@@ -1,6 +1,6 @@
 > - 适用: 选择当前基准、比较改动或解读历史性能报告
 > - 权威: 基础模块当前测量入口；历史数值只属于各报告基线
-> - 锚点: `benchmarks/CMakeLists.txt`, `benchmarks/bench_read_obj/`, `benchmarks/bench_sparse_set/`, `benchmarks/bench_rdg_upload/`, `benchmarks/bench_transient_parameter_pool/`, `tools/measure_rdg_upload_gpu.py`, `modules/runtime/src/frame_scheduler.cpp`, `modules/runtime/src/frame_slot.cpp`, `modules/runtime/src/render_graph_pipeline.cpp`, `modules/runtime/src/scene.cpp`, `modules/runtime/src/mesh_draw_command.cpp`, `modules/runtime/src/rdg.cpp`, `modules/runtime/src/transient_parameter_pool.cpp`
+> - 锚点: `benchmarks/CMakeLists.txt`, `benchmarks/bench_read_obj/`, `benchmarks/bench_sparse_set/`, `benchmarks/bench_rdg_upload/`, `benchmarks/bench_surface_presenter/`, `benchmarks/bench_transient_parameter_pool/`, `tools/measure_rdg_upload_gpu.py`, `modules/runtime/src/frame_scheduler.cpp`, `modules/runtime/src/frame_slot.cpp`, `modules/runtime/src/render_graph_pipeline.cpp`, `modules/runtime/src/surface_presenter.cpp`, `modules/runtime/src/scene.cpp`, `modules/runtime/src/mesh_draw_command.cpp`, `modules/runtime/src/rdg.cpp`, `modules/runtime/src/transient_parameter_pool.cpp`
 
 # 性能测量
 
@@ -17,6 +17,8 @@ Linux 短程冒烟使用 `build/linux-x64-gcc/Release/_build/Release/` 下的程
 | `bench_sparse_set` | SparseSet 的扩容、访问、删除、复用与历史高水位压力；无需外部资产 |
 | `bench_rdg_upload` | runtime 的 RDG 声明、编译、准备、录制、上传页复用与 CPU 热路径（基数排序、MeshDrawCommand 展开/提交、百页几何池、RDG 密集单 Pass / 1,024 稀疏 CopyPass 与 Scene 万级可见收集）；fake 只记录计数 |
 | `bench_rdg_upload_gpu` | 真实 D3D12/Vulkan 上传与中间消费者；独立外围 timestamp 及 CPU Prepare/Record |
+| `bench_surface_presenter` | `SurfacePresenter` 的 CPU fake Vulkan 路径（裸取图/呈现对照、`WaitForPacing`、`maintenance1` 突发后稳态与 4 窗口共享提交围栏） |
+| `bench_surface_presenter_gpu` | 真实 Win32 D3D12/Vulkan 窗口呈现循环（支持 `--sp_backend`、`--sp_pacing`、`--sp_suboptimal`、`--sp_wait_pacing`） |
 | `bench_transient_parameter_pool` | `TransientParameterSetPool` 在 65,536 峰值后的稀疏帧按条目清桶与全表清零对照，持续 65,536 键高负载 `BeginFrame()` 耗时，以及参数集获取路径的配对测量 |
 
 ## RDG 上传
@@ -157,6 +159,7 @@ Runtime 通过相同开关输出以下 CPU zone。父区间包含子区间，不
 | `RadRay.RDG` | Prepare、PrepareLayout、AcquireResources、FillUploads、PrepareBindings、Record/RecordGroup 和提交后的 CommitSubmittedStates |
 | `RadRay.MappedBufferPages` | 最终映射页 Allocate 和集中 Flush |
 | `RadRay.RDG.Pool` | 每槽池复用标记重置、资源/视图查找；未命中时的 Create 子区间包含创建与池登记 |
+| `RadRay.SurfacePresenter` | `WaitForPacing`、`Configure`、`Replace`、`Acquire`、`Present`、`Drain` 与 `DrainRendering` |
 
 RDG 在逻辑 Pass 录制区间使用 Pass 名称作为动态 CPU zone 名称。相同名称的 Pass 在统计中合并，
 实例归属看时间线父区间。当帧视图创建包含在 Prepare，Record 不再创建视图。

@@ -5,6 +5,7 @@
 
 #include <radray/logger.h>
 #include <radray/profiler.h>
+#include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 
 namespace radray {
@@ -192,6 +193,21 @@ Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireParameterSet(const shared_p
 
 Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
     return _parameterSets.AcquireUninitializedParameterSet(layout);
+}
+
+std::optional<gpu::FenceSignalDescriptor> FrameSlot::ReserveCompletionSignal() noexcept {
+    if (!_scheduler) return std::nullopt;
+    const auto signal = _scheduler->ReserveFrameCompletion(_frameId);
+    if (signal) _sharedCompletion = signal;
+    return signal;
+}
+
+void FrameSlot::WaitCompletion() noexcept {
+    if (!_sharedCompletion) return;
+    const auto proof = *_sharedCompletion;
+    if (!GetDevice().IsDeviceLost() && proof.Target->GetCompletedValue() < proof.Value)
+        proof.Target->Wait(proof.Value);
+    _sharedCompletion.reset();
 }
 
 void FrameSlot::ResetCommandStorage() noexcept {

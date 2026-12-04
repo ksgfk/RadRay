@@ -14,6 +14,17 @@
 #include <radray/logger.h>
 
 namespace radray {
+namespace {
+
+bool IsWindowExtentValid(int width, int height) noexcept {
+    return width > 0 && height > 0 && std::in_range<uint16_t>(width) && std::in_range<uint16_t>(height);
+}
+
+bool IsWindowPositionValid(int x, int y) noexcept {
+    return std::in_range<int16_t>(x) && std::in_range<int16_t>(y);
+}
+
+}  // namespace
 
 uint32_t XcbWindow::ChunkSize() const {
     return std::min<uint32_t>(64 * 1024, (xcb_get_maximum_request_length(_connection) - 8) * 4);
@@ -309,7 +320,7 @@ void XcbWindow::Focus() noexcept {
 }
 
 void XcbWindow::SetSize(int w, int h) noexcept {
-    if (w <= 0 || h <= 0) return;
+    if (!IsWindowExtentValid(w, h)) return;
     EventBeforeSurfaceChange()();
     const uint32_t values[]{uint32_t(w), uint32_t(h)};
     xcb_configure_window(_connection, _id, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, values);
@@ -317,6 +328,7 @@ void XcbWindow::SetSize(int w, int h) noexcept {
 }
 
 void XcbWindow::SetPosition(int x, int y) noexcept {
+    if (!IsWindowPositionValid(x, y)) return;
     EventBeforeSurfaceChange()();
     const uint32_t values[]{uint32_t(x), uint32_t(y)};
     xcb_configure_window(_connection, _id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, values);
@@ -391,10 +403,7 @@ std::optional<string> XcbWindow::GetClipboardText() {
 }
 
 Nullable<unique_ptr<NativeWindow>> CreateXcbWindow(const XcbWindowCreateDescriptor& desc) noexcept {
-    if (desc.Width <= 0 || desc.Width > std::numeric_limits<uint16_t>::max() ||
-        desc.Height <= 0 || desc.Height > std::numeric_limits<uint16_t>::max() ||
-        desc.X < std::numeric_limits<int16_t>::min() || desc.X > std::numeric_limits<int16_t>::max() ||
-        desc.Y < std::numeric_limits<int16_t>::min() || desc.Y > std::numeric_limits<int16_t>::max()) {
+    if (!IsWindowExtentValid(desc.Width, desc.Height) || !IsWindowPositionValid(desc.X, desc.Y)) {
         RADRAY_ERR_LOG("XCB window dimensions or coordinates are out of range");
         return nullptr;
     }

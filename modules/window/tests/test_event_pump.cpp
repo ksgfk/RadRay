@@ -171,6 +171,14 @@ TEST_F(NativeEventPumpTest, ImmediatePumpDeliversDuringNativeDispatch) {
 }  // namespace
 }  // namespace radray
 #elif defined(RADRAY_PLATFORM_LINUX)
+#ifdef RADRAY_ENABLE_WAYLAND
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "../src/linux/linux_window.h"
+#endif
 #ifdef RADRAY_ENABLE_XCB
 #include <cstring>
 #include <xcb/xcb.h>
@@ -190,7 +198,106 @@ void PrintTo(NativeWindowType type, std::ostream* out) { *out << format_as(type)
 
 namespace radray {
 namespace {
+#ifdef RADRAY_ENABLE_WAYLAND
+// Keep libwayland's real proxies and event dispatch, and control the wire after initial configuration.
+class WaylandTransportTest : public testing::Test {
+protected:
+    void SetUp() override {
+        if (!std::getenv("WAYLAND_DISPLAY") && !std::getenv("WAYLAND_SOCKET")) GTEST_SKIP() << "Wayland display unavailable";
+        Window = NativeWindow::Create(WaylandWindowCreateDescriptor{.Width = 96, .Height = 64}).Release();
+        ASSERT_TRUE(Window);
+        ASSERT_GE(wl_display_roundtrip(Display()), 0);
+        ASSERT_GE(wl_display_flush(Display()), 0);
+        DisplayFd = Native().FileDescriptor();
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, Sockets), 0);
+        Original = fcntl(DisplayFd, F_DUPFD_CLOEXEC, 0);
+        ASSERT_GE(Original, 0);
+        ASSERT_EQ(dup3(Sockets[0], DisplayFd, O_CLOEXEC), DisplayFd);
+    }
+    void TearDown() override {
+        if (Original >= 0) {
+            wl_display_flush(Display());
+            EXPECT_EQ(dup3(Original, DisplayFd, O_CLOEXEC), DisplayFd);
+            close(Original);
+        }
+        for (int fd : Sockets)
+            if (fd >= 0) close(fd);
+    }
+    LinuxWindow& Native() { return static_cast<LinuxWindow&>(*Window); }
+    wl_display* Display() { return static_cast<wl_display*>(Window->GetNativeHandler().Display); }
+    uint32_t ReadRequestObject() {
+        uint32_t words[64]{};
+        EXPECT_GE(recv(Sockets[1], words, sizeof(words), 0), 8);
+        return words[0];
+    }
+    void Configure(uint32_t object, std::initializer_list<uint32_t> payload) {
+        // Both xdg_toplevel.configure and xdg_surface.configure have event opcode zero.
+        vector<uint32_t> message{object, static_cast<uint32_t>((2 + payload.size()) * sizeof(uint32_t)) << 16};
+        message.insert(message.end(), payload);
+        const auto size = message.size() * sizeof(uint32_t);
+        ASSERT_EQ(send(Sockets[1], message.data(), size, MSG_NOSIGNAL), static_cast<ssize_t>(size));
+        Native().ReadEvents(1);
+    }
+    unique_ptr<NativeWindow> Window;
+    int Sockets[2]{-1, -1};
+    int DisplayFd{-1}, Original{-1};
+};
+
+TEST_F(WaylandTransportTest, WaitsForDisplayToBecomeWritableAfterBackpressure) {
+    char data[4096]{};
+    while (send(Sockets[0], data, sizeof(data), MSG_NOSIGNAL) > 0) {}
+    ASSERT_EQ(errno, EAGAIN);
+
+    Window->SetTitle("queued");
+    Native().ReadEvents(1);
+    vector<int> writable;
+    Native().AppendWriteDescriptors(writable);
+    EXPECT_EQ(writable, (vector<int>{DisplayFd}));
+
+    while (recv(Sockets[1], data, sizeof(data), 0) > 0) {}
+    ASSERT_EQ(errno, EAGAIN);
+    Native().ReadEvents(1);
+    EXPECT_GT(recv(Sockets[1], data, sizeof(data), 0), 0);
+    writable.clear();
+    Native().AppendWriteDescriptors(writable);
+    EXPECT_TRUE(writable.empty());
+}
+
+TEST_F(WaylandTransportTest, AppliesLatestToplevelSizeWhenTheSurfaceConfigureArrives) {
+    const int scale = static_cast<int>(Window->GetDpiScale());
+    Window->SetTitle("toplevel");
+    const auto toplevel = ReadRequestObject();
+    Window->SetSize(96 * scale, 64 * scale);
+    const auto surface = ReadRequestObject();  // xdg_surface.set_window_geometry
+    ASSERT_NE(surface, toplevel);
+
+    Configure(toplevel, {110, 80, 0});
+    EXPECT_EQ(Window->GetSize(), (Eigen::Vector2i{96, 64} * scale).eval());
+    Configure(toplevel, {128, 0, 0});
+    Configure(surface, {1});
+    EXPECT_EQ(Window->GetSize(), (Eigen::Vector2i{128, 64} * scale).eval());
+    Configure(toplevel, {0, 72, 0});
+    Configure(surface, {2});
+    EXPECT_EQ(Window->GetSize(), (Eigen::Vector2i{128, 72} * scale).eval());
+}
+#endif
 #ifdef RADRAY_ENABLE_XCB
+TEST(LinuxEventPumpNativeTest, XcbRejectsSurfaceGeometryOutsideTheProtocolRange) {
+    if (!std::getenv("DISPLAY")) GTEST_SKIP() << "XCB display unavailable";
+    uint32_t changes = 0;
+    auto window = NativeWindow::Create(XcbWindowCreateDescriptor{.Width = 96, .Height = 64, .StartVisible = false}).Release();
+    ASSERT_TRUE(window);
+    window->EventBeforeSurfaceChange().connect([&] { ++changes; });
+    window->SetSize(65537, 64);
+    window->SetSize(96, 65537);
+    window->SetPosition(-32769, 0);
+    window->SetPosition(0, 32768);
+    EXPECT_EQ(changes, 0u);
+    window->SetSize(97, 65);
+    window->SetPosition(-1, 1);
+    EXPECT_EQ(changes, 2u);
+}
+
 TEST(LinuxEventPumpNativeTest, FullOcclusionPausesVisibilityUntilExposedOnXcb) {
     if (!std::getenv("DISPLAY")) GTEST_SKIP() << "XCB display unavailable";
     auto window = NativeWindow::Create(XcbWindowCreateDescriptor{.Title = "RadRay visibility", .Width = 96, .Height = 64}).Release();

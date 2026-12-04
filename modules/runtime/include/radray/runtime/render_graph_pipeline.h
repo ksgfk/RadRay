@@ -10,7 +10,6 @@
 #include <radray/types.h>
 #include <radray/runtime/frame_pipeline.h>
 #include <radray/runtime/rdg.h>
-#include <radray/runtime/surface_presenter.h>
 #include <radray/runtime/gpu_device.h>
 
 namespace radray {
@@ -36,15 +35,6 @@ class RenderGraphFramePipeline : public FramePipeline {
 public:
     explicit RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize = 1024 * 1024);
     ~RenderGraphFramePipeline() noexcept override;
-    void RegisterPresenter(SurfacePresenter& presenter);
-    void UnregisterPresenter(SurfacePresenter& presenter) noexcept;
-    virtual bool HasOffscreenWork() const noexcept;
-    // 是否给可见表面分配等待预算。默认在有离屏工作时轮询。
-    virtual bool AllowPresentWait() const noexcept;
-    bool PreparePresenters(bool& needDrain) noexcept final;
-    bool RecreatePresenters() noexcept final;
-    gpu::SwapChainStatus AcquirePresenters(FrameSlot& slot) noexcept final;
-    bool PresentSubmitted() noexcept final;
     void Extract(FrameSlot& slot) noexcept final;
     void Prepare(FrameSlot& slot) noexcept final;
     void Record(FrameSlot& slot) noexcept final;
@@ -74,12 +64,7 @@ protected:
 
 private:
     class SlotState;
-    void ValidateAcquiredImports(FrameSlot& slot, RDGSubmitPlan& plan);
-    DeviceContext& _device;
     RDGDeviceConstraints _constraints;
-    vector<SurfacePresenter*> _presenters;
-    vector<SurfacePresenter*> _submittedPresenters;
-    size_t _pacingCursor{};
     vector<unique_ptr<SlotState>> _slotStates;
 };
 

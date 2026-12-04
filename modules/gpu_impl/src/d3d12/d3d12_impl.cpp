@@ -7,7 +7,7 @@
 
 #include <radray/logger.h>
 #include "external_resource_d3d12.h"
-#include "swap_chain_d3d12.h"
+#include <radray/gpu_impl/backend/swap_chain_d3d12.h>
 #include <radray/profiler.h>
 #include "d3d12_diagnostics.h"
 

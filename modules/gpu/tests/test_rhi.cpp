@@ -25,17 +25,33 @@ TEST(GpuContract, EmptyExternalHandleReportsDuplicationError) {
 
 TEST(GpuContract, SwapChainContractDefaults) {
     SwapChainAcquireResult acquired;
-    EXPECT_EQ(acquired.Status, SwapChainStatus::Error);
+    EXPECT_EQ(acquired.Status, SwapChainResultCode::Error);
     EXPECT_FALSE(acquired.BackBuffer);
     EXPECT_EQ(acquired.BackBufferIndex, std::numeric_limits<uint32_t>::max());
     EXPECT_EQ(static_cast<int32_t>(SwapChainStatus::DeviceLost), 6);
     EXPECT_EQ(static_cast<int32_t>(SwapChainStatus::Unsupported), 7);
     const SwapChainDescriptor desc{};
-    EXPECT_TRUE(desc.Flags.HasFlag(SwapChainFlag::Vsync));
-    EXPECT_TRUE(desc.Flags.HasFlag(SwapChainFlag::Waitable));
+    EXPECT_TRUE(desc.Vsync);
+    EXPECT_FALSE(desc.HdrMetadata);
+    EXPECT_FALSE(desc.D3D12.has_value());
+    EXPECT_FALSE(desc.Vulkan.has_value());
     EXPECT_EQ(format_as(desc.Format), "BT709_G22_8BIT");
     EXPECT_EQ(GetBindingRegisterClass(BindingKind::Sampler), BindingRegisterClass::Sampler);
 }
+TEST(GpuContract, Hdr10MetadataRejectsInvalidChromaticityAndLuminance) {
+    HdrMetadataDescriptor metadata{};
+    EXPECT_TRUE(metadata.IsValid());
+    metadata.WhitePoint.Y = 1.1f;
+    EXPECT_FALSE(metadata.IsValid());
+    metadata.WhitePoint.Y = 0.329f;
+    metadata.MaxMasteringLuminance = 1000;
+    metadata.MinMasteringLuminance = 1001;
+    EXPECT_FALSE(metadata.IsValid());
+    metadata.MinMasteringLuminance = 0;
+    metadata.MaxFrameAverageLightLevel = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(metadata.IsValid());
+}
+
 TEST(GpuContract, SwapChainEnumerationsPreserveWireValuesAndFormatting) {
     static_assert(std::is_same_v<std::underlying_type_t<NativeSurfaceType>, int32_t>);
     const SwapChainStatus statuses[]{SwapChainStatus::Error, SwapChainStatus::Success, SwapChainStatus::RetryLater,

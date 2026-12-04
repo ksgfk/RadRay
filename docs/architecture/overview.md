@@ -45,14 +45,14 @@ runtime   → gpu_impl, shader
 不依赖 gpu_impl 或 runtime。shader 的私有实现只在编译时使用 DXC 头文件，构造 client 时才尝试加载编译器运行库。
 gpu_impl 接收原始字节码与显式布局，不依赖 shader。发布边界见 [Shader pipeline](shader-pipeline.md)。
 
-交换链与原生表面由 `RadRay::gpu` 的独立扩展声明。使用 Runtime 时，一个帧调度器可驱动多个窗口，宿主通过 `SurfacePresenter` 上报窗口状态并在帧外关闭表面。[交换链与呈现同步](render-rhi.md#交换链与呈现同步) · [多窗口呈现](runtime.md#多窗口呈现)
+交换链与原生表面由 `RadRay::gpu` 的独立扩展声明。Runtime 宿主为每个窗口持有独立的 `SurfacePresenter`，将取得的帧令牌导入同一次 RDG 提交，提交后逐窗呈现。离屏提交可直接运行帧调度器。[交换链与呈现同步](render-rhi.md#交换链与呈现同步) · [多窗口呈现](runtime.md#多窗口呈现)
 
 ## Linux 窗口
 
 传给 `NativeWindow::Create` 的 `XcbWindowCreateDescriptor` 或 `WaylandWindowCreateDescriptor`
 决定所用窗口实现。实现未编译或连接失败时，工厂返回空值并记录诊断。XCB 描述符提供窗口起始坐标，
 Wayland 描述符提供应用 ID，并由合成器决定窗口位置。Wayland 在合成器提供 xdg-decoration 时
-按 `Decorated` 请求装饰模式。
+按 `Decorated` 请求装饰模式。XCB 窗口宽高范围为 1–65535，坐标范围为 −32768–32767。创建时越界返回空值，后续越界的尺寸或位置请求在通知表面变化前丢弃。[X11 ConfigureWindow](https://www.x.org/releases/current/doc/xproto/x11protocol.pdf#page=152)
 
 `GetNativeHandler()` 按值返回 `NativeWindowHandle`。`NativeWindowType::Xcb` 的 `Display` 是 `xcb_connection_t*`，
 `Handle` 编码 32 位 `xcb_window_t`。Wayland 对应 display 和 surface。Windows 的 `Handle` 是 HWND，
@@ -64,6 +64,8 @@ Cocoa 的 `Display` 和 `Handle` 分别是 NSWindow 和 content view 的 CAMetal
 Win32 使用窗口显示状态与 `IsIconic`。XCB 根据映射状态及 `VisibilityNotify` 报告的完全遮挡更新可见性。
 Wayland 在构建用的 xdg-shell 协议和合成器都支持 v6 时，从 configure 读取 `suspended`，合成器恢复重绘后可见性随之恢复。
 更早的协议缺少这项通知，FIFO 呈现可能等待合成器恢复重绘。这些查询只反映宿主帧头已知的状态。
+
+Wayland 窗口在 `xdg_surface.configure` 到达时一并应用最新的顶层窗口尺寸和挂起状态。合成器给出的宽或高为零时，该维保留当前逻辑尺寸。显示连接的发送缓冲区写满时，事件泵监听可写事件，恢复后继续发送待处理请求。[xdg-shell 协议](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/stable/xdg-shell/xdg-shell.xml) · [Wayland 客户端 API](https://wayland.freedesktop.org/docs/html/apb.html)
 
 窗口事件泵按窗口类型注册窗口。立即模式派发当前事件，延迟模式将应用回调排入队列，派发时检查窗口注册与生存期。Linux 的等待使用显示连接与可唤醒的 eventfd。键盘使用 xkbcommon，文本回调提供 UTF-8。XCB 通过 selection 交换剪贴板文字，Wayland 的 data device 需要合成器提供输入序列号才能设置 selection。XCB 支持全局窗口位置与指针定位，Wayland 由合成器管理位置。应用通过 `GetDesktopCapabilities()` 查询。`GetDpiScale()` 在 Wayland 反映窗口所在输出的整数缩放，在 XCB 读取 Xft.dpi，缺省值为 1。
 

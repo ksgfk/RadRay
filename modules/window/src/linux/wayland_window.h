@@ -56,8 +56,10 @@ class WaylandWindow final : public LinuxWindow {
     };
     unordered_map<wl_output*, Output> _outputs;
     Eigen::Vector2i _logicalSize;
+    std::optional<Eigen::Vector2i> _pendingSize;
     bool _configured{};
     bool _pendingSuspended{};
+    bool _flushBlocked{};
     struct Write {
         int Fd;
         string Data;

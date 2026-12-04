@@ -1,6 +1,6 @@
 #include <radray/gpu_impl/factory.h>
 
-#include "rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 
 #include <radray/logger.h>
 #include <radray/utility.h>
@@ -12,7 +12,7 @@
 
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/vulkan_impl.h>
-#include "vk/swap_chain_vulkan.h"
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #endif
 
 namespace radray::gpu {

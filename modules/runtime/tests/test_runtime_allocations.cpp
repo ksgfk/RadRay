@@ -10,8 +10,13 @@
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/rdg.h>
 #include <radray/runtime/readback_queue.h>
+#include <radray/runtime/render_graph_pipeline.h>
+#include <radray/runtime/surface_presenter.h>
 #include <radray/runtime/transient_parameter_pool.h>
 #include <radray/types.h>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
+#endif
 
 #include "test_fakes.h"
 
@@ -370,6 +375,157 @@ TEST(RuntimeAllocationsTest, C4DenseBucketedRdgPassSteadyStateZeroGlobalAllocati
     EXPECT_EQ(steady.Deallocations, 0u);
     scheduler->WaitIdle();
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
+    namespace vk = gpu::vulkan;
+    struct FakeImages {
+        uint32_t Count{};
+        uint32_t Next{};
+    };
+    class ZeroAllocExtension final : public gpu::SwapChainExtension {
+    public:
+        ZeroAllocExtension()
+            : Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(this)),
+              Queue(&Native, reinterpret_cast<VkQueue>(this), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
+            auto& api = Native._ftb;
+            api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
+            api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+            api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
+            api.vkAcquireNextImageKHR = +[](VkDevice, VkSwapchainKHR chain, uint64_t, VkSemaphore, VkFence, uint32_t* index) {
+                auto& imgs = *reinterpret_cast<FakeImages*>(chain);
+                *index = imgs.Next++ % imgs.Count;
+                return VK_SUCCESS;
+            };
+            api.vkGetSwapchainImagesKHR = +[](VkDevice, VkSwapchainKHR chain, uint32_t* count, VkImage* images) {
+                *count = reinterpret_cast<FakeImages*>(chain)->Count;
+                if (images) {
+                    for (uint32_t i = 0; i < *count; ++i) images[i] = reinterpret_cast<VkImage>(uintptr_t{1} + i);
+                }
+                return VK_SUCCESS;
+            };
+            api.vkDestroySwapchainKHR = +[](VkDevice, VkSwapchainKHR chain, const VkAllocationCallbacks*) {
+                delete reinterpret_cast<FakeImages*>(chain);
+            };
+            api.vkReleaseSwapchainImagesEXT = +[](VkDevice, const VkReleaseSwapchainImagesInfoEXT*) { return VK_SUCCESS; };
+            api.vkQueuePresentKHR = +[](VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; };
+            api.vkWaitForPresentKHR = +[](VkDevice, VkSwapchainKHR, uint64_t, uint64_t) { return VK_SUCCESS; };
+            api.vkCreateFence = +[](VkDevice device, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* fence) {
+                *fence = reinterpret_cast<VkFence>(device);
+                return VK_SUCCESS;
+            };
+            api.vkGetFenceStatus = +[](VkDevice, VkFence) { return VK_SUCCESS; };
+            api.vkResetFences = +[](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
+            api.vkWaitForFences = +[](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+            api.vkDestroyFence = +[](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+        }
+        gpu::SwapChainSurfaceSupport QuerySurfaceSupport(gpu::CommandQueue*, const gpu::NativeSurfaceHandle&) const noexcept override {
+            return {.Status = gpu::SwapChainResultCode::Ok, .CanPresent = true};
+        }
+        gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
+            auto desc = requested;
+            desc.PresentQueue = &Queue;
+            Native._presentWait = true;
+            Native._swapChainMaintenance = true;
+            auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
+            chain->_chain = reinterpret_cast<VkSwapchainKHR>(new FakeImages{desc.BackBufferCount});
+            EXPECT_EQ(chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), VK_SUCCESS);
+            return {.Status = gpu::SwapChainResultCode::Ok, .Value = std::move(chain)};
+        }
+        vk::InstanceVulkanImpl Instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+        vk::DeviceVulkan Native;
+        vk::QueueVulkan Queue;
+    };
+    class ZeroAllocFence final : public gpu::Fence {
+    public:
+        bool Signal(uint64_t value) noexcept override {
+            Value = value;
+            return true;
+        }
+        bool IsValid() const noexcept override { return true; }
+        void Destroy() noexcept override {}
+        void SetDebugName(std::string_view) noexcept override {}
+        gpu::FenceStatus WaitForStatus(uint64_t value, uint64_t) noexcept override {
+            return Value >= value ? gpu::FenceStatus::Completed : gpu::FenceStatus::Timeout;
+        }
+        uint64_t GetCompletedValue() const noexcept override { return Value; }
+        void Wait(uint64_t) noexcept override {}
+        uint64_t Value{};
+    };
+    class ZeroAllocDevice final : public test::FakeDevice {
+    public:
+        ZeroAllocDevice() { EnableTextures = true; }
+        Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<ZeroAllocFence>(); }
+        gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
+        Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+            return name == gpu::SwapChainExtension::ExtensionName() ? &_ext : nullptr;
+        }
+        Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override {
+            ++_semId;
+            return make_unique<vk::VulkanBinarySemaphoreVulkan>(
+                make_unique<vk::LegacySemaphoreVulkan>(&_ext.Native, reinterpret_cast<VkSemaphore>(uintptr_t{_semId})));
+        }
+        Nullable<unique_ptr<gpu::CommandBuffer>> CreateCommandBuffer(gpu::CommandAllocator*) noexcept override {
+            class Cmd final : public test::FakeCommandBuffer {
+                Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(const gpu::RenderPassBeginDescriptor&) noexcept override {
+                    return nullptr;
+                }
+            };
+            return make_unique<Cmd>();
+        }
+        ZeroAllocExtension _ext;
+        uint32_t _semId{};
+    };
+    class ZeroAllocPipeline final : public RenderGraphFramePipeline {
+    public:
+        using RenderGraphFramePipeline::RenderGraphFramePipeline;
+        void Wait(FrameSlot& slot) noexcept override { slot.WaitCompletion(); }
+        void ExtractFrameData(FrameSlot&) noexcept override {}
+        void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
+            if (ActiveFrame && ActiveFrame->HasImage()) {
+                (void)ActiveFrame->ImportToGraph(graph);
+            }
+        }
+        bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
+            if (auto sig = slot.ReserveCompletionSignal()) plan.AddSignalFence(sig->Target, sig->Value);
+            return RenderGraphFramePipeline::SubmitFrame(slot, plan);
+        }
+        SurfaceFrame* ActiveFrame{nullptr};
+    };
+
+    auto device = make_shared<ZeroAllocDevice>();
+    device->Queue.InspectSubmit = [](const gpu::CommandQueueSubmitDescriptor& desc) {
+        for (const auto& s : desc.SignalFences) s.Target->Signal(s.Value);
+    };
+    DeviceContext context{device, &device->Queue};
+    auto pipe = make_unique<ZeroAllocPipeline>(context, 3);
+    auto* pipePtr = pipe.get();
+    auto scheduler = FrameScheduler::Create(context, std::move(pipe), 3).Unwrap();
+    auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, device.get()}).Unwrap();
+    SurfaceFrame frame;
+    pipePtr->ActiveFrame = &frame;
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .BackBufferCount = 3, .MaxFrameLatency = 2, .Vsync = true};
+
+    const auto runCycle = [&] {
+        ASSERT_EQ(presenter->WaitForPacing(request), SurfacePacingStatus::Ready);
+        auto acquired = presenter->AcquireFrame(request);
+        ASSERT_EQ(acquired.Status, SurfaceAcquireStatus::Acquired);
+        frame = std::move(acquired.Frame);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
+    };
+
+    // 预热 3 个槽的线性 arena、scratch pool、命令缓冲与 PendingFences / SuccessfulIds 环形缓冲。
+    for (int i = 0; i < 12; ++i) runCycle();
+
+    const auto steady = allocation_probe::Measure([&] {
+        for (int i = 0; i < 16; ++i) runCycle();
+    });
+    EXPECT_EQ(steady.Allocations, 0u);
+    EXPECT_EQ(steady.Deallocations, 0u);
+    presenter->Shutdown();
+}
+#endif
 
 }  // namespace
 }  // namespace radray

@@ -1,4 +1,4 @@
-#include "rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 #include "swap_chain.h"
 #include <radray/utility.h>
 #include <radray/gpu_impl/validation.h>
@@ -13,6 +13,8 @@
 #include <bit>
 #include <cmath>
 #include <mutex>
+#include <type_traits>
+#include <typeinfo>
 #include <radray/basic_math.h>
 
 #include <magic_enum/magic_enum.hpp>
@@ -31,14 +33,14 @@ struct ObjectRecord;
 
 struct ValidationContext {
     shared_ptr<Device> NativeDevice;
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<vulkan::DeviceVulkan*> VulkanDevice{nullptr};
+#endif
     GpuValidationOptions Options;
     mutable std::mutex Mutex;
     uint64_t NextObjectId{1};
     unordered_map<const GpuObject*, ObjectRecord*> Objects;
     size_t LiveOwned{0};
-    std::mutex BinaryMutex;
-    std::mutex QueueEpochMutex;
-    vector<NativeSurfaceHandle> SwapChainSurfaces;
 
     bool Reject(std::string_view operation, std::string_view reason) const noexcept {
         const auto message = radray::format("RHI validation: {}: {}", operation, reason);
@@ -231,27 +233,36 @@ private:
     unique_ptr<T> _owned;
 };
 
-template <class T>
-Nullable<T*> Lookup(const ValidationContext& context, T* object, std::string_view operation) noexcept {
+Nullable<ObjectRecord*> LookupRecord(const ValidationContext& context, GpuObject* object, std::string_view operation) noexcept {
     const auto record = context.Find(object);
-    if (!record || !record.Get()->Ready(operation)) {
-        if (!record) context.Reject(operation, "object is null, foreign, or not registered");
+    if (!record) {
+        context.Reject(operation, "object is null, foreign, or not registered");
         return nullptr;
     }
-    if (record.Get()->Public->GetTag() != object->GetTag()) {
+    return record->Ready(operation) ? record : nullptr;
+}
+
+template <class T>
+Nullable<T*> Lookup(const ValidationContext& context, T* object, std::string_view operation) noexcept {
+    const auto record = LookupRecord(context, object, operation);
+    if (!record) return nullptr;
+    if (record->Public->GetTag() != object->GetTag()) {
         context.Reject(operation, "object type mismatch");
         return nullptr;
     }
-    return static_cast<T*>(record.Get()->Native);
+    return static_cast<T*>(record->Native);
 }
 
 template <class Wrapper, class T>
 Nullable<Wrapper*> WrapperOf(const ValidationContext& context, T* object, std::string_view operation) noexcept {
-    if (!Lookup(context, object, operation)) return nullptr;
-    const auto record = context.Find(object);
-    auto* result = dynamic_cast<Wrapper*>(record.Get());
-    if (!result) context.Reject(operation, "object type mismatch");
-    return result;
+    static_assert(std::is_final_v<Wrapper>);
+    const auto record = LookupRecord(context, object, operation);
+    if (!record) return nullptr;
+    if (typeid(*record.Get()) != typeid(Wrapper)) {
+        context.Reject(operation, "object type mismatch");
+        return nullptr;
+    }
+    return static_cast<Wrapper*>(record.Get());
 }
 
 template <class E>
@@ -304,10 +315,9 @@ class TextureValidation final : public ValidatedObject<Texture> {
 public:
     TextureValidation(shared_ptr<ValidationContext> context, unique_ptr<Texture> native)
         : ValidatedObject(std::move(context), std::move(native)), Desc(Real()->GetDesc()) {}
-    TextureValidation(shared_ptr<ValidationContext> context, Texture* native, bool restrictViews)
-        : ValidatedObject(std::move(context), native), Desc(Real()->GetDesc()), RestrictedBackBuffer(restrictViews) {}
+    TextureValidation(shared_ptr<ValidationContext> context, Texture* native)
+        : ValidatedObject(std::move(context), native), Desc(Real()->GetDesc()) {}
     TextureDescriptor Desc;
-    bool RestrictedBackBuffer{false};
     TextureDescriptor GetDesc() const noexcept override {
         if (!Ready("GetDesc")) Context->Fatal("GetDesc", "cannot query a destroyed object");
         return Desc;
@@ -345,100 +355,33 @@ public:
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
 };
 
-struct QueueTimeline;
-
-struct QueueEpoch {
-    QueueTimeline* Queue;
-    uint64_t Epoch;
-};
-
-struct QueueTimeline {
-    std::atomic<uint64_t> SubmittedEpoch{0}, CompletedEpoch{0};
-    struct Wait {
-        uint64_t Epoch;
-        shared_ptr<QueueEpoch> Source;
-    };
-    vector<Wait> Waits;
-
-    uint64_t NextEpoch() noexcept {
-        const uint64_t epoch = ++SubmittedEpoch;
-        if (!epoch) RADRAY_ABORT("RHI validation: queue epochs exhausted");
-        return epoch;
-    }
-
-    // The device's QueueEpochMutex protects relayed waits and all completion updates.
-    void RetireThrough(uint64_t epoch) noexcept {
-        if (epoch <= CompletedEpoch.load()) return;
-        CompletedEpoch.store(epoch);
-        auto it = Waits.begin();
-        while (it != Waits.end() && it->Epoch <= epoch) {
-            it->Source->Queue->RetireThrough(it->Source->Epoch);
-            ++it;
-        }
-        Waits.erase(Waits.begin(), it);
-    }
-};
-
 class FenceValidation final : public ValidatedObject<Fence> {
 public:
     using ValidatedObject::ValidatedObject;
-    struct GpuSignal {
-        uint64_t Value;
-        QueueEpoch Source;
-        // Created only when another queue waits. A CPU signal can still supersede that wait.
-        shared_ptr<QueueEpoch> Relay;
-    };
-    mutable std::mutex SignalMutex;
-    mutable vector<GpuSignal> PendingGpuSignals;
+    std::mutex SignalMutex;
     uint64_t LastSignal{0};
     bool Signal(uint64_t value) noexcept override {
         if (!Ready("Signal")) return false;
         std::lock_guard lock{SignalMutex};
         if (value < Real()->GetCompletedValue()) return Context->Reject("Signal", "fence timeline value would decrease");
-        std::unique_lock epochLock{Context->QueueEpochMutex, std::defer_lock};
-        if (!PendingGpuSignals.empty()) epochLock.lock();
         if (!Real()->Signal(value)) return false;
-        std::erase_if(PendingGpuSignals, [value](const GpuSignal& signal) {
-            if (signal.Value > value) return false;
-            if (signal.Relay) signal.Relay->Epoch = 0;
-            return true;
-        });
         LastSignal = std::max(LastSignal, value);
         return true;
     }
     FenceStatus WaitForStatus(uint64_t value, uint64_t timeoutNs) noexcept override {
         if (!Ready("WaitForStatus")) Context->Fatal("WaitForStatus", "cannot wait on a destroyed fence");
-        const auto result = Real()->WaitForStatus(value, timeoutNs);
-        if (result != FenceStatus::DeviceLost) ObserveGpuSignals();
-        return result;
+        return Real()->WaitForStatus(value, timeoutNs);
     }
     uint64_t GetCompletedValue() const noexcept override {
         if (!Ready("GetCompletedValue")) Context->Fatal("GetCompletedValue", "cannot query a destroyed fence");
-        std::lock_guard lock{SignalMutex};
-        const auto completed = Real()->GetCompletedValue();
-        RetireGpuSignals(completed);
-        return completed;
+        return Real()->GetCompletedValue();
     }
     void Wait(uint64_t value) noexcept override {
         if (!Ready("Wait")) return;
         Real()->Wait(value);
-        ObserveGpuSignals();
     }
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
 
-private:
-    void ObserveGpuSignals() const noexcept {
-        std::lock_guard lock{SignalMutex};
-        if (!PendingGpuSignals.empty()) RetireGpuSignals(Real()->GetCompletedValue());
-    }
-    void RetireGpuSignals(uint64_t completed) const noexcept {
-        if (PendingGpuSignals.empty() || completed < PendingGpuSignals.front().Value || Context->NativeDevice->IsDeviceLost()) return;
-        std::lock_guard lock{Context->QueueEpochMutex};
-        const auto end = std::ranges::upper_bound(PendingGpuSignals, completed, {}, &GpuSignal::Value);
-        for (auto it = PendingGpuSignals.begin(); it != end; ++it)
-            it->Source.Queue->RetireThrough(it->Source.Epoch);
-        PendingGpuSignals.erase(PendingGpuSignals.begin(), end);
-    }
 };
 
 class QueryPoolValidation final : public ValidatedObject<QueryPool> {
@@ -671,15 +614,6 @@ public:
         : ValidatedObject(std::move(context), std::move(native)), Queue(queue) { AddDependency(Context->Find(queue).Get()); }
     CommandQueue* Queue;
     vector<CommandBufferValidation*> Children;
-    vector<TextureValidation*> RecordedBackBuffers;
-    void RetainBackBuffer(ObjectRecord* record) {
-        if (auto* view = dynamic_cast<TextureViewValidation*>(record))
-            record = Context->Find(view->Desc.Target).Get();
-        auto* image = dynamic_cast<TextureValidation*>(record);
-        if (!image || image->Owned || std::ranges::find(RecordedBackBuffers, image) != RecordedBackBuffers.end()) return;
-        AddDependency(image);
-        RecordedBackBuffers.push_back(image);
-    }
     Nullable<CommandBufferValidation*> RecordingCommand{nullptr};
     void Reset() noexcept override;
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
@@ -705,7 +639,6 @@ public:
     vector<std::pair<const GpuObject*, uint64_t>> RecordedObjects;
     void Track(const GpuObject* object) {
         const auto record = Context->Find(object);
-        Allocator->RetainBackBuffer(record.Get());
         const std::pair<const GpuObject*, uint64_t> reference{object, record.Get()->ObjectId};
         if (std::find(RecordedObjects.begin(), RecordedObjects.end(), reference) == RecordedObjects.end())
             RecordedObjects.push_back(reference);
@@ -714,7 +647,8 @@ public:
         std::lock_guard lock{Context->Mutex};
         for (const auto& [object, id] : RecordedObjects) {
             const auto found = Context->Objects.find(object);
-            if (found == Context->Objects.end() || found->second->ObjectId != id || !found->second->Live) return false;
+            if (found == Context->Objects.end() || found->second->ObjectId != id ||
+                !found->second->Live || !found->second->Native->IsValid()) return false;
         }
         return true;
     }
@@ -738,7 +672,6 @@ public:
         DebugDepth = 0;
     }
     void Pin(ObjectRecord* reference) {
-        Allocator->RetainBackBuffer(reference);
         if (std::find(EpochReferences.begin(), EpochReferences.end(), reference) != EpochReferences.end()) return;
         EpochReferences.push_back(reference);
         AddDependency(reference);
@@ -829,8 +762,6 @@ void CommandAllocatorValidation::Reset() noexcept {
     Real()->Reset();
     RecordingCommand = nullptr;
     for (auto* child : Children) child->ResetLogical();
-    for (auto* image : RecordedBackBuffers) RemoveDependency(image);
-    RecordedBackBuffers.clear();
 }
 
 template <class T>
@@ -1135,7 +1066,7 @@ public:
         if (!DispatchReady("Dispatch")) return;
         uint32_t limits[]{65535, 65535, 65535};
 #ifdef RADRAY_ENABLE_VULKAN
-        if (auto* device = dynamic_cast<vulkan::DeviceVulkan*>(Context->NativeDevice.get())) std::copy_n(device->_properties.limits.maxComputeWorkGroupCount, 3, limits);
+        if (auto device = Context->VulkanDevice) std::copy_n(device->_properties.limits.maxComputeWorkGroupCount, 3, limits);
 #endif
         if (x > limits[0] || y > limits[1] || z > limits[2]) {
             Context->Reject("Dispatch", "group count exceeds device limits");
@@ -1294,10 +1225,14 @@ void CommandBufferValidation::ResourceBarrier(std::span<const ResourceBarrierDes
                 if ((value.BeforeStages.value() | value.AfterStages.value()) & ~ShaderStages{ShaderStage::Graphics | ShaderStage::Compute}.value()) return false;
             } else {
                 if (!Context->NativeDevice->GetCapabilities().Features.UavMemoryBarrier) return false;
-                const auto record = Context->Find(value.Target);
-                if (const auto buffer = dynamic_cast<BufferValidation*>(record.Get()); buffer && !buffer->Desc.Usage.HasFlag(BufferUse::UnorderedAccess)) return false;
-                if (const auto texture = dynamic_cast<TextureValidation*>(record.Get()); texture && !texture->Desc.Usage.HasFlag(TextureUse::UnorderedAccess)) return false;
-                if (!dynamic_cast<BufferValidation*>(record.Get()) && !dynamic_cast<TextureValidation*>(record.Get())) return false;
+                const auto tag = value.Target->GetTag();
+                if (tag == GpuObjectTag::Buffer) {
+                    if (!static_cast<Buffer*>(value.Target)->GetDesc().Usage.HasFlag(BufferUse::UnorderedAccess)) return false;
+                } else if (tag == GpuObjectTag::Texture) {
+                    if (!static_cast<Texture*>(value.Target)->GetDesc().Usage.HasFlag(TextureUse::UnorderedAccess)) return false;
+                } else {
+                    return false;
+                }
             }
             value.Target = native.Get();
             return true;
@@ -1649,13 +1584,9 @@ void CommandBufferValidation::ResolveQueryData(const QueryResolveDescriptor& des
     Real()->ResolveQueryData(converted);
 }
 
-Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<ValidationContext>& context, const TextureViewDescriptor& desc, Nullable<SwapChain*> nativeChain) noexcept {
+Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<ValidationContext>& context, const TextureViewDescriptor& desc) noexcept {
     const auto texture = WrapperOf<TextureValidation>(*context, desc.Target, "CreateTextureView");
     if (!texture) return nullptr;
-    if (texture.Get()->RestrictedBackBuffer && !nativeChain) {
-        context->Reject("CreateTextureView", "create views of a managed back buffer through its swapchain");
-        return nullptr;
-    }
     const auto target = desc.Target->GetDesc();
     auto range = desc.Range;
     if ((desc.Dim == TextureDimension::Dim1D || desc.Dim == TextureDimension::Dim2D || desc.Dim == TextureDimension::Dim3D) && range.ArrayLayerCount == SubresourceRange::All) range.ArrayLayerCount = 1;
@@ -1714,54 +1645,20 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
         context->Reject("CreateTextureView", support.second);
         return nullptr;
     }
-    auto result = nativeChain ? nativeChain.Get()->CreateBackBufferView(converted) : context->NativeDevice->CreateTextureView(converted);
+    auto result = context->NativeDevice->CreateTextureView(converted);
     if (!result) return nullptr;
     return make_unique<TextureViewValidation>(context, result.Release(), desc.Target);
 }
 
-enum class BinarySignalState { Unsignaled,
-                               SignaledByAcquire,
-                               SignaledBySubmit,
-                               PendingPresentWait,
-                               ReacquirableAfterWait };
-
-struct BinarySemaphoreState {
-    BinarySignalState Signal{BinarySignalState::Unsignaled};
-    uint64_t ChainId{};
-    uint32_t ImageIndex{};
-    uint64_t AcquireEpoch{};
-    uint64_t ConsumedAcquireEpoch{};
-    weak_ptr<BinarySemaphoreState> RequiredAcquire;
-    uint64_t RequiredEpoch{};
-};
-
 class VulkanBinarySemaphoreValidation final : public ValidatedObject<VulkanBinarySemaphore> {
 public:
     using ValidatedObject::ValidatedObject;
-    shared_ptr<BinarySemaphoreState> State{make_shared<BinarySemaphoreState>()};
-    bool PayloadCanBeDestroyed() const noexcept {
-        if (Context->NativeDevice->IsDeviceLost()) return true;
-        std::lock_guard lock{Context->BinaryMutex};
-        return State->ChainId == 0 && State->Signal != BinarySignalState::SignaledByAcquire;
-    }
-    ~VulkanBinarySemaphoreValidation() noexcept override {
-        if (Live && !PayloadCanBeDestroyed())
-            Context->Fatal("semaphore destructor", "retire its acquire wait and destroy its presenting swapchain first");
-    }
-    void Destroy() noexcept override {
-        if (Live && !PayloadCanBeDestroyed()) {
-            Context->Reject("Destroy", "retire its acquire wait and destroy its presenting swapchain first");
-            return;
-        }
-        ValidatedObject::Destroy();
-    }
     void SetDebugName(std::string_view name) noexcept override { ForwardDebugName(name); }
 };
 
 class QueueValidation final : public ValidatedObject<CommandQueue> {
 public:
     using ValidatedObject::ValidatedObject;
-    QueueTimeline Timeline;
     QueueType GetQueueType() const noexcept override {
         if (!Ready("GetQueueType")) Context->Fatal("GetQueueType", "cannot query a destroyed queue");
         return Real()->GetQueueType();
@@ -1776,10 +1673,6 @@ public:
     void Wait() noexcept override {
         if (!Ready("Wait")) return;
         Real()->Wait();
-        if (Timeline.CompletedEpoch.load() < Timeline.SubmittedEpoch.load() && !Context->NativeDevice->IsDeviceLost()) {
-            std::lock_guard lock{Context->QueueEpochMutex};
-            Timeline.RetireThrough(Timeline.SubmittedEpoch.load());
-        }
     }
     bool Submit(const CommandQueueSubmitDescriptor& desc) noexcept override {
         if (!Ready("Submit") || Context->NativeDevice->IsDeviceLost()) return false;
@@ -1824,40 +1717,17 @@ public:
         }
         vector<VulkanBinarySemaphoreWaitDescriptor> nativeWaits;
         vector<VulkanBinarySemaphore*> nativeSignals;
-        vector<BinarySemaphoreState*> binaryWaits;
-        vector<BinarySemaphoreState*> binarySignals;
-        std::unique_lock binaryLock{Context->BinaryMutex, std::defer_lock};
-        if (!desc.VulkanWaitSemaphores.empty() || !desc.VulkanSignalSemaphores.empty()) {
-            if (Context->NativeDevice->GetBackend() != GpuBackend::Vulkan)
-                return Context->Reject("Submit", "binary semaphores require a Vulkan device");
-            binaryLock.lock();
-        }
+        if ((!desc.VulkanWaitSemaphores.empty() || !desc.VulkanSignalSemaphores.empty()) && Context->NativeDevice->GetBackend() != GpuBackend::Vulkan)
+            return Context->Reject("Submit", "binary semaphores require a Vulkan device");
         for (const auto& wait : desc.VulkanWaitSemaphores) {
-            const auto sem = WrapperOf<VulkanBinarySemaphoreValidation>(*Context, wait.Target, "Submit");
+            const auto sem = Lookup(*Context, wait.Target, "Submit");
             if (!sem || !validWait(wait.DstStages)) return false;
-            auto* state = sem.Get()->State.get();
-            if (std::ranges::find(binaryWaits, state) != binaryWaits.end() ||
-                (state->Signal != BinarySignalState::SignaledByAcquire && state->Signal != BinarySignalState::SignaledBySubmit))
-                return Context->Reject("Submit", "a binary wait requires one previously submitted signal");
-            binaryWaits.push_back(state);
-            nativeWaits.push_back({sem.Get()->Real(), wait.DstStages});
+            nativeWaits.push_back({sem.Get(), wait.DstStages});
         }
         for (auto* target : desc.VulkanSignalSemaphores) {
-            const auto sem = WrapperOf<VulkanBinarySemaphoreValidation>(*Context, target, "Submit");
+            const auto sem = Lookup(*Context, target, "Submit");
             if (!sem) return false;
-            auto* state = sem.Get()->State.get();
-            if (std::ranges::find(binarySignals, state) != binarySignals.end())
-                return Context->Reject("Submit", "duplicate binary signal");
-            if (state->Signal == BinarySignalState::ReacquirableAfterWait) {
-                auto acquire = state->RequiredAcquire.lock();
-                if (acquire && acquire->ConsumedAcquireEpoch < state->RequiredEpoch &&
-                    std::ranges::find(binaryWaits, acquire.get()) == binaryWaits.end())
-                    return Context->Reject("Submit", "wait for the reacquired image before signaling its present semaphore");
-            } else if (state->Signal != BinarySignalState::Unsignaled && std::ranges::find(binaryWaits, state) == binaryWaits.end()) {
-                return Context->Reject("Submit", "a binary semaphore already has an outstanding signal or presentation");
-            }
-            binarySignals.push_back(state);
-            nativeSignals.push_back(sem.Get()->Real());
+            nativeSignals.push_back(sem.Get());
         }
         auto converted = desc;
         converted.CmdBuffers = commands;
@@ -1865,14 +1735,9 @@ public:
         converted.SignalFences = signals;
         converted.VulkanWaitSemaphores = nativeWaits;
         converted.VulkanSignalSemaphores = nativeSignals;
-        const bool trackEpochs = Context->NativeDevice->GetBackend() != GpuBackend::Vulkan;
-        // A fence may occur in both sets or be shared with another queue.
         vector<FenceValidation*> ordered;
         for (const auto& signal : desc.SignalFences) ordered.push_back(static_cast<FenceValidation*>(signal.Target));
-        if (trackEpochs)
-            for (const auto& wait : desc.WaitFences) ordered.push_back(static_cast<FenceValidation*>(wait.Target));
         std::ranges::sort(ordered, {}, &ObjectRecord::ObjectId);
-        ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
         vector<std::unique_lock<std::mutex>> locks;
         for (auto* fence : ordered) locks.emplace_back(fence->SignalMutex);
         for (const auto& signal : desc.SignalFences) {
@@ -1882,15 +1747,6 @@ public:
             }
         }
         if (!Real()->Submit(converted)) return false;
-        if (trackEpochs) TrackSubmission(desc);
-        for (auto* state : binaryWaits) {
-            if (state->Signal == BinarySignalState::SignaledByAcquire) state->ConsumedAcquireEpoch = state->AcquireEpoch;
-            state->Signal = BinarySignalState::Unsignaled;
-        }
-        for (auto* state : binarySignals) {
-            state->RequiredAcquire.reset();
-            state->Signal = BinarySignalState::SignaledBySubmit;
-        }
         for (const auto& signal : desc.SignalFences)
             static_cast<FenceValidation*>(signal.Target)->LastSignal = signal.Value;
         for (auto* input : desc.CmdBuffers) {
@@ -1901,238 +1757,78 @@ public:
         return true;
     }
 
-private:
-    void TrackSubmission(const CommandQueueSubmitDescriptor& desc) {
-        const auto epoch = Timeline.NextEpoch();
-        if (desc.WaitFences.empty() && desc.SignalFences.empty()) return;
-        std::lock_guard lock{Context->QueueEpochMutex};
-        vector<QueueTimeline*> sources;
-        for (const auto& wait : desc.WaitFences) {
-            auto& pending = static_cast<FenceValidation*>(wait.Target)->PendingGpuSignals;
-            sources.clear();
-            // Within one fence the latest covered signal from each queue subsumes its earlier signals.
-            auto it = std::ranges::upper_bound(pending, wait.Value, {}, &FenceValidation::GpuSignal::Value);
-            while (it != pending.begin()) {
-                auto& signal = *--it;
-                const auto& source = signal.Source;
-                if (source.Queue == &Timeline || source.Epoch <= source.Queue->CompletedEpoch.load()) continue;
-                if (std::ranges::find(sources, source.Queue) != sources.end()) continue;
-                sources.push_back(source.Queue);
-                if (!signal.Relay) signal.Relay = make_shared<QueueEpoch>(source);
-                if (std::ranges::find(Timeline.Waits, signal.Relay, &QueueTimeline::Wait::Source) == Timeline.Waits.end())
-                    Timeline.Waits.push_back({epoch, signal.Relay});
-            }
-        }
-        for (const auto& signal : desc.SignalFences) {
-            auto& pending = static_cast<FenceValidation*>(signal.Target)->PendingGpuSignals;
-            const auto retired = [](const auto& record) { return record.Source.Epoch <= record.Source.Queue->CompletedEpoch.load(); };
-            if (!pending.empty() && retired(pending.front())) std::erase_if(pending, retired);
-            pending.push_back({signal.Value, {&Timeline, epoch}, {}});
-        }
-    }
 };
 
 class SwapChainValidation final : public ValidatedObject<SwapChain> {
 public:
-    SwapChainValidation(shared_ptr<ValidationContext> context, unique_ptr<SwapChain> native, QueueValidation* queue)
-        : ValidatedObject(std::move(context), std::move(native)), Desc(Real()->GetDesc()),
-          PresentQueueWrapper(queue), Vulkan(Context->NativeDevice->GetBackend() == GpuBackend::Vulkan), LastRelease(Desc.BackBufferCount) {
-        Desc.PresentQueue = queue;
-        AddDependency(Context->Find(queue).Get());
-#ifdef RADRAY_ENABLE_VULKAN
-        if (Vulkan) CanReleaseImage = static_cast<vulkan::DeviceVulkan*>(Context->NativeDevice.get())->_swapChainMaintenance;
-#endif
+    SwapChainValidation(shared_ptr<ValidationContext> context, unique_ptr<SwapChain> native)
+        : ValidatedObject(std::move(context), std::move(native)) {}
+    mutable vector<unique_ptr<TextureValidation>> Images;
+    uint64_t LastPresentId{};
+    bool CanReleaseBackBuffers(std::string_view operation) const noexcept {
+        for (const auto& image : Images) {
+            if (image && !image->CanDestroy(operation)) {
+                Context->Reject(operation, "a back buffer still has dependents");
+                return false;
+            }
+        }
+        return true;
     }
-    ~SwapChainValidation() noexcept override {
-        Destroy();
-        if (Live) Context->Fatal("swapchain destructor", "retire presentation work and release acquired images, views and recorded commands first");
+    bool ReleaseBackBuffers(std::string_view operation) noexcept {
+        if (!CanReleaseBackBuffers(operation)) return false;
+        Images.clear();
+        return true;
     }
     void Destroy() noexcept override {
-        if (!Live) return;
-        if (!Vulkan && !Context->NativeDevice->IsDeviceLost() && LastPresentEpoch > PresentQueueWrapper->Timeline.CompletedEpoch.load()) {
-            Context->Reject("Destroy", "swapchain still has unretired presentation work on its present queue");
-            return;
-        }
-        if (Acquired && !Context->NativeDevice->IsDeviceLost()) {
-            bool mayRelease = CanReleaseImage;
-            if (AcquiredSignal) {
-                std::lock_guard lock{Context->BinaryMutex};
-                mayRelease = mayRelease && AcquiredSignal->ConsumedAcquireEpoch >= AcquiredEpoch;
-            }
-            if (!mayRelease) {
-                Context->Reject("Destroy", "the swapchain has an unconsumed acquire");
-                return;
-            }
-        }
-        for (const auto& [native, image] : Images) {
-            if (!image->CanDestroy("Destroy")) {
-                Context->Reject("Destroy", "swapchain image still has views or allocator references");
-                return;
-            }
-        }
-        Images.clear();
-        ValidatedObject::Destroy();
-        if (Live) return;
-        {
-            std::lock_guard lock{Context->BinaryMutex};
-            for (const auto& state : BoundSemaphores) {
-                state->ChainId = 0;
-                state->RequiredAcquire.reset();
-                if (state->Signal == BinarySignalState::PendingPresentWait || state->Signal == BinarySignalState::ReacquirableAfterWait)
-                    state->Signal = BinarySignalState::Unsignaled;
-            }
-        }
-        BoundSemaphores.clear();
-        LastRelease.clear();
-        Acquired = nullptr;
-        AcquiredSignal.reset();
-        std::lock_guard lock{Context->Mutex};
-        std::erase(Context->SwapChainSurfaces, Desc.Surface);
-    }
-    uint32_t GetBackBufferCount() const noexcept override { return GetDesc().BackBufferCount; }
-    SwapChainDescriptor GetDesc() const noexcept override {
-        if (!Ready("GetDesc")) Context->Fatal("GetDesc", "cannot query a destroyed swapchain");
-        return Desc;
-    }
-    std::optional<DisplayDescriptor> GetDisplayDesc() const noexcept override {
-        return Ready("GetDisplayDesc") ? Real()->GetDisplayDesc() : std::nullopt;
-    }
-    bool SetHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept override {
-        if (!Ready("SetHdrMetadata")) return false;
-        if (!IsHdrMetadataValid(metadata)) return Context->Reject("SetHdrMetadata", "invalid HDR chromaticities or luminance");
-        return Real()->SetHdrMetadata(metadata);
+        if (ReleaseBackBuffers("Destroy")) ValidatedObject::Destroy();
     }
     void SetDebugName(std::string_view name) noexcept override { ForwardDebugName(name); }
-    Nullable<unique_ptr<TextureView>> CreateBackBufferView(const TextureViewDescriptor& desc) noexcept override {
-        if (!Ready("CreateBackBufferView")) return nullptr;
-        if (!Acquired || desc.Target != Acquired.Get()) {
-            Context->Reject("CreateBackBufferView", "target must be the currently acquired image of this swapchain");
-            return nullptr;
+    uint32_t GetBackBufferCount() const noexcept override { return Real()->GetBackBufferCount(); }
+    Nullable<Texture*> WrapBackBuffer(Texture* texture) const noexcept {
+        for (const auto& image : Images) {
+            if (image && image->Real() == texture)
+                return image->IsValid() ? image.get() : nullptr;
         }
-        return CreateValidatedTextureView(Context, desc, Real());
+        auto wrapped = make_unique<TextureValidation>(Context, texture);
+        if (!wrapped->IsValid()) return nullptr;
+        auto* raw = wrapped.get();
+        Images.push_back(std::move(wrapped));
+        return raw;
     }
-    SwapChainPresentResult WaitForPresent(uint64_t id, uint64_t timeout) noexcept override {
-        if (!Ready("WaitForPresent")) return {.Status = SwapChainStatus::InvalidArgument};
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainStatus::DeviceLost};
-        if (Vulkan && Desc.Flags.HasFlag(SwapChainFlag::Waitable) && id) {
-            const auto found = std::ranges::lower_bound(SuccessfulIds, id, {}, &IdInterval::Last);
-            if (found == SuccessfulIds.end() || id < found->First) {
-                Context->Reject("WaitForPresent", "ID was not successfully presented on this swapchain");
-                return {.Status = SwapChainStatus::InvalidArgument};
-            }
-        }
-        return Real()->WaitForPresent(id, timeout);
+    Nullable<Texture*> GetCurrentBackBuffer() const noexcept override {
+        if (!Ready("GetCurrentBackBuffer")) return nullptr;
+        auto texture = Real()->GetCurrentBackBuffer();
+        return texture ? WrapBackBuffer(texture.Get()) : nullptr;
     }
-    SwapChainAcquireResult AcquireNext(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t timeout) noexcept override {
-        if (!Ready("AcquireNext")) return {.Status = SwapChainStatus::InvalidArgument};
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainStatus::DeviceLost};
-        if (Acquired || Terminal || Vulkan != static_cast<bool>(semaphore)) {
-            Context->Reject("AcquireNext", "invalid semaphore, outstanding image, or terminal swapchain");
-            return {.Status = SwapChainStatus::InvalidArgument};
+    SwapChainAcquireResult Acquire(const SwapChainAcquireDescriptor& desc) noexcept override {
+        if (!Ready("Acquire")) return {.Status = SwapChainResultCode::InvalidArgument};
+        auto converted = desc;
+        if (desc.VulkanAcquireSemaphore) {
+            converted.VulkanAcquireSemaphore = Lookup(*Context, desc.VulkanAcquireSemaphore.Get(), "Acquire");
+            if (!converted.VulkanAcquireSemaphore) return {.Status = SwapChainResultCode::InvalidArgument};
         }
-        Nullable<VulkanBinarySemaphoreValidation*> wrapper{nullptr};
-        if (Vulkan) {
-            wrapper = WrapperOf<VulkanBinarySemaphoreValidation>(*Context, semaphore.Get(), "AcquireNext");
-            if (!wrapper) return {.Status = SwapChainStatus::InvalidArgument};
-            std::lock_guard lock{Context->BinaryMutex};
-            if (wrapper.Get()->State->Signal != BinarySignalState::Unsignaled || wrapper.Get()->State->ChainId) {
-                Context->Reject("AcquireNext", "acquire semaphore already has a signal or a presentation binding");
-                return {.Status = SwapChainStatus::InvalidArgument};
-            }
-        }
-        auto result = Real()->AcquireNext(wrapper ? wrapper.Get()->Real() : nullptr, timeout);
-        if (result.Status != SwapChainStatus::Success && result.Status != SwapChainStatus::Suboptimal) return result;
-        if (!result.BackBuffer || result.BackBufferIndex >= Desc.BackBufferCount)
-            Context->Fatal("AcquireNext", "backend returned an invalid back buffer");
-        auto& image = Images[result.BackBuffer.Get()];
-        if (!image) image = make_unique<TextureValidation>(Context, result.BackBuffer.Get(), Desc.RestrictViewCreationToSwapChain);
-        Acquired = image.get();
-        Index = result.BackBufferIndex;
-        result.BackBuffer = image.get();
-        if (wrapper) {
-            std::lock_guard lock{Context->BinaryMutex};
-            AcquiredSignal = wrapper.Get()->State;
-            AcquiredSignal->Signal = BinarySignalState::SignaledByAcquire;
-            AcquiredEpoch = ++AcquiredSignal->AcquireEpoch;
-            if (auto& prior = LastRelease[Index]; prior && prior->Signal == BinarySignalState::PendingPresentWait) {
-                prior->Signal = BinarySignalState::ReacquirableAfterWait;
-                prior->RequiredAcquire = AcquiredSignal;
-                prior->RequiredEpoch = AcquiredEpoch;
-            }
-        }
+        auto result = Real()->Acquire(converted);
+        if (result.BackBuffer) result.BackBuffer = WrapBackBuffer(result.BackBuffer.Get());
         return result;
     }
-    SwapChainPresentResult Present(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t id) noexcept override {
-        if (!Ready("Present")) return {.Status = SwapChainStatus::InvalidArgument};
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainStatus::DeviceLost};
-        const bool numbered = Desc.Flags.HasFlag(SwapChainFlag::Waitable) && id;
-        if (!Acquired || Terminal || Vulkan != static_cast<bool>(semaphore) || (numbered && id <= LastId)) {
-            Context->Reject("Present", "requires an acquired image, a valid semaphore and an increasing nonzero ID");
-            return {.Status = SwapChainStatus::InvalidArgument};
+    SwapChainPresentResult Present(const SwapChainPresentDescriptor& desc) noexcept override {
+        if (!Ready("Present")) return {.Status = SwapChainResultCode::InvalidArgument};
+        const uint64_t id = desc.Vulkan ? desc.Vulkan->PresentId : 0;
+        if (id && id <= LastPresentId) {
+            Context->Reject("Present", "nonzero present IDs must increase for each swap chain");
+            return {.Status = SwapChainResultCode::InvalidArgument};
         }
-        Nullable<VulkanBinarySemaphoreValidation*> wrapper{nullptr};
-        if (Vulkan) {
-            wrapper = WrapperOf<VulkanBinarySemaphoreValidation>(*Context, semaphore.Get(), "Present");
-            if (!wrapper) return {.Status = SwapChainStatus::InvalidArgument};
-            std::lock_guard lock{Context->BinaryMutex};
-            const auto& state = wrapper.Get()->State;
-            if (state->Signal != BinarySignalState::SignaledBySubmit || AcquiredSignal->ConsumedAcquireEpoch < AcquiredEpoch ||
-                (state->ChainId && (state->ChainId != ObjectId || state->ImageIndex != Index))) {
-                Context->Reject("Present", "wait for the acquisition and signal the semaphore bound to this image");
-                return {.Status = SwapChainStatus::InvalidArgument};
-            }
-            if (!state->ChainId) {
-                state->ChainId = ObjectId;
-                state->ImageIndex = Index;
-                BoundSemaphores.push_back(state);
-            }
+        auto converted = desc;
+        if (converted.Vulkan && converted.Vulkan->WaitSemaphore) {
+            converted.Vulkan->WaitSemaphore = Lookup(*Context, converted.Vulkan->WaitSemaphore.Get(), "Present");
+            if (!converted.Vulkan->WaitSemaphore) return {.Status = SwapChainResultCode::InvalidArgument};
         }
-        if (numbered) LastId = id;
-        const auto result = Real()->Present(wrapper ? wrapper.Get()->Real() : nullptr, id);
-        if (!Vulkan && !Context->NativeDevice->IsDeviceLost() &&
-            (result.Status == SwapChainStatus::Success || result.Status == SwapChainStatus::Suboptimal))
-            LastPresentEpoch = PresentQueueWrapper->Timeline.NextEpoch();
-        if (wrapper) {
-            std::lock_guard lock{Context->BinaryMutex};
-            if (result.Status == SwapChainStatus::Error || result.Status == SwapChainStatus::DeviceLost) {
-                Terminal = true;
-            } else {
-                auto& state = wrapper.Get()->State;
-                state->Signal = BinarySignalState::PendingPresentWait;
-                LastRelease[Index] = state;
-            }
-            if (numbered && (result.Status == SwapChainStatus::Success || result.Status == SwapChainStatus::Suboptimal)) {
-                if (!SuccessfulIds.empty() && id - SuccessfulIds.back().Last == 1)
-                    SuccessfulIds.back().Last = id;
-                else
-                    SuccessfulIds.push_back({id, id});
-            }
-        }
-        Acquired = nullptr;
-        AcquiredSignal.reset();
+        const auto result = Real()->Present(converted);
+        if (id && (result.Status == SwapChainResultCode::Ok || result.Status == SwapChainResultCode::Suboptimal ||
+                   result.Status == SwapChainResultCode::OutOfDate || result.Status == SwapChainResultCode::SurfaceLost))
+            LastPresentId = id;
         return result;
     }
-
-private:
-    struct IdInterval {
-        uint64_t First;
-        uint64_t Last;
-    };
-    SwapChainDescriptor Desc;
-    QueueValidation* PresentQueueWrapper;
-    uint64_t LastPresentEpoch{};
-    bool Vulkan{};
-    bool CanReleaseImage{};
-    bool Terminal{};
-    uint32_t Index{};
-    uint64_t LastId{};
-    uint64_t AcquiredEpoch{};
-    Nullable<TextureValidation*> Acquired{nullptr};
-    shared_ptr<BinarySemaphoreState> AcquiredSignal;
-    unordered_map<Texture*, unique_ptr<TextureValidation>> Images;
-    vector<shared_ptr<BinarySemaphoreState>> LastRelease;
-    vector<shared_ptr<BinarySemaphoreState>> BoundSemaphores;
-    vector<IdInterval> SuccessfulIds;
 };
 
 class SwapChainExtensionValidation final : public SwapChainExtension {
@@ -2140,43 +1836,32 @@ public:
     SwapChainExtensionValidation(shared_ptr<ValidationContext> context, SwapChainExtension* native)
         : Context(std::move(context)), Native(native) {}
     SwapChainSurfaceSupport QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& surface) const noexcept override {
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainStatus::DeviceLost};
+        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
         const auto native = Lookup(*Context, queue, "QuerySurfaceSupport");
-        if (!native) return {.Status = SwapChainStatus::InvalidArgument};
+        if (!native) return {.Status = SwapChainResultCode::InvalidArgument};
         if (!surface.IsValid()) {
             Context->Reject("QuerySurfaceSupport", "invalid native surface handle");
-            return {.Status = SwapChainStatus::InvalidArgument};
+            return {.Status = SwapChainResultCode::InvalidArgument};
         }
         return Native->QuerySurfaceSupport(native.Get(), surface);
     }
     SwapChainCreateResult CreateSwapChain(const SwapChainDescriptor& desc) noexcept override {
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainStatus::DeviceLost};
+        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
         const auto queue = Lookup(*Context, desc.PresentQueue, "CreateSwapChain");
-        if (!queue) return {.Status = SwapChainStatus::InvalidArgument};
-        if (!IsSwapChainDescriptorValid(desc) || queue.Get()->GetQueueType() != QueueType::Direct) {
+        if (!queue) return {.Status = SwapChainResultCode::InvalidArgument};
+        if (!IsSwapChainDescriptorValid(desc) || (Context->NativeDevice->GetBackend() == GpuBackend::D3D12 && queue->GetQueueType() != QueueType::Direct)) {
             Context->Reject("CreateSwapChain", "invalid swapchain descriptor or presentation queue");
-            return {.Status = SwapChainStatus::InvalidArgument};
-        }
-        bool reserved;
-        {
-            std::lock_guard lock{Context->Mutex};
-            auto& surfaces = Context->SwapChainSurfaces;
-            reserved = std::ranges::find(surfaces, desc.Surface) == surfaces.end();
-            if (reserved) surfaces.push_back(desc.Surface);
-        }
-        if (!reserved) {
-            Context->Reject("CreateSwapChain", "surface is already bound to a live swapchain");
-            return {.Status = SwapChainStatus::InvalidArgument};
+            return {.Status = SwapChainResultCode::InvalidArgument};
         }
         auto converted = desc;
         converted.PresentQueue = queue.Get();
-        auto result = Native->CreateSwapChain(converted);
-        if (result.Value) {
-            result.Value = make_unique<SwapChainValidation>(Context, result.Value.Release(), static_cast<QueueValidation*>(desc.PresentQueue));
-        } else {
-            std::lock_guard lock{Context->Mutex};
-            std::erase(Context->SwapChainSurfaces, desc.Surface);
+        if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
+            const auto old = WrapperOf<SwapChainValidation>(*Context, desc.Vulkan->OldSwapChain.Get(), "CreateSwapChain");
+            if (!old || !old->CanReleaseBackBuffers("CreateSwapChain")) return {.Status = SwapChainResultCode::InvalidArgument};
+            converted.Vulkan->OldSwapChain = old->Real();
         }
+        auto result = Native->CreateSwapChain(converted);
+        if (result.Value) result.Value = make_unique<SwapChainValidation>(Context, result.Value.Release());
         return result;
     }
 
@@ -2240,6 +1925,7 @@ private:
 
 class DeviceValidation final : public Device {
 public:
+    Device* NativeDevice() const noexcept { return _context->NativeDevice.get(); }
     explicit DeviceValidation(shared_ptr<ValidationContext> context) : _context(std::move(context)) {}
     ~DeviceValidation() noexcept override {
         if (LiveChildren()) _context->Fatal("device destructor", "destroy all device objects before their device");
@@ -2372,7 +2058,7 @@ public:
         return make_unique<TextureValidation>(_context, result.Release());
     }
     Nullable<unique_ptr<TextureView>> CreateTextureView(const TextureViewDescriptor& desc) noexcept override {
-        return Ready("CreateTextureView") ? CreateValidatedTextureView(_context, desc, nullptr) : nullptr;
+        return Ready("CreateTextureView") ? CreateValidatedTextureView(_context, desc) : nullptr;
     }
     Nullable<unique_ptr<Shader>> CreateShader(const ShaderDescriptor& desc) noexcept override {
         if (!Ready("CreateShader")) return nullptr;
@@ -2563,7 +2249,7 @@ public:
             return nullptr;
         }
 #ifdef RADRAY_ENABLE_VULKAN
-        if (auto* native = dynamic_cast<vulkan::DeviceVulkan*>(_context->NativeDevice.get())) {
+        if (auto native = _context->VulkanDevice) {
             if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->_enabledFeatures, native->_extProperties.conservativeRasterization.has_value(), native->_properties.limits.strictLines)) {
                 _context->Reject("CreateGraphicsPipelineState", *unsupported);
                 return nullptr;
@@ -2649,10 +2335,44 @@ private:
     unordered_map<Sampler*, unique_ptr<SamplerValidation>> _samplers;
 };
 
+template <class Wrapper>
+Nullable<GpuObject*> UnwrapFinalWrapper(GpuObject* object) noexcept {
+    static_assert(std::is_final_v<Wrapper>);
+    if (typeid(*object) != typeid(Wrapper)) return object;
+    auto* wrapper = static_cast<Wrapper*>(object);
+    return wrapper->Ready("UnwrapValidationObject") ? wrapper->Native : nullptr;
+}
+
 }  // namespace
+
+Nullable<GpuObject*> UnwrapValidationObject(GpuObject* object) noexcept {
+    if (!object) return nullptr;
+    const auto tag = object->GetTag();
+    if (tag == GpuObjectTag::SwapChain) return UnwrapFinalWrapper<SwapChainValidation>(object);
+    if (tag == GpuObjectTag::VulkanBinarySemaphore) return UnwrapFinalWrapper<VulkanBinarySemaphoreValidation>(object);
+    if (tag == GpuObjectTag::Device) {
+        if (typeid(*object) != typeid(DeviceValidation)) return object;
+        auto* device = static_cast<DeviceValidation*>(object);
+        return device->IsValid() ? device->NativeDevice() : nullptr;
+    }
+    // ObjectRecord is a sibling base shared by all validation wrappers.
+    if (auto* record = dynamic_cast<ObjectRecord*>(object))
+        return record->Ready("UnwrapValidationObject") ? record->Native : nullptr;
+    return object;
+}
+
+bool ReleaseValidationSwapChainBackBuffers(SwapChain* chain, std::string_view operation) noexcept {
+    if (!chain || typeid(*chain) != typeid(SwapChainValidation)) return true;
+    auto* validated = static_cast<SwapChainValidation*>(chain);
+    return validated->Ready(operation) && validated->ReleaseBackBuffers(operation);
+}
 
 Nullable<shared_ptr<Device>> CreateValidationDevice(shared_ptr<Device> device, const GpuValidationOptions& options) {
     auto context = make_shared<ValidationContext>();
+#ifdef RADRAY_ENABLE_VULKAN
+    if (auto* native = device.get(); native && typeid(*native) == typeid(vulkan::DeviceVulkan))
+        context->VulkanDevice = static_cast<vulkan::DeviceVulkan*>(native);
+#endif
     context->NativeDevice = std::move(device);
     context->Options = options;
     return make_shared<DeviceValidation>(std::move(context));

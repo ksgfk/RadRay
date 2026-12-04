@@ -1,5 +1,7 @@
 #include <radray/gpu/swap_chain.h>
 
+#include <cmath>
+#include <limits>
 #include <radray/enum_flags.h>
 
 namespace radray::gpu {
@@ -15,6 +17,16 @@ bool NativeSurfaceHandle::IsValid() const noexcept {
         case NativeSurfaceType::Wayland: return Display != nullptr && Handle != nullptr;
         default: return false;
     }
+}
+
+bool HdrMetadataDescriptor::IsValid() const noexcept {
+    const auto chromaticity = [](ChromaticityCoord p) { return p.X >= 0 && p.X <= 1 && p.Y >= 0 && p.Y <= 1; };
+    return chromaticity(RedPrimary) && chromaticity(GreenPrimary) &&
+           chromaticity(BluePrimary) && chromaticity(WhitePoint) &&
+           std::isfinite(MaxMasteringLuminance) && MinMasteringLuminance >= 0 &&
+           MaxMasteringLuminance >= MinMasteringLuminance &&
+           std::isfinite(MaxContentLightLevel) && MaxContentLightLevel >= 0 &&
+           std::isfinite(MaxFrameAverageLightLevel) && MaxFrameAverageLightLevel >= 0;
 }
 
 GpuObjectTags SwapChain::GetTag() const noexcept { return GpuObjectTag::SwapChain; }
@@ -38,6 +50,8 @@ std::string_view format_as(SwapChainScaling value) noexcept {
 std::string_view format_as(SwapChainGravity value) noexcept {
     return EnumNameOr(value);
 }
+
+std::string_view format_as(SwapChainResultCode value) noexcept { return EnumNameOr(value); }
 
 std::string_view format_as(SwapChainStatus value) noexcept {
     return EnumNameOr(value);

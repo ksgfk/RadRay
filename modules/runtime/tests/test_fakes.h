@@ -243,7 +243,11 @@ class FakeQueue final : public gpu::CommandQueue {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
-    bool Submit(const gpu::CommandQueueSubmitDescriptor&) noexcept override { return OnSubmit ? OnSubmit() : true; }
+    bool Submit(const gpu::CommandQueueSubmitDescriptor& desc) noexcept override {
+        if (InspectSubmit) InspectSubmit(desc);
+        return OnSubmit ? OnSubmit() : true;
+    }
+    std::function<void(const gpu::CommandQueueSubmitDescriptor&)> InspectSubmit;
     uint32_t GetTimestampValidBits() const noexcept override { return TimestampBits; }
     uint32_t TimestampBits{};
     std::function<bool()> OnSubmit;

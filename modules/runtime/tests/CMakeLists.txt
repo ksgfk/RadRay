@@ -33,6 +33,12 @@ if (RADRAY_BUILD_EXAMPLES)
 endif()
 target_link_libraries(test_radray_runtime PRIVATE RadRay::runtime radray_gtest_main)
 target_compile_definitions(test_radray_runtime PRIVATE RADRAY_SHADERLIB_DIR="${RADRAY_SOURCE_ROOT}/shaderlib")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET radraywindow AND RADRAY_ENABLE_VULKAN)
+    target_link_libraries(test_radray_runtime PRIVATE radraywindow)
+    target_compile_definitions(test_radray_runtime PRIVATE RADRAY_TEST_LINUX_WINDOW
+        $<$<BOOL:${RADRAY_ENABLE_XCB}>:RADRAY_ENABLE_XCB>
+        $<$<BOOL:${RADRAY_ENABLE_WAYLAND}>:RADRAY_ENABLE_WAYLAND>)
+endif()
 radray_default_compile_flags(test_radray_runtime)
 radray_optimize_flags_binary(test_radray_runtime)
 radray_set_build_path(test_radray_runtime)

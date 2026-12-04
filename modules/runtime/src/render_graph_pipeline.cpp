@@ -1,9 +1,7 @@
 #include <radray/runtime/render_graph_pipeline.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <radray/runtime/frame_scheduler.h>
 #include <limits>
 #include <radray/logger.h>
 #include <radray/profiler.h>
@@ -152,7 +150,7 @@ void RenderGraphFramePipeline::OnSlotRetired(FrameSlot& slot, bool deviceLost) n
     OnFrameSlotRetired(slot, state.Timing);
 }
 
-RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize) : _device(device), _constraints(device.GetRDGConstraints()) {
+RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize) : _constraints(device.GetRDGConstraints()) {
     if (slotCount == 0 || uploadPageSize == 0) RADRAY_ABORT("RenderGraphFramePipeline: slot count and upload page size must be positive");
     _slotStates.reserve(slotCount);
     for (uint32_t index = 0; index < slotCount; ++index) {
@@ -160,120 +158,7 @@ RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32
     }
 }
 
-RenderGraphFramePipeline::~RenderGraphFramePipeline() noexcept {
-    for (auto* presenter : _presenters) presenter->_registeredPipeline = nullptr;
-}
-
-void RenderGraphFramePipeline::RegisterPresenter(SurfacePresenter& presenter) {
-    if (presenter._registeredPipeline.Get() == this) return;
-    if (presenter._registeredPipeline || &presenter._device != &_device ||
-        (_scheduler && (_scheduler.Get()->_running || _scheduler.Get()->_transitioning)))
-        RADRAY_ABORT("RenderGraphFramePipeline: invalid presenter registration or frame reentry");
-    if (presenter._swapChain && !presenter._slotAcquireSemaphores.empty() && presenter._slotAcquireSemaphores.size() != _slotStates.size())
-        presenter._hardRecreate = true;
-    _presenters.push_back(&presenter);
-    presenter._registeredPipeline = this;
-}
-
-void RenderGraphFramePipeline::UnregisterPresenter(SurfacePresenter& presenter) noexcept {
-    if (presenter._registeredPipeline.Get() != this) return;
-    if (_scheduler && (_scheduler.Get()->_running || _scheduler.Get()->_transitioning))
-        RADRAY_ABORT("RenderGraphFramePipeline: unregister presenters outside frame callbacks");
-    if (_scheduler && (presenter._submitted || presenter._hasQueuedPresent || (presenter.HasAcquiredFrame() && _device.GetDevice().IsDeviceLost())))
-        _scheduler.Get()->DrainSubmittedCommands();
-    presenter._submitted = false;
-    std::erase(_presenters, &presenter);
-    presenter._registeredPipeline = nullptr;
-}
-
-bool RenderGraphFramePipeline::HasOffscreenWork() const noexcept { return _presenters.empty(); }
-bool RenderGraphFramePipeline::AllowPresentWait() const noexcept { return !HasOffscreenWork(); }
-
-bool RenderGraphFramePipeline::PreparePresenters(bool& needDrain) noexcept {
-    needDrain = false;
-    bool runnable = HasOffscreenWork();
-    for (auto* presenter : _presenters)
-        if (presenter->PrepareSurface(needDrain)) runnable = true;
-    return runnable;
-}
-
-bool RenderGraphFramePipeline::RecreatePresenters() noexcept {
-    for (auto* presenter : _presenters)
-        if (!presenter->BuildSwapChain(static_cast<uint32_t>(_slotStates.size()))) return false;
-    return true;
-}
-
-gpu::SwapChainStatus RenderGraphFramePipeline::AcquirePresenters(FrameSlot& slot) noexcept {
-    using Clock = std::chrono::steady_clock;
-    using Status = gpu::SwapChainStatus;
-    if (slot.GetIndex() >= _slotStates.size()) RADRAY_ABORT("RenderGraphFramePipeline: invalid slot index");
-    const bool offscreen = HasOffscreenWork();
-    const bool allowWait = AllowPresentWait();
-    const auto visible = std::ranges::count_if(_presenters, [](auto* presenter) { return presenter->CanAcquire(); });
-    const auto bounded = [&slot](SurfacePresenter& presenter) {
-        const auto now = Clock::now();
-        const auto capacity = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now).count();
-        const auto budget = std::min<uint64_t>(presenter._config.PresentWaitTimeoutMs, static_cast<uint64_t>(capacity));
-        return presenter.TryAcquire(slot, now + std::chrono::milliseconds{static_cast<int64_t>(budget)});
-    };
-    bool acquired = false;
-    for (auto* presenter : _presenters) {
-        if (!presenter->CanAcquire()) continue;
-        const auto result = visible == 1 && allowWait ? bounded(*presenter) : presenter->TryAcquire(slot, Clock::now());
-        if (result == Status::DeviceLost) return result;
-        acquired |= presenter->HasAcquiredFrame();
-    }
-    if (allowWait && !acquired && visible > 1) {
-        for (size_t offset = 0; offset < _presenters.size(); ++offset) {
-            const auto index = (_pacingCursor + offset) % _presenters.size();
-            if (!_presenters[index]->CanAcquire()) continue;
-            auto& selected = *_presenters[index];
-            _pacingCursor = (index + 1) % _presenters.size();
-            if (bounded(selected) == Status::DeviceLost) return Status::DeviceLost;
-            acquired = selected.HasAcquiredFrame();
-            for (auto* other : _presenters) {
-                if (other == &selected || !other->CanAcquire()) continue;
-                if (other->TryAcquire(slot, Clock::now()) == Status::DeviceLost) return Status::DeviceLost;
-                acquired |= other->HasAcquiredFrame();
-            }
-            break;
-        }
-    }
-    return acquired || offscreen ? Status::Success : Status::RetryLater;
-}
-
-void RenderGraphFramePipeline::ValidateAcquiredImports(FrameSlot& slot, RDGSubmitPlan& plan) {
-    const auto imports = plan.GetBackBufferImports();
-    const auto submit = plan.Build();
-    _submittedPresenters.clear();
-    for (auto* presenter : _presenters) {
-        if (!presenter->_frame) continue;
-        const auto& frame = presenter->_frame->Import;
-        const auto matching = std::ranges::count_if(imports, [&](const auto& item) {
-            return item.ViewCacheContext == presenter && item.ResolveCachedView == frame.ResolveCachedView &&
-                   item.AcquiredFrameId == slot.GetFrameId() && item.Target == frame.Target &&
-                   item.VulkanAcquireSemaphore == frame.VulkanAcquireSemaphore && item.VulkanReleaseSemaphore == frame.VulkanReleaseSemaphore;
-        });
-        if (matching != 1 || (frame.VulkanAcquireSemaphore &&
-                              (std::ranges::count(submit.VulkanWaitSemaphores, frame.VulkanAcquireSemaphore.Get(), &gpu::VulkanBinarySemaphoreWaitDescriptor::Target) != 1 ||
-                               std::ranges::count(submit.VulkanSignalSemaphores, frame.VulkanReleaseSemaphore.Get()) != 1)))
-            RADRAY_ABORT("RenderGraphFramePipeline: final submission must import every acquired surface exactly once");
-        _submittedPresenters.push_back(presenter);
-    }
-    const auto managed = std::ranges::count_if(imports, [](const auto& item) { return item.AcquiredFrameId.has_value(); });
-    if (static_cast<size_t>(managed) != _submittedPresenters.size())
-        RADRAY_ABORT("RenderGraphFramePipeline: final submission contains a stale or foreign surface");
-}
-
-bool RenderGraphFramePipeline::PresentSubmitted() noexcept {
-    for (auto* presenter : _submittedPresenters)
-        if (presenter->PresentFrame() == gpu::SwapChainStatus::DeviceLost) {
-            _submittedPresenters.clear();
-            return false;
-        }
-    _submittedPresenters.clear();
-    return true;
-}
+RenderGraphFramePipeline::~RenderGraphFramePipeline() noexcept = default;
 
 void RenderGraphFramePipeline::Extract(FrameSlot& slot) noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.FramePipeline.Extract");
@@ -355,10 +240,8 @@ bool RenderGraphFramePipeline::Submit(FrameSlot& slot) noexcept {
     auto& state = *_slotStates[slot.GetIndex()];
     gpu::CommandBuffer* commands[]{state.Command.Get()};
     auto plan = state.CompiledGraph->CreateSubmitPlan(commands);
-    ValidateAcquiredImports(slot, plan);
     const bool submitted = SubmitFrame(slot, plan);
     if (submitted) {
-        for (auto* presenter : _submittedPresenters) presenter->_submitted = true;
         if (state.QueryCount) state.ReadbackState = gpu::BufferState::HostRead;
         state.CompiledGraph->CommitSubmittedStates();
         state.Timing.UserSequence = state.PendingUserSequence;

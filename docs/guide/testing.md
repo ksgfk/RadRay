@@ -47,9 +47,9 @@ gpu_impl 测试链接进 `test_radray_gpu_impl`，共用 [gpu_test_fixture.h](..
 - 可选能力（例如外部资源、特定格式）先查询；查询不支持时跳过，查询支持后任何失败都是失败。
 - shader 使用 `RADRAY_TEST_SHADER_DIR` 下预生成的字节码，运行时不依赖 DXC。
 
-Windows 窗口测试使用独立非活动桌面和 `WS_EX_NOACTIVATE`。验证真实呈现时，分别断言 Acquire、Submit 与最终 Present 的结果，并保留原生状态码。故障注入、遮挡重试和离屏读回各自验证对应行为。Runtime 的多窗口顺序和超时预算由 fixture 控制，真实窗口用例覆盖驱动与窗口系统的交互。[Windows 窗口测试命令](build-test.md#windows-窗口测试)
+Windows 窗口测试使用独立非活动桌面和 `WS_EX_NOACTIVATE`。验证真实呈现时，分别断言 Acquire、Submit 与最终 Present 的结果，并保留原生状态码。故障注入、遮挡重试和离屏读回各自验证对应行为。Runtime 通过 Vulkan 设备函数表模拟呈现结果，在真实交换链实现上验证取帧、提交回执、跨代退休与取消，真实窗口用例使用逐槽围栏覆盖变尺寸、切换 VSync 与关窗，并验证存活的外部后缓冲视图会阻止 resize 或换链，释放视图后可以重试。[Windows 窗口测试命令](build-test.md#windows-窗口测试)
 
-Linux 上设置 `RADRAY_TEST_REQUIRED_BACKENDS=vulkan`。`LinuxPresentationTest` 测试 acquire、present 和交换链重建。XCB 与 Wayland 用例使用各自的窗口实现，Xlib 用例同时需要 XCB 窗口实现与 Xlib WSI。`LinuxEventPumpTest` 检查多窗口延迟派发及销毁后的事件。运行窗口用例需要可连接的显示端点。离屏测试和窗口用例的运行命令见 [Linux 构建](build-test.md#linux-x86_64)。
+Linux 上设置 `RADRAY_TEST_REQUIRED_BACKENDS=vulkan`。`LinuxSurfacePresenterTest` 覆盖 Xcb 和 Wayland 的取图取消及跨代提交。`LinuxPresentationTest` 测试 acquire、present 和交换链重建。XCB 与 Wayland 用例使用各自的窗口实现，Xlib 用例同时需要 XCB 窗口实现与 Xlib WSI。`LinuxEventPumpTest` 检查多窗口延迟派发及销毁后的事件。运行窗口用例需要可连接的显示端点。离屏测试和窗口用例的运行命令见 [Linux 构建](build-test.md#linux-x86_64)。
 
 ## TDD 流程
 

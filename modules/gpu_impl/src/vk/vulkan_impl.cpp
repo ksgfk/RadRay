@@ -6,7 +6,7 @@
 #include "external_resource_vulkan.h"
 #include <radray/profiler.h>
 #include "vulkan_wsi.h"
-#include "swap_chain_vulkan.h"
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 
 #if RADRAY_ENABLE_MIMALLOC
 #include <mimalloc.h>

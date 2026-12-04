@@ -1,19 +1,25 @@
 #pragma once
 
+#ifdef RADRAY_ENABLE_D3D12
+
+#include <cstdint>
 #include <optional>
+#include <string_view>
+
+#include <radray/nullable.h>
+#include <radray/types.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu/swap_chain.h>
+#include <dxgi1_6.h>
+#include <radray/platform/win32_headers.h>
+#include <radray/gpu_impl/backend/d3d12_helper.h>
 #include <radray/gpu_impl/backend/d3d12_impl.h>
 
 namespace radray::gpu::d3d12 {
 
-struct DxgiPresentationMode {
-    SwapChainFlags EffectiveFlags;
-    UINT CreateFlags{};
-    UINT SyncInterval{};
-    UINT PresentFlags{};
-};
-DxgiPresentationMode GetDxgiPresentationMode(SwapChainFlags requested, bool supportsTearing) noexcept;
 DXGI_COLOR_SPACE_TYPE GetDxgiSwapChainColorSpace(SwapChainFormat format) noexcept;
+SwapChainResultCode GetPresentStatus(DeviceD3D12& device, HRESULT hr) noexcept;
+DXGI_FORMAT GetSwapChainBufferFormat(SwapChainFormat format) noexcept;
 DXGI_HDR_METADATA_HDR10 EncodeHdr10Metadata(const HdrMetadataDescriptor& metadata) noexcept;
 
 class SwapChainExtensionD3D12 final : public SwapChainExtension {
@@ -34,24 +40,20 @@ public:
     void Destroy() noexcept override;
     void SetDebugName(std::string_view name) noexcept override;
     uint32_t GetBackBufferCount() const noexcept override;
-    SwapChainDescriptor GetDesc() const noexcept override;
-    std::optional<DisplayDescriptor> GetDisplayDesc() const noexcept override;
-    bool SetHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept override;
-    Nullable<unique_ptr<TextureView>> CreateBackBufferView(const TextureViewDescriptor& desc) noexcept override;
-    SwapChainPresentResult WaitForPresent(uint64_t presentId, uint64_t timeoutMs) noexcept override;
-    SwapChainAcquireResult AcquireNext(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t timeoutMs) noexcept override;
-    SwapChainPresentResult Present(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t presentId) noexcept override;
+    Nullable<Texture*> GetCurrentBackBuffer() const noexcept override;
+    SwapChainAcquireResult Acquire(const SwapChainAcquireDescriptor& desc) noexcept override;
+    SwapChainPresentResult Present(const SwapChainPresentDescriptor& desc) noexcept override;
     HRESULT Initialize() noexcept;
-    SwapChainPresentResult CompletePresent(HRESULT result) noexcept;
 
-private:
+    HRESULT CreateImages(const SwapChainDescriptor& desc, bool clearMetadata) noexcept;
+    HRESULT ApplyHdrMetadata(const std::optional<HdrMetadataDescriptor>& metadata) noexcept;
     DeviceD3D12* _device;
     ComPtr<IDXGISwapChain3> _swapchain;
     SwapChainDescriptor _desc;
     vector<unique_ptr<TextureD3D12>> _images;
     HANDLE _frameLatencyEvent{nullptr};
-    std::optional<uint32_t> _acquired;
-    bool _hasLatencyToken{false};
 };
 
 }  // namespace radray::gpu::d3d12
+
+#endif

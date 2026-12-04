@@ -152,12 +152,13 @@ TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffer
     public:
         Pipeline(DeviceContext& ctx, AsyncReadbackQueue& reads, gpu::Buffer& source)
             : RenderGraphFramePipeline(ctx, 1), Reads(reads), Source(source) {}
-        bool HasOffscreenWork() const noexcept override { return Work; }
         void Wait(FrameSlot&) noexcept override {}
         void ExtractFrameData(FrameSlot&) noexcept override {}
         void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
             Reads.BeginFrame();
-            if (Size) EXPECT_TRUE(Reads.EnqueueBuffer(graph, 1, graph.ImportBuffer(&Source, gpu::BufferState::CopySource), 0, Size));
+            if (Size) {
+                EXPECT_TRUE(Reads.EnqueueBuffer(graph, 1, graph.ImportBuffer(&Source, gpu::BufferState::CopySource), 0, Size));
+            }
         }
         bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
             if (!RenderGraphFramePipeline::SubmitFrame(slot, plan)) return false;
@@ -166,7 +167,6 @@ TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffer
         }
         AsyncReadbackQueue& Reads;
         gpu::Buffer& Source;
-        bool Work{true};
         uint64_t Size{}, Submitted{};
     };
 
@@ -182,11 +182,8 @@ TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffer
     };
     auto source = gpu.Device->CreateBuffer({.Size = large, .Usage = gpu::BufferUse::CopySource}).Unwrap();
     AsyncReadbackQueue reads{*gpu.Device};
-    SurfacePresenter surface{gpu.Context, {}};
-    surface.UpdateHostState({32, 32, true});
     auto pipeline = make_unique<Pipeline>(gpu.Context, reads, *source);
     auto& pipe = *pipeline;
-    pipe.RegisterPresenter(surface);
     auto scheduler = FrameScheduler::Create(gpu.Context, std::move(pipeline), 1).Unwrap();
     vector<byte> output(large);
     const auto read = [&](uint64_t size) {
@@ -199,10 +196,8 @@ TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffer
     ASSERT_NO_FATAL_FAILURE(read(large));
     pipe.Size = 0;
     for (int frame = 0; frame < 7; ++frame) {
-        pipe.Work = false;
-        surface.RequestCreateRetry();
-        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Skipped);
-        pipe.Work = true;
+        // 宿主空闲时不调用 RunFrame；暂存缓冲的空闲帧数随实际提交推进。
+        scheduler->BeginFrame();
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     }
     ASSERT_TRUE(reads.ReserveBuffer(2, large));

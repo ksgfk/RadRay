@@ -557,7 +557,7 @@ Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextu
     const auto* back = imported ? &execution.Data.BackBufferImports[*imported] : nullptr;
     Nullable<gpu::TextureView*> view;
     if (back && back->ResolveCachedView) {
-        view = back->ResolveCachedView(back->ViewCacheContext, descriptor);
+        view = back->ResolveCachedView.Get()(back->ViewCacheContext, descriptor);
     } else if (!create) {
         return nullptr;
     } else if (resource.Persistent) {
@@ -1461,10 +1461,12 @@ RDGBufferHandle RDGBuilder::ImportBuffer(const RDGBufferImportDescriptor& desc) 
     return {index};
 }
 
+const FrameSlot& RDGBuilder::GetFrameSlot() const noexcept { return _slot; }
+
 RDGTextureHandle RDGBuilder::ImportBackBuffer(const RDGBackBufferImportDescriptor& desc) {
     RequireOpen(_data);
     if (!desc.Target || static_cast<bool>(desc.VulkanAcquireSemaphore) != static_cast<bool>(desc.VulkanReleaseSemaphore) ||
-        (desc.AcquiredFrameId && (!desc.ViewCacheContext || !desc.ResolveCachedView))) {
+        (desc.AcquiredFrameId && *desc.AcquiredFrameId != _slot.GetFrameId())) {
         Fail(_data, "incomplete back buffer import");
         return {};
     }
@@ -2366,6 +2368,9 @@ void CompiledRDG::CommitSubmittedStates() noexcept {
     if (!_recorded || _committed) RADRAY_ABORT("RDG: commit requires successful Record and exactly one submission");
     _committed = true;
     auto& execution = *_execution;
+    for (const auto& item : _data.BackBufferImports) {
+        if (item.OnSubmitted) item.OnSubmitted.Get()(item.SubmissionContext, execution.Slot.GetIndex());
+    }
     for (size_t i = 0; i < _data.Textures.size(); ++i) {
         auto& resource = _data.Textures[i];
         if (!resource.Alive) continue;

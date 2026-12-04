@@ -40,7 +40,7 @@
 | `rdg.h` | `RDGAttachmentSlice`、`RDGBuilder`、`CompiledRDG`、`RDGTransientResourcePool`、Texture/Buffer 句柄、Raster/Compute/Copy Builder 与 Context | 有 |
 | `render_graph_pipeline.h` | `RenderGraphFramePipeline` | 有 |
 | `frame_scheduler.h` | `FrameScheduler`、`FrameRunResult` | 有 |
-| `surface_presenter.h` | `SurfacePresenter`、`SurfacePresenterConfig`、`SurfaceHostState` | 有 |
+| `surface_presenter.h` | `SurfacePresenter`、`SurfaceFrameRequest`、`SurfaceFrame`、`SurfaceLatencyPacing`、`SurfacePacingStatus` | 有 |
 | `gpu_resource.h` | `GpuBuffer`、`GpuTexture`、资源描述与 `ImportPersistent` 重载 | 有 |
 | `texture_asset.h` | 持有可采样纹理并分类底层对象替换 | 有 |
 | `staging_buffer_pool.h`、`dynamic_buffer_arena.h` | 每槽传输暂存和管线直读切片、分页映射与聚合 Flush | 有 |
@@ -55,7 +55,7 @@ Scene 管理关联与缓存同步，runtime 提供通用命令构建、校验和
 
 当前实现串行调用、单 graphics queue、可配置槽数的 frames in flight 循环。
 每个槽保存一帧的录制资源，只有其上次提交完成才能复用；不同槽允许 CPU 录制与 GPU 执行重叠。
-没有渲染线程或交换链呈现集成，槽索引与交换链图像索引相互独立。
+提交在宿主线程执行。槽索引与交换链图像索引相互独立。
 
 | 文件对 | 职责 |
 |---|---|
@@ -82,16 +82,16 @@ BeginFrame（只在未开启时执行）：选槽 → 若有在途提交：Pipel
     → 返回当前槽，调用方准备具体管线输入、扩容本槽上传缓冲或登记退役资源
     → 使用 Scene 时：显式 SyncCachedMeshDrawCommands(pipeline.GetMeshPassRegistrations())
     → 将输入设置到具体管线
-RunFrame 检查设备和可见表面，处理重建，然后复用当前槽或开启下一槽并取图
+RunFrame 检查设备，然后复用当前槽或开启下一槽
     → Extract(slot)：按需收集 Pass 的缓存命令借用、动态命令和当帧覆盖项
     → Prepare(slot)：排序和固定可见命令，确定尺寸、物化资源、填充上传、准备绑定、取得 command buffer
     → Record(slot)：只消费冻结的数据，Begin、编码命令、End
     → Submit(slot)：提交命令，发布已提交状态并保存完成信息
     → 标记在途，下一帧编号递增，当前槽索引 = (当前槽索引 + 1) % slotCount
-    → 按注册顺序呈现本次已核对的表面，返回 FrameRunResult
+    → 返回 FrameRunResult
 ```
 
-健康设备成功提交后返回 `FrameRunResult::Submitted`。所有表面都未就绪且没有离屏工作时返回 `Skipped`，保留已开启槽、帧号和登记的对象，调用方可继续 `Emplace`。设备丢失返回 `DeviceLost`。提交一旦成功就轮转槽并递增帧号，即使随后的呈现才报告设备丢失，该槽也会在退休时收到一次 `OnSlotRetired(slot, deviceLost)`。健康设备拒绝提交属于帧错误。
+成功提交后返回 `FrameRunResult::Submitted`，轮转槽并递增帧号。设备丢失返回 `DeviceLost`，健康设备拒绝提交属于帧错误。
 `WaitIdle()` 先等待所有在途槽，再对**全部槽**调用 `ResetCommandStorage()`，
 解除 command allocator 所有 epoch 引用。随后关闭准备窗口，按帧从旧到新对各槽调用 `ResetFrameData()`，
 清空 CPU 数据并析构登记的对象；已开始但尚未提交的当前槽最后清理。
@@ -99,19 +99,25 @@ RunFrame 检查设备和可见表面，处理重建，然后复用当前槽或�
 不能逐槽完成等待、命令重置和对象清理，否则可能释放仍被其他槽旧录制引用的 Buffer；
 它保留当前索引，重复调用不会重复等待已回收提交。Scheduler 析构先执行 WaitIdle，
 再销毁全部 Slot，最后销毁 Pipeline，确保 Pipeline 拥有的资源晚于命令存储释放。
-Slot 自身不持有 fence 或完成值，Reset 和析构均不等待。
+管线提交由 Pipeline 提供完成凭据；`FrameSlot::ReserveCompletionSignal()` 与 `FrameSlot::WaitCompletion()` 提供按需延迟创建的调度器共享时间线围栏，使管线槽等待与同一张图中所有绑定的 `SurfacePresenter` 复用同一 `(Fence, Value)` 信号（经 RDG 合并去重为一次信号）。独立提交含 Presenter 后备缓冲的图时，槽借用该次共享提交围栏和完成值，由 Scheduler 负责等待。Slot 的 Reset 和析构均不等待。
 FrameScheduler 的调用与析构由宿主串行组织，回调期间禁止重入。命令录制遵守 [RHI 命令存储契约](render-rhi.md#命令录制存储)。
 
 ### 多窗口呈现
 
-宿主将借用原生窗口的 `SurfacePresenter` 注册到 `RenderGraphFramePipeline`，通过 `UpdateHostState` 上报宽、高与可见性。Runtime 借用句柄，宿主拥有窗口。Vulkan 宿主可在 `DeviceContext::Create` 时传入首个表面，让设备选择满足呈现要求的物理设备与 Direct 队列族。
+每个 `SurfacePresenter::Create(device, scheduler, surface)` 绑定一个原生表面。窗口、设备与调度器的生命周期覆盖 Presenter。Vulkan 宿主可把首个表面传给 `DeviceContext::Create`，以选择能呈现到该表面的 Direct 队列族。
 
-Presenter 在可运行的帧从设备借用 `SwapChainExtension`，用自己的表面和呈现队列创建交换链。同一设备上的 Presenter 共享扩展，各自拥有交换链、信号量和重试状态。尺寸变化和 `Suboptimal` 在 Stretch 下按 `ResizeSettleFrames` 合并，配置变化或表面丢失触发重建。尺寸比较使用上次成功建链的宿主请求，渲染使用 `GetActiveSwapChainDesc()` 返回的实际尺寸。`Unsupported` 或 `InvalidArgument` 锁存建链失败。无链时，宿主可用 `RequestCreateRetry()` 解除锁存。窗口重显等场景可用 `RequestRecreate()` 在下一个可呈现帧重建现有链或重试建链。槽数相同时复用 Vulkan 的槽级 acquire 信号量。
+窗口级状态集中在 `surface_presenter.cpp`。每代持有交换链及对应后端的呈现凭据。取图、创建视图和渲染提交沿用设备返回的接口；建链时为每个 Vulkan 后备缓冲保存 release 信号量的拥有者和已校验的原生包装指针。呈现时按图像索引取用，并检查信号量仍有效且属于当前设备。替换交换链前先退休渲染提交、释放缓存视图，再由 RHI 校验层检查后备缓冲依赖。
 
-`AllowPresentWait()` 决定是否使用 `PresentWaitTimeoutMs`，默认返回 `!HasOffscreenWork()`。允许等待时，单可见窗口独享预算。多个窗口先轮询，全部未就绪时轮流选择一个窗口等待，再补查其余窗口。每个表面的 `WaitForPresent` 和 `AcquireNext` 共用一次截止时间。
-宿主可同时让 `HasOffscreenWork()` 和 `AllowPresentWait()` 返回 `true`。同一次 `RunFrame()` 会在有限等待后继续执行离屏图，即使所有窗口都未取到图像。在 `SetupGraph` 中仅为本帧已取图的表面调用 `presenter.ImportBackBuffer(graph)`。
+宿主可在首次取帧前用 `GetDisplayDesc()` 查询当前输出，以决定帧请求中的格式与 HDR 校准值。Win32 下 D3D12 与 Vulkan 都查询窗口当前所在的 DXGI 输出。复制显示目标的 SDR 白电平不一致或无法读取时采用 80 nit。其他平台返回空值。[DXGI 输出描述](https://learn.microsoft.com/windows/win32/api/dxgi1_6/nf-dxgi1_6-idxgioutput6-getdesc1) · [Windows SDR 白点单位](https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)
 
-重建与提前注销使用 `DrainSubmittedCommands()` 排空已提交槽。健康设备上，已开启的当前槽保留预录制命令，槽内用户对象保留到正常复用或 `WaitIdle()`。Presenter 先释放缓存视图。健康 D3D12 设备上，若旧链曾返回 `Success` 或 `Suboptimal` 的呈现结果，Presenter 接着等待一次 Direct 队列。随后销毁旧链并释放按图像持有的信号量。Vulkan 由后端退休呈现工作。宿主在帧回调之外调用 `Shutdown()` 后可销毁窗口。调度器先析构时会退休在途槽并解除双向登记。
+`SurfaceFrameRequest::HdrMetadata` 是该帧期望的完整静态元数据；相同配置复用，变更在支持的平台原地生效，每次重建都使用当前请求。非法元数据使取帧返回 `Unsupported`。
+
+1. 宿主可在每帧采样输入前调用 `WaitForPacing(request)` 提前完成呈现延迟节流（此时不锁定交换链图像），再在准备渲染前调用 `AcquireFrame(request)` 复用已取得的准入；未显式调用 `WaitForPacing` 时 `AcquireFrame` 自动完成等待。`SurfaceFrameRequest::LatencyPacing` 支持 `Auto`（保留 D3D12 延迟句柄与 Vulkan 仅 VSync 节流的默认策略）、`Enabled`（双后端按 `MaxFrameLatency` 节流，含 Vulkan 非 VSync）与 `Disabled`（双后端跳过呈现节流，D3D12 关闭 waitable 标志）。取图保留调度器当前的帧槽状态。渲染或离屏工作由宿主显式开槽或运行 `RunFrame()`。宽高采用像素，零尺寸跳过。返回 `Acquired` 时，移动独占的 `SurfaceFrame` 提供实际纹理、尺寸与格式。隐藏窗口调用 `NotifyHidden()`。纯离屏批次直接调用 `RunFrame()`。
+2. 管线在 `SetupGraph` 中为取得的各帧调用 `frame.ImportToGraph(graph)`，并将令牌保留至本次 `RunFrame()` 返回。宿主可以把多个窗口和离屏工作放进同一张图。各窗口独立设置 `WaitTimeoutMs`，零毫秒表示轮询。一次 `AcquireFrame` 的呈现节流、选择可复用信号量、原生取图和取图重试共用同一截止时间，Vulkan 在每个等待点使用剩余纳秒数。
+3. 提交成功后，`CompiledRDG::CommitSubmittedStates()` 对图中每个后备缓冲调用 `OnSubmitted`。Presenter 据此记录本代图像实际使用的槽和帧号。独立图的回执同时结束当前帧并轮转一次帧槽，同一张图可包含多个窗口。复用槽、换链或关窗时，调度器先等待该次提交，再重置命令存储，Presenter 随后可释放缓存视图。宿主调用 `Present(std::move(frame))`，逐窗口取得呈现结果。
+4. 放弃帧时可调用 `AbortFrame` 或让令牌析构。Vulkan 通过空提交等待当前事务尚未消费的二进制信号量，随后归还图像或退役整代。Presenter 在 `Shutdown()` 或析构时收回尚存的令牌，退休对应提交并清理缓存视图及呈现凭据。可重复调用 `Shutdown()`。
+
+Stretch 的尺寸变化按 `ResizeSettleFrames` 合并，持续次优的状态也遵循尺寸防抖。Vulkan 收到 `Suboptimal` 并经一次配置核查确认有效配置未变时，锁存抑制后续同配置帧的重复表面查询，直到返回纯 `Ok`、配置变更、隐藏或显式 `ForceRecreate`。换链前同步退休使用旧图像的渲染提交。GPU 繁忙时换链可阻塞调用线程。Presenter 按当前后端的呈现完成凭据释放旧代。`ForceRecreate` 显式重建。各后端的原地调整与退休规则见[交换链与呈现同步](render-rhi.md#交换链与呈现同步)。
 
 ### 帧内分配与资源释放
 
@@ -490,7 +496,9 @@ tracker 是 RDGExecution 的成员，物理状态表使用稠密资源索引和�
 
 独立图使用 `ImportBackBuffer(RDGBackBufferImportDescriptor)` 借用目标纹理，固定终态为 `Present`。Vulkan 的 acquire/release 信号量成对出现。未绘制的后备缓冲也会执行必要的终态转换，并在 BottomOfPipe 等待 acquire。相同描述可重复导入，冲突的纹理初态、同步对象或身份会使编译失败。
 
-托管图通过 Presenter 导入当帧图像。隐式附件与 Pass 的 `ResolveView` 共用 Presenter 持有的视图，普通导入纹理仍由自己的执行上下文持有视图。管线在提交前用最终的 `RDGSubmitPlan` 核对表面身份、帧号、纹理与 Vulkan 等待/发信项。仅导入已放弃的临时图会在队列提交前报错。
+托管图通过当帧的 `SurfaceFrame` 导入纹理。隐式附件与 Pass 的 `ResolveView` 共用 Presenter 缓存的设备视图，普通导入纹理由自己的执行上下文持有视图。托管与独立提交共用 `CommitSubmittedStates()` 发出一次回执。独立图必须提交完整计划，包含消费 acquire 信号量及登记渲染完成围栏的操作。
+
+独立图已录制、尚未提交时，命令缓冲仍引用附件。放弃整个帧时，宿主可先用 `FrameScheduler::WaitIdle()` 丢弃槽内录制，再释放令牌并关闭窗口。自行提供的外部命令分配器由宿主在释放相关视图前重置。
 
 Prepare 规划屏障时，按存活执行组中第一次实际 GPU 访问推导等待阶段，跳过 HostWrite 和实际大小为零的上传。颜色、深度模板、复制、顶点或索引、间接参数分别等待对应硬件阶段。着色器访问按 Compute 或 Raster 的顶点与像素阶段推导，同一缓冲的多个只读用途取并集。普通导入资源仅有收尾屏障，或需要外部所有权 acquire 时，资源 fence 等待使用 AllCommands。
 

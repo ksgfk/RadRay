@@ -1,0 +1,12 @@
+add_executable(bench_surface_presenter bench_surface_presenter.cpp ../../modules/runtime/tests/test_fakes.cpp)
+target_include_directories(bench_surface_presenter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../modules/runtime/tests)
+target_link_libraries(bench_surface_presenter PRIVATE RadRay::runtime benchmark::benchmark)
+radray_default_compile_flags(bench_surface_presenter)
+radray_optimize_flags_binary(bench_surface_presenter)
+radray_set_build_path(bench_surface_presenter)
+
+add_executable(bench_surface_presenter_gpu bench_surface_presenter_gpu.cpp)
+target_link_libraries(bench_surface_presenter_gpu PRIVATE RadRay::runtime benchmark::benchmark)
+radray_default_compile_flags(bench_surface_presenter_gpu)
+radray_optimize_flags_binary(bench_surface_presenter_gpu)
+radray_set_build_path(bench_surface_presenter_gpu)

@@ -1,11 +1,23 @@
 #pragma once
 
+#ifdef RADRAY_ENABLE_VULKAN
+
+#include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
+
+#include <radray/nullable.h>
+#include <radray/types.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <vulkan/vulkan.h>
 
 namespace radray::gpu::vulkan {
+
+SwapChainResultCode GetPresentStatus(VkResult result) noexcept;
+uint64_t GetFiniteTimeoutNs(uint64_t milliseconds) noexcept;
 
 struct PresentationFeaturesVulkan {
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT Maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, nullptr, VK_FALSE};
@@ -21,6 +33,7 @@ struct PresentationFeaturesVulkan {
 
 class VulkanBinarySemaphoreVulkan final : public VulkanBinarySemaphore {
 public:
+    static Nullable<VulkanBinarySemaphoreVulkan*> From(VulkanBinarySemaphore& semaphore) noexcept;
     explicit VulkanBinarySemaphoreVulkan(unique_ptr<LegacySemaphoreVulkan> native) noexcept;
     bool IsValid() const noexcept override;
     void Destroy() noexcept override;
@@ -38,39 +51,59 @@ private:
     DeviceVulkan* _device;
 };
 
+struct SwapChainImageCountRangeVulkan {
+    uint32_t Min{}, Max{};
+};
+
+struct SwapChainConfigVulkan {
+    uint32_t Width{}, Height{};
+    TextureFormat Format{};
+    VkColorSpaceKHR ColorSpace{};
+    VkImageUsageFlags Usage{};
+    VkSurfaceTransformFlagBitsKHR Transform{};
+    VkCompositeAlphaFlagBitsKHR Alpha{};
+    VkPresentScalingFlagsEXT Scaling{};
+    VkPresentGravityFlagsEXT GravityX{}, GravityY{};
+    bool Wait2{};
+    friend bool operator==(const SwapChainConfigVulkan&, const SwapChainConfigVulkan&) noexcept = default;
+};
+
 class SwapChainVulkan final : public SwapChain {
 public:
-    SwapChainVulkan(DeviceVulkan* device, unique_ptr<SurfaceVulkan> surface, const SwapChainDescriptor& desc) noexcept;
+    SwapChainVulkan(DeviceVulkan* device, shared_ptr<SurfaceVulkan> surface, const SwapChainDescriptor& desc) noexcept;
     ~SwapChainVulkan() noexcept override;
     bool IsValid() const noexcept override;
     void Destroy() noexcept override;
     void SetDebugName(std::string_view name) noexcept override;
     uint32_t GetBackBufferCount() const noexcept override;
-    SwapChainDescriptor GetDesc() const noexcept override;
-    std::optional<DisplayDescriptor> GetDisplayDesc() const noexcept override;
-    bool SetHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept override;
-    Nullable<unique_ptr<TextureView>> CreateBackBufferView(const TextureViewDescriptor& desc) noexcept override;
-    SwapChainPresentResult WaitForPresent(uint64_t presentId, uint64_t timeoutMs) noexcept override;
-    SwapChainAcquireResult AcquireNext(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t timeoutMs) noexcept override;
-    SwapChainPresentResult Present(Nullable<VulkanBinarySemaphore*> semaphore, uint64_t presentId) noexcept override;
+    Nullable<Texture*> GetCurrentBackBuffer() const noexcept override;
+    SwapChainAcquireResult Acquire(const SwapChainAcquireDescriptor& desc) noexcept override;
+    SwapChainPresentResult Present(const SwapChainPresentDescriptor& desc) noexcept override;
     VkResult Initialize() noexcept;
 
-private:
+    VkResult Resolve(const SwapChainDescriptor& desc, SwapChainConfigVulkan& config, VkPresentModeKHR& mode, SwapChainImageCountRangeVulkan& counts,
+                     Nullable<vector<VkPresentModeKHR>*> compatible) const noexcept;
+    void ApplyHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept;
     VkResult CreateImages(VkFormat format, TextureFormat logicalFormat, VkImageUsageFlags usage) noexcept;
-    VkResult AcquirePresentFence(VkFence& fence) noexcept;
+    SwapChainPresentResult PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept;
+    bool ReleaseAcquiredImage() noexcept;
     DeviceVulkan* _device;
-    unique_ptr<SurfaceVulkan> _surface;
     SwapChainDescriptor _desc;
     VkSwapchainKHR _chain{VK_NULL_HANDLE};
+    SwapChainConfigVulkan _config{};
+    uint32_t _minImageCount{};
+    VkPresentModeKHR _mode{};
+    vector<VkPresentModeKHR> _modes;
+
+private:
+    friend class SwapChainExtensionVulkan;
+    void Retire() noexcept;
+    void ClearAcquiredImage() noexcept;
+    shared_ptr<SurfaceVulkan> _surface;
     vector<unique_ptr<ImageVulkan>> _images;
-    vector<VkFence> _pendingFences;
-    vector<VkFence> _freeFences;
-    VkFence _lostFence{VK_NULL_HANDLE};
-    bool _hadQueuedPresent{false};
-    uint64_t _lastSuccessfulPresentId{0};
     std::optional<uint32_t> _acquired;
-    bool _usesWait2{false};
-    VkResult _terminal{VK_SUCCESS};
+    uint64_t _lastPresentId{};
+    bool _retired{};
 };
 
 std::optional<TextureFormat> SelectSwapChainFormat(SwapChainFormat format, std::span<const VkSurfaceFormatKHR> supported) noexcept;
@@ -80,3 +113,5 @@ std::optional<uint32_t> FindPresentFamilyVulkan(const InstanceVulkan& instance, 
                                                 std::optional<uint32_t> requiredFamily) noexcept;
 
 }  // namespace radray::gpu::vulkan
+
+#endif

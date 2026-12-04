@@ -28,11 +28,12 @@ target_link_libraries(radraygpu_impl PUBLIC
     $<$<BOOL:${RADRAY_ENABLE_D3D12}>:Microsoft::DirectX-Guids>
     $<$<BOOL:${RADRAY_ENABLE_D3D12}>:GPUOpen::D3D12MemoryAllocator>)
 target_link_libraries(radraygpu_impl PRIVATE
-    xxHash::xxhash)
+    xxHash::xxhash
+    $<$<PLATFORM_ID:Windows>:dxgi;user32>)
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND RADRAY_ENABLE_VULKAN)
     find_library(RADRAY_COCOA_FRAMEWORK Cocoa REQUIRED)
     find_library(RADRAY_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
-    target_link_libraries(radraygpu_impl PUBLIC
+    target_link_libraries(radraygpu_impl PRIVATE
         "-framework Cocoa"
         "-framework QuartzCore")
 endif()
