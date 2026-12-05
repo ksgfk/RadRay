@@ -175,7 +175,10 @@ private:
     CountingResource _scratchUpstream{_memoryUpstream};
     uint64_t _initialBytes{};
     std::pmr::unsynchronized_pool_resource _scratchPool;
-    const size_t _initialCapacity{128 * 1024};
+    size_t _initialCapacity{128 * 1024};
+    uint32_t _consecutiveOverflowFrames{0};
+    uint64_t _peakOverflowBytes{0};
+    bool _initialAllocated{false};
     Nullable<void*> _initialBuffer{nullptr};
     std::optional<std::pmr::monotonic_buffer_resource> _memory;
     Nullable<Object*> _objects{nullptr};

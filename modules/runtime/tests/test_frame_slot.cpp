@@ -60,6 +60,51 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
     EXPECT_EQ(reset.ScratchGrowth.Bytes, 0u);
 }
 
+TEST_F(FrameSlotTest, AdaptiveLinearBufferEliminatesSubsequentOverflows) {
+    constexpr size_t guiLikeBytes = 200 * 1024;
+    auto scheduler = Create(1);
+    ASSERT_TRUE(scheduler);
+
+    // A single transient spike does not permanently grow the initial buffer.
+    {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_GT(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+    {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(16);
+        linear.deallocate(p, 16);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+
+    // Two consecutive overflow frames trigger adaptive initial buffer growth.
+    for (int frame = 0; frame < 2; ++frame) {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_GT(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+
+    // Subsequent frames reuse the adapted capacity with zero linear overflow.
+    for (int frame = 0; frame < 2; ++frame) {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Bytes, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+}
+
 TEST_F(FrameSlotTest, AcquireReturnsDistinctBuffersWithinFrame) {
     auto scheduler = Create(1);
     ASSERT_TRUE(scheduler);

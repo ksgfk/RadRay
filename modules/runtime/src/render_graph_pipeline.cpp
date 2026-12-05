@@ -114,6 +114,7 @@ Nullable<const RDGGpuTimingSnapshot*> RenderGraphFramePipeline::GetCompletedGpuT
 
 void RenderGraphFramePipeline::SlotState::ReadTiming(FrameSlot& slot) noexcept {
     if (!QueryCount) return;
+    RADRAY_PROFILE_SCOPE_N("RadRay.FramePipeline.ReadTiming");
     const auto size = uint64_t{QueryCount} * sizeof(uint64_t);
     QueryCount = 0;
     const auto bits = slot.GetQueue().GetTimestampValidBits();
@@ -148,7 +149,10 @@ void RenderGraphFramePipeline::OnSlotRetired(FrameSlot& slot, bool deviceLost) n
     }
     state.QueryCount = 0;
     state.InFlight.reset();
-    OnFrameSlotRetired(slot, state.Timing);
+    {
+        RADRAY_PROFILE_SCOPE_N("RadRay.FramePipeline.OnFrameSlotRetired");
+        OnFrameSlotRetired(slot, state.Timing);
+    }
 }
 
 RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize) : _constraints(device.GetRDGConstraints()), _transientPool(device.GetDevice()) {
