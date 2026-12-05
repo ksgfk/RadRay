@@ -27,7 +27,7 @@
 #include <tracy/TracyD3D12.hpp>
 #endif
 
-// 章节索引。跳转: Grep "^// ==" 本文件。设计说明见 docs/architecture/render-rhi.md
+// 章节索引。跳转: Grep "^// ==" 本文件。
 //
 //   == 命令签名与验证消息 ==
 //   == 适配器枚举与选择 ==
@@ -66,21 +66,21 @@ D3D12MA::ALLOCATION_CALLBACKS MakeAllocationCallbacks() noexcept {
 }  // namespace
 
 bool DeviceD3D12::IsDeviceLost() const noexcept {
-    return _deviceLost.load();
+    return DeviceLost.load();
 }
 
 bool DeviceD3D12::MarkDeviceLost(HRESULT result, std::string_view operation) noexcept {
     if (IsDeviceLost()) return true;
     if (SUCCEEDED(result)) return false;
-    const HRESULT reason = _device->GetDeviceRemovedReason();
+    const HRESULT reason = Device->GetDeviceRemovedReason();
     if (reason == S_OK && result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET &&
         result != DXGI_ERROR_DEVICE_HUNG && result != DXGI_ERROR_DRIVER_INTERNAL_ERROR) return false;
-    if (!_deviceLost.exchange(true)) {
-        detail::FlushDiagnostics(_diagnostics);
+    if (!DeviceLost.exchange(true)) {
+        detail::FlushDiagnostics(Diagnostics);
         ComPtr<ID3D12DeviceRemovedExtendedData> dred;
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
         D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
-        if (SUCCEEDED(_device.As(&dred))) {
+        if (SUCCEEDED(Device.As(&dred))) {
             dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
             dred->GetPageFaultAllocationOutput(&fault);
         }
@@ -95,7 +95,7 @@ bool DeviceD3D12::MarkDeviceLost(HRESULT result, std::string_view operation) noe
 static bool _CheckD3D12Result(DeviceD3D12* device, HRESULT hr, std::string_view operation) noexcept {
     if (SUCCEEDED(hr)) return true;
     if (device->MarkDeviceLost(hr, operation)) return false;
-    detail::FlushDiagnostics(device->_diagnostics);
+    detail::FlushDiagnostics(device->Diagnostics);
     RADRAY_ABORT("{} failed: {} {:#x}", operation, GetErrorName(hr), static_cast<uint32_t>(hr));
 }
 
@@ -123,9 +123,9 @@ static ComPtr<ID3D12CommandSignature> _CreateIndirectCommandSignature(
 // == 适配器枚举与选择 ==
 
 struct AdapterInfoD3D12 {
-    ComPtr<IDXGIAdapter1> adapter;
-    DXGI_ADAPTER_DESC1 desc;
-    DXGIAdapterInfo publicInfo;
+    ComPtr<IDXGIAdapter1> Adapter;
+    DXGI_ADAPTER_DESC1 Desc;
+    DXGIAdapterInfo PublicInfo;
 };
 
 static string _GetAdapterName(const DXGI_ADAPTER_DESC1& desc) {
@@ -188,8 +188,8 @@ static vector<AdapterInfoD3D12> _EnumerateAdapterInfos(IDXGIFactory4* factory, b
 
 static std::optional<uint32_t> _FindAdapterIndexByLuid(std::span<const AdapterInfoD3D12> adapters, LUID luid) noexcept {
     for (const auto& adapter : adapters) {
-        if (adapter.desc.AdapterLuid.HighPart == luid.HighPart && adapter.desc.AdapterLuid.LowPart == luid.LowPart) {
-            return adapter.publicInfo.Index;
+        if (adapter.Desc.AdapterLuid.HighPart == luid.HighPart && adapter.Desc.AdapterLuid.LowPart == luid.LowPart) {
+            return adapter.PublicInfo.Index;
         }
     }
     return std::nullopt;
@@ -220,8 +220,8 @@ static std::optional<uint32_t> _SelectHighPerformanceAdapterIndex(IDXGIFactory4*
     }
 
     for (const auto& adapter : adapters) {
-        if (!adapter.publicInfo.IsSoftware && adapter.publicInfo.IsD3D12Supported) {
-            return adapter.publicInfo.Index;
+        if (!adapter.PublicInfo.IsSoftware && adapter.PublicInfo.IsD3D12Supported) {
+            return adapter.PublicInfo.Index;
         }
     }
     return std::nullopt;
@@ -232,10 +232,10 @@ static std::optional<uint32_t> _SelectHighPerformanceAdapterIndex(IDXGIFactory4*
 DescriptorHeap::DescriptorHeap(
     DeviceD3D12* device,
     D3D12_DESCRIPTOR_HEAP_DESC desc) noexcept
-    : _device(device->_device.Get()) {
+    : _device(device->Device.Get()) {
     if (HRESULT hr = _device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(_heap.GetAddressOf()));
         FAILED(hr)) {
-        detail::FlushDiagnostics(device->_diagnostics);
+        detail::FlushDiagnostics(device->Diagnostics);
         RADRAY_ABORT("ID3D12Device::CreateDescriptorHeap failed: {} {}", GetErrorName(hr), hr);
     }
     _desc = _heap->GetDesc();
@@ -523,19 +523,19 @@ void GpuDescriptorAllocator::Destroy(GpuDescriptorAllocator::Allocation allocati
 
 DXGIFactoryImpl::DXGIFactoryImpl(
     ComPtr<IDXGIFactory4> factory,
-    const DXGIFactoryDescriptor& desc,
+    DXGIFactoryDescriptor desc,
     shared_ptr<detail::DiagnosticSession> diagnostics) noexcept
-    : _factory(std::move(factory)),
-      _desc(desc),
-      _validationEnabled(diagnostics != nullptr),
-      _diagnostics(std::move(diagnostics)) {}
+    : Factory(std::move(factory)),
+      Desc(std::move(desc)),
+      ValidationEnabled(diagnostics != nullptr),
+      Diagnostics(std::move(diagnostics)) {}
 
 DXGIFactoryImpl::~DXGIFactoryImpl() noexcept {
     DestroyImpl();
 }
 
 bool DXGIFactoryImpl::IsValid() const noexcept {
-    return _factory != nullptr;
+    return Factory != nullptr;
 }
 
 void DXGIFactoryImpl::Destroy() noexcept {
@@ -544,29 +544,29 @@ void DXGIFactoryImpl::Destroy() noexcept {
 
 void DXGIFactoryImpl::DestroyImpl() noexcept {
     {
-        detail::DiagnosticTopologyScope change{_diagnostics};
-        _factory = nullptr;
+        detail::DiagnosticTopologyScope change{Diagnostics};
+        Factory = nullptr;
     }
-    _diagnostics.reset();
-    _validationEnabled = false;
-    _desc.LogCallback = nullptr;
-    _desc.LogUserData = nullptr;
-    _desc.DiagnosticContext.reset();
+    Diagnostics.reset();
+    ValidationEnabled = false;
+    Desc.LogCallback = nullptr;
+    Desc.LogUserData = nullptr;
+    Desc.DiagnosticContext.reset();
 }
 
 vector<DXGIAdapterInfo> DXGIFactoryImpl::GetAdapters() const noexcept {
     vector<DXGIAdapterInfo> result;
-    auto adapters = _EnumerateAdapterInfos(_factory.Get(), false);
+    auto adapters = _EnumerateAdapterInfos(Factory.Get(), false);
     result.reserve(adapters.size());
     for (const auto& adapter : adapters) {
-        result.emplace_back(adapter.publicInfo);
+        result.emplace_back(adapter.PublicInfo);
     }
     return result;
 }
 
 std::optional<uint32_t> DXGIFactoryImpl::SelectHighPerformanceAdapter() const noexcept {
-    auto adapters = _EnumerateAdapterInfos(_factory.Get(), false);
-    return _SelectHighPerformanceAdapterIndex(_factory.Get(), adapters);
+    auto adapters = _EnumerateAdapterInfos(Factory.Get(), false);
+    return _SelectHighPerformanceAdapterIndex(Factory.Get(), adapters);
 }
 
 Nullable<unique_ptr<DXGIFactory>> CreateDXGIFactory(const DXGIFactoryDescriptor& desc) {
@@ -624,27 +624,32 @@ DeviceD3D12::DeviceD3D12(
     ComPtr<D3D12MA::Allocator> mainAlloc,
     shared_ptr<detail::DiagnosticSession> diagnostics,
     shared_ptr<detail::DiagnosticChannel> diagnosticChannel) noexcept
-    : _device(std::move(device)),
-      _dxgiFactory(std::move(dxgiFactory)),
-      _dxgiAdapter(std::move(dxgiAdapter)),
-      _mainAlloc(std::move(mainAlloc)),
-      _samplerCache(this),
-      _isDebugLayerEnabled(diagnostics != nullptr),
-      _diagnostics(std::move(diagnostics)),
-      _diagnosticChannel(std::move(diagnosticChannel)) {
-    _drawIndirectSignature = _CreateIndirectCommandSignature(
-        _device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(DrawIndirectArguments));
-    _drawIndexedIndirectSignature = _CreateIndirectCommandSignature(
-        _device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(DrawIndexedIndirectArguments));
-    _dispatchIndirectSignature = _CreateIndirectCommandSignature(
-        _device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchIndirectArguments));
-    _cpuResAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 512, 1);
-    _cpuRtvAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 128, 1);
-    _cpuDsvAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 128, 1);
-    _cpuSamplerAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 128, 1);
-    _gpuResHeap = make_unique<GpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1);
-    _gpuSamplerHeap = make_unique<GpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE);
-    _features.Init(_device.Get());
+    : Device(std::move(device)),
+      DxgiFactory(std::move(dxgiFactory)),
+      DxgiAdapter(std::move(dxgiAdapter)),
+      MainAlloc(std::move(mainAlloc)),
+      SamplerCache(this),
+      IsDebugLayerEnabled(diagnostics != nullptr),
+#if RADRAY_IS_DEBUG
+      EmitDebugGroups(true),
+#else
+      EmitDebugGroups(diagnostics != nullptr || GetModuleHandleW(L"WinPixGpuCapturer.dll") != nullptr),
+#endif
+      Diagnostics(std::move(diagnostics)),
+      DiagnosticChannel(std::move(diagnosticChannel)) {
+    DrawIndirectSignature = _CreateIndirectCommandSignature(
+        Device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(DrawIndirectArguments));
+    DrawIndexedIndirectSignature = _CreateIndirectCommandSignature(
+        Device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(DrawIndexedIndirectArguments));
+    DispatchIndirectSignature = _CreateIndirectCommandSignature(
+        Device.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchIndirectArguments));
+    CpuResAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 512, 1);
+    CpuRtvAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 128, 1);
+    CpuDsvAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 128, 1);
+    CpuSamplerAlloc = make_unique<CpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 128, 1);
+    GpuResHeap = make_unique<GpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1);
+    GpuSamplerHeap = make_unique<GpuDescriptorAllocator>(this, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE);
+    Features.Init(Device.Get());
 }
 
 DeviceD3D12::~DeviceD3D12() noexcept {
@@ -652,7 +657,7 @@ DeviceD3D12::~DeviceD3D12() noexcept {
 }
 
 bool DeviceD3D12::IsValid() const noexcept {
-    return _device != nullptr && _dxgiAdapter != nullptr && _dxgiFactory != nullptr;
+    return Device != nullptr && DxgiAdapter != nullptr && DxgiFactory != nullptr;
 }
 
 void DeviceD3D12::Destroy() noexcept {
@@ -660,33 +665,33 @@ void DeviceD3D12::Destroy() noexcept {
 }
 
 void DeviceD3D12::DestroyImpl() noexcept {
-    if (!_device) return;
+    if (!Device) return;
     _swapChainExtension.reset();
     _externalResourceExtension.reset();
-    for (auto& queues : _queues) queues.clear();
-    _samplerCache.Clear();
-    _samplerTables.clear();
-    _gpuResHeap = nullptr;
-    _gpuSamplerHeap = nullptr;
-    _cpuResAlloc = nullptr;
-    _cpuRtvAlloc = nullptr;
-    _cpuDsvAlloc = nullptr;
-    _cpuSamplerAlloc = nullptr;
-    _drawIndirectSignature = nullptr;
-    _drawIndexedIndirectSignature = nullptr;
-    _dispatchIndirectSignature = nullptr;
-    _mainAlloc = nullptr;
-    detail::FlushDiagnostics(_diagnostics);
-    _diagnosticChannel.reset();
-    _isDebugLayerEnabled = false;
+    for (auto& queues : Queues) queues.clear();
+    SamplerCache.Clear();
+    SamplerTables.clear();
+    GpuResHeap = nullptr;
+    GpuSamplerHeap = nullptr;
+    CpuResAlloc = nullptr;
+    CpuRtvAlloc = nullptr;
+    CpuDsvAlloc = nullptr;
+    CpuSamplerAlloc = nullptr;
+    DrawIndirectSignature = nullptr;
+    DrawIndexedIndirectSignature = nullptr;
+    DispatchIndirectSignature = nullptr;
+    MainAlloc = nullptr;
+    detail::FlushDiagnostics(Diagnostics);
+    DiagnosticChannel.reset();
+    IsDebugLayerEnabled = false;
 
     {
-        detail::DiagnosticTopologyScope change{_diagnostics};
-        _device = nullptr;
-        _dxgiAdapter = nullptr;
-        _dxgiFactory = nullptr;
+        detail::DiagnosticTopologyScope change{Diagnostics};
+        Device = nullptr;
+        DxgiAdapter = nullptr;
+        DxgiFactory = nullptr;
     }
-    _diagnostics.reset();
+    Diagnostics.reset();
 }
 
 // == CreateDevice ==
@@ -698,7 +703,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     }
 
     auto* factoryImpl = CastD3D12Object(desc.Factory);
-    ComPtr<IDXGIFactory4> dxgiFactory = factoryImpl->_factory;
+    ComPtr<IDXGIFactory4> dxgiFactory = factoryImpl->Factory;
     auto adapters = _EnumerateAdapterInfos(dxgiFactory.Get(), true);
     if (adapters.empty()) {
         RADRAY_ERR_LOG("d3d12 cannot find available adapter");
@@ -719,8 +724,8 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
 
     ComPtr<IDXGIAdapter1> adapter;
     for (const auto& adapterInfo : adapters) {
-        if (adapterInfo.publicInfo.Index == selectedAdapterIndex) {
-            adapter = adapterInfo.adapter;
+        if (adapterInfo.PublicInfo.Index == selectedAdapterIndex) {
+            adapter = adapterInfo.Adapter;
             break;
         }
     }
@@ -731,11 +736,11 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     ComPtr<ID3D12Device> device;
     auto releaseDevice = MakeScopeGuard([&] {
         if (!device) return;
-        detail::DiagnosticTopologyScope change{factoryImpl->_diagnostics};
+        detail::DiagnosticTopologyScope change{factoryImpl->Diagnostics};
         device.Reset();
     });
     {
-        detail::DiagnosticTopologyScope change{factoryImpl->_diagnostics};
+        detail::DiagnosticTopologyScope change{factoryImpl->Diagnostics};
         if (HRESULT hr = ::D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()));
             FAILED(hr)) {
             RADRAY_ERR_LOG("D3D12CreateDevice failed: {} {}", GetErrorName(hr), hr);
@@ -749,7 +754,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
         RADRAY_INFO_LOG("d3d12 select adapter: {}", ToMultiByte(s).value_or("???"));
     }
     shared_ptr<detail::DiagnosticChannel> diagnosticChannel;
-    if (factoryImpl->_diagnostics) {
+    if (factoryImpl->Diagnostics) {
         ComPtr<ID3D12InfoQueue> queue;
         HRESULT status = device.As(&queue);
         if (FAILED(status)) {
@@ -762,7 +767,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
             RADRAY_ERR_LOG("ID3D12InfoQueue1 query failed: {:#x}", static_cast<uint32_t>(status));
             return nullptr;
         }
-        auto channel = detail::AttachDiagnosticChannel(factoryImpl->_diagnostics, queue, callbackQueue.Get());
+        auto channel = detail::AttachDiagnosticChannel(factoryImpl->Diagnostics, queue, callbackQueue.Get());
         if (!channel) return nullptr;
         diagnosticChannel = channel.Release();
     }
@@ -781,9 +786,9 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
             return nullptr;
         }
     }
-    auto result = make_shared<DeviceD3D12>(device, dxgiFactory, adapter, alloc, factoryImpl->_diagnostics, std::move(diagnosticChannel));
-    auto& topology = result->_capabilities.Memory;
-    DeviceDetail& detail = result->_capabilities.Detail;
+    auto result = make_shared<DeviceD3D12>(device, dxgiFactory, adapter, alloc, factoryImpl->Diagnostics, std::move(diagnosticChannel));
+    auto& topology = result->Capabilities.Memory;
+    DeviceDetail& detail = result->Capabilities.Detail;
     {
         DXGI_ADAPTER_DESC1 adapDesc{};
         if (HRESULT hr = adapter->GetDesc1(&adapDesc); SUCCEEDED(hr)) {
@@ -801,7 +806,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     }
     {
         ComPtr<IDXGIAdapter3> adapter3;
-        if (result->_features.UMA() && !topology.DeviceLocalBytes && SUCCEEDED(adapter.As(&adapter3))) {
+        if (result->Features.UMA() && !topology.DeviceLocalBytes && SUCCEEDED(adapter.As(&adapter3))) {
             DXGI_QUERY_VIDEO_MEMORY_INFO memInfo{};
             if (HRESULT hr = adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memInfo);
                 SUCCEEDED(hr)) {
@@ -840,9 +845,9 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
             }
         }
         RADRAY_INFO_LOG("Allow Tearing: {}", static_cast<bool>(allowTearing));
-        result->_isAllowTearing = allowTearing;
+        result->IsAllowTearing = allowTearing;
     }
-    const CD3DX12FeatureSupport& fs = result->_features;
+    const CD3DX12FeatureSupport& fs = result->Features;
     if (SUCCEEDED(fs.GetStatus())) {
         RADRAY_INFO_LOG("Feature Level: {}", fs.MaxSupportedFeatureLevel());
         RADRAY_INFO_LOG("Shader Model: {}", fs.HighestShaderModel());
@@ -879,7 +884,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
                 hr);
         }
     }
-    auto& caps = result->_capabilities;
+    auto& caps = result->Capabilities;
     caps.Limits = {
         .MaxDrawIndirectCount = std::numeric_limits<uint32_t>::max(),
         .MaxColorAttachments = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
@@ -929,8 +934,8 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
                                              std::min(uint64_t{D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_C_TERM} * 1024 * 1024, memory / 4));
     }
     if (!result->CreateQueues(desc.QueueCounts)) return nullptr;
-    if (result->_diagnostics && (!detail::FlushDiagnostics(result->_diagnostics) || !detail::IsDiagnosticHealthy(result->_diagnostics) ||
-                                 !detail::IsDiagnosticHealthy(result->_diagnosticChannel))) return nullptr;
+    if (result->Diagnostics && (!detail::FlushDiagnostics(result->Diagnostics) || !detail::IsDiagnosticHealthy(result->Diagnostics) ||
+                                 !detail::IsDiagnosticHealthy(result->DiagnosticChannel))) return nullptr;
     RADRAY_INFO_LOG("=============================");
     return result;
 }
@@ -939,8 +944,8 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
 
 Nullable<CommandQueue*> DeviceD3D12::GetCommandQueue(QueueType type, uint32_t slot) noexcept {
     const size_t index = static_cast<size_t>(type);
-    if (index >= _queues.size() || slot >= _queues[index].size()) return nullptr;
-    return _queues[index][slot].get();
+    if (index >= Queues.size() || slot >= Queues[index].size()) return nullptr;
+    return Queues[index][slot].get();
 }
 
 bool DeviceD3D12::CreateQueues(const array<uint32_t, static_cast<size_t>(QueueType::MAX_COUNT)>& counts) noexcept {
@@ -951,21 +956,21 @@ bool DeviceD3D12::CreateQueues(const array<uint32_t, static_cast<size_t>(QueueTy
             ComPtr<ID3D12CommandQueue> queue;
             D3D12_COMMAND_QUEUE_DESC desc{};
             desc.Type = MapType(static_cast<QueueType>(index));
-            if (const HRESULT hr = _device->CreateCommandQueue(&desc, IID_PPV_ARGS(queue.GetAddressOf())); FAILED(hr)) {
+            if (const HRESULT hr = Device->CreateCommandQueue(&desc, IID_PPV_ARGS(queue.GetAddressOf())); FAILED(hr)) {
                 RADRAY_ERR_LOG("ID3D12Device::CreateCommandQueue failed: {} {}", GetErrorName(hr), hr);
                 return false;
             }
             auto instance = make_unique<CmdQueueD3D12>(this, std::move(queue), desc.Type, fence.Release());
-            SetObjectName(radray::format("Queue-{}-{}", static_cast<QueueType>(index), slot), instance->_queue.Get());
-            _queues[index].push_back(std::move(instance));
+            SetObjectName(radray::format("Queue-{}-{}", static_cast<QueueType>(index), slot), instance->Queue.Get());
+            Queues[index].push_back(std::move(instance));
         }
-        _capabilities.Queues[index] = {counts[index], false};
+        Capabilities.Queues[index] = {counts[index], false};
     }
     return true;
 }
 
 AttachmentResolveSupport DeviceD3D12::QueryAttachmentResolveSupport(TextureFormat format, uint32_t samples) const noexcept {
-    if (samples <= 1 || (samples & (samples - 1)) || !_features.RenderPassesValid() || _features.ProgrammableSamplePositionsTier() == D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED) return {};
+    if (samples <= 1 || (samples & (samples - 1)) || !Features.RenderPassesValid() || Features.ProgrammableSamplePositionsTier() == D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED) return {};
     const bool depth = IsDepthStencilFormat(format);
     const auto support = QueryTextureSupport({TextureDimension::Dim2D, format, depth ? TextureUse::DepthStencilWrite : TextureUse::RenderTarget});
     if (!support.Supported || !(support.SampleCounts.value() & samples) || !support.SampleCounts.HasFlag(SampleCount::X1)) return {};
@@ -976,7 +981,7 @@ AttachmentResolveSupport DeviceD3D12::QueryAttachmentResolveSupport(TextureForma
         result.IndependentResolve = result.IndependentResolveNone = true;
     } else {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT native{MapType(format), {}, {}};
-        if (SUCCEEDED(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &native, sizeof(native))))
+        if (SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &native, sizeof(native))))
             result.ColorAverage = !IsUintFormat(format) && !IsSintFormat(format) && (native.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) != 0;
     }
     return result;
@@ -992,7 +997,7 @@ TextureSupport DeviceD3D12::QueryTextureSupportWithNativeStatus(const TextureSup
     if (!IsValidTextureSupportQuery(query)) return {};
     const DXGI_FORMAT format = MapType(query.Format);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format, {}, {}};
-    status = _device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
+    status = Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
     if (FAILED(status)) return {};
     D3D12_FORMAT_SUPPORT1 dimension{};
     switch (query.Dimension) {
@@ -1014,17 +1019,17 @@ TextureSupport DeviceD3D12::QueryTextureSupportWithNativeStatus(const TextureSup
          (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0 ||
          (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) == 0)) return {};
     D3D12_FEATURE_DATA_FORMAT_SUPPORT sampledSupport{MapShaderResourceType(query.Format), {}, {}};
-    status = _device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &sampledSupport, sizeof(sampledSupport));
+    status = Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &sampledSupport, sizeof(sampledSupport));
     if (FAILED(status)) return {};
     if (query.Usage.HasFlag(TextureUse::Resource) &&
         (sampledSupport.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) == 0) return {};
     TextureSupport result{};
     result.LinearFiltering = (sampledSupport.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0;
-    result.MinMaxFiltering = _capabilities.Features.SamplerFilterMinmax && result.LinearFiltering && !IsUintFormat(query.Format) && !IsSintFormat(query.Format);
+    result.MinMaxFiltering = Capabilities.Features.SamplerFilterMinmax && result.LinearFiltering && !IsUintFormat(query.Format) && !IsSintFormat(query.Format);
     result.Blending = (support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
     const bool is1D = query.Dimension == TextureDimension::Dim1D || query.Dimension == TextureDimension::Dim1DArray;
     const bool is3D = query.Dimension == TextureDimension::Dim3D;
-    const auto& limits = _capabilities.Limits;
+    const auto& limits = Capabilities.Limits;
     result.MaxWidth = is1D ? limits.MaxTexture1DDimension : is3D ? limits.MaxTexture3DDimension
                                                                  : limits.MaxTexture2DDimension;
     result.MaxHeight = is1D ? 1 : result.MaxWidth;
@@ -1038,7 +1043,7 @@ TextureSupport DeviceD3D12::QueryTextureSupportWithNativeStatus(const TextureSup
         if (samples > 1 && query.Usage.HasFlag(TextureUse::Resource) &&
             (sampledSupport.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) == 0) continue;
         D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{format, samples, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
-        status = _device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality));
+        status = Device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality));
         if (FAILED(status)) return {};
         if (quality.NumQualityLevels > 0) {
             result.SampleCounts |= static_cast<SampleCount>(samples);
@@ -1052,7 +1057,7 @@ Nullable<unique_ptr<CommandAllocator>> DeviceD3D12::CreateCommandAllocator(Comma
     if (IsDeviceLost()) return nullptr;
     Nullable<CmdQueueD3D12*> queue = CastD3D12Object(queue_);
     ComPtr<ID3D12CommandAllocator> allocator;
-    const HRESULT hr = _device->CreateCommandAllocator(queue->_type, IID_PPV_ARGS(allocator.GetAddressOf()));
+    const HRESULT hr = Device->CreateCommandAllocator(queue->Type, IID_PPV_ARGS(allocator.GetAddressOf()));
     if (FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreateCommandAllocator")) RADRAY_ERR_LOG("ID3D12Device::CreateCommandAllocator failed: {} {}", GetErrorName(hr), hr);
         return nullptr;
@@ -1063,21 +1068,21 @@ Nullable<unique_ptr<CommandAllocator>> DeviceD3D12::CreateCommandAllocator(Comma
 Nullable<unique_ptr<CommandBuffer>> DeviceD3D12::CreateCommandBuffer(CommandAllocator* allocator_) noexcept {
     if (IsDeviceLost()) return nullptr;
     Nullable<CommandAllocatorD3D12*> allocator = CastD3D12Object(allocator_);
-    auto* queue = allocator->_queue;
+    auto* queue = allocator->Queue;
     HRESULT hr;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Device4> device4;
-    if (SUCCEEDED(_device.As(&device4))) {
-        hr = device4->CreateCommandList1(0, queue->_type, D3D12_COMMAND_LIST_FLAG_NONE, IID_PPV_ARGS(list.GetAddressOf()));
+    if (SUCCEEDED(Device.As(&device4))) {
+        hr = device4->CreateCommandList1(0, queue->Type, D3D12_COMMAND_LIST_FLAG_NONE, IID_PPV_ARGS(list.GetAddressOf()));
     } else {
-        hr = _device->CreateCommandList(0, queue->_type, allocator->_native.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()));
+        hr = Device->CreateCommandList(0, queue->Type, allocator->Native.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()));
         if (SUCCEEDED(hr) && !_CheckD3D12Result(this, list->Close(), "ID3D12GraphicsCommandList::Close")) return nullptr;
     }
     if (FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreateCommandBuffer")) RADRAY_ERR_LOG("D3D12 command list creation failed: {} {}", GetErrorName(hr), hr);
         return nullptr;
     }
-    return make_unique<CmdListD3D12>(this, queue, allocator.Get(), std::move(list), queue->_type);
+    return make_unique<CmdListD3D12>(this, queue, allocator.Get(), std::move(list), queue->Type);
 }
 
 Nullable<DeviceExtension*> DeviceD3D12::QueryExtension(std::string_view name) noexcept {
@@ -1109,7 +1114,7 @@ Nullable<unique_ptr<QueryPool>> DeviceD3D12::CreateQueryPool(const QueryPoolDesc
     heapDesc.NodeMask = 0;
 
     ComPtr<ID3D12QueryHeap> heap;
-    if (HRESULT hr = _device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()));
+    if (HRESULT hr = Device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()));
         FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreateQueryPool")) RADRAY_ERR_LOG("ID3D12Device::CreateQueryHeap failed: {} {}", GetErrorName(hr), hr);
         return nullptr;
@@ -1160,7 +1165,7 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
         resDesc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     }
     UINT64 paddedSize;
-    _device->GetCopyableFootprints(&resDesc, 0, 1, 0, nullptr, nullptr, nullptr, &paddedSize);
+    Device->GetCopyableFootprints(&resDesc, 0, 1, 0, nullptr, nullptr, nullptr, &paddedSize);
     if (paddedSize != std::numeric_limits<uint64_t>::max()) {
         allocSize = paddedSize;
         resDesc.Width = paddedSize;
@@ -1168,8 +1173,8 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
     D3D12_RESOURCE_STATES rawInitState = MapMemoryTypeToResourceState(desc.Memory);
     D3D12MA::ALLOCATION_DESC allocDesc{};
     allocDesc.HeapType = MapType(desc.Memory);
-    if (desc.Memory == MemoryType::DeviceUpload && !_features.GPUUploadHeapSupported()) {
-        if (!_features.UMA()) return nullptr;
+    if (desc.Memory == MemoryType::DeviceUpload && !Features.GPUUploadHeapSupported()) {
+        if (!Features.UMA()) return nullptr;
         allocDesc.HeapType = D3D12_HEAP_TYPE_UPLOAD;
         rawInitState = D3D12_RESOURCE_STATE_GENERIC_READ;
     }
@@ -1179,7 +1184,7 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
     }
     ComPtr<ID3D12Resource> buffer;
     ComPtr<D3D12MA::Allocation> allocRes;
-    if (HRESULT hr = _mainAlloc->CreateResource(
+    if (HRESULT hr = MainAlloc->CreateResource(
             &allocDesc,
             &resDesc,
             rawInitState,
@@ -1191,19 +1196,19 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
         return nullptr;
     }
     auto result = make_unique<BufferD3D12>(this, std::move(buffer), std::move(allocRes));
-    result->_heapType = allocDesc.HeapType;
+    result->HeapType = allocDesc.HeapType;
     const bool visible = allocDesc.HeapType != D3D12_HEAP_TYPE_DEFAULT;
-    result->_properties = {
-        !visible || allocDesc.HeapType == D3D12_HEAP_TYPE_GPU_UPLOAD || _features.UMA(),
-        visible, visible, visible && (allocDesc.HeapType == D3D12_HEAP_TYPE_READBACK || _features.CacheCoherentUMA())};
-    result->_memory = desc.Memory;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints;
-    result->_reqSize = logicalSize;
+    result->Properties = {
+        !visible || allocDesc.HeapType == D3D12_HEAP_TYPE_GPU_UPLOAD || Features.UMA(),
+        visible, visible, visible && (allocDesc.HeapType == D3D12_HEAP_TYPE_READBACK || Features.CacheCoherentUMA())};
+    result->Memory = desc.Memory;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints;
+    result->ReqSize = logicalSize;
     if (desc.Memory != MemoryType::DeviceLocal) {
         const D3D12_RANGE readRange{0, desc.Memory == MemoryType::HostReadBack ? static_cast<SIZE_T>(logicalSize) : 0};
-        const HRESULT hr = result->_buf->Map(0, &readRange, &result->_mappedData);
-        if (FAILED(hr) || !result->_mappedData) {
+        const HRESULT hr = result->Buf->Map(0, &readRange, &result->MappedData);
+        if (FAILED(hr) || !result->MappedData) {
             if (!MarkDeviceLost(hr, "ID3D12Resource::Map")) RADRAY_ERR_LOG("CreateBuffer: mapping failed: {}", GetErrorName(hr));
             return nullptr;
         }
@@ -1256,7 +1261,7 @@ Nullable<unique_ptr<Texture>> DeviceD3D12::CreateTexture(const TextureDescriptor
     }
     ComPtr<ID3D12Resource> texture;
     ComPtr<D3D12MA::Allocation> allocRes;
-    if (HRESULT hr = _mainAlloc->CreateResource(
+    if (HRESULT hr = MainAlloc->CreateResource(
             &allocDesc,
             &resDesc,
             startState,
@@ -1268,11 +1273,11 @@ Nullable<unique_ptr<Texture>> DeviceD3D12::CreateTexture(const TextureDescriptor
         return nullptr;
     }
     auto result = make_unique<TextureD3D12>(std::move(texture), std::move(allocRes));
-    result->_dimension = desc.Dim;
-    result->_format = desc.Format;
-    result->_memory = desc.Memory;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints;
+    result->Dimension = desc.Dim;
+    result->Format = desc.Format;
+    result->Memory = desc.Memory;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints;
     return result;
 }
 
@@ -1294,9 +1299,9 @@ std::pair<bool, string> DeviceD3D12::ValidateTextureView(const TextureViewDescri
     const auto* texture = static_cast<const TextureD3D12*>(desc.Target);
     const auto range = ResolveSubresourceRange(texture->GetDesc(), desc.Range);
     const auto format = _TextureViewFormat(desc, range.Aspects);
-    const auto resourceFormat = texture->_rawDesc.Format;
+    const auto resourceFormat = texture->RawDesc.Format;
     const auto family = FormatToTypeless(MapType(desc.Format));
-    const bool swapchainSrgb = texture->_hints.HasFlag(ResourceHint::External) && desc.Usage == TextureViewUsage::RenderTarget &&
+    const bool swapchainSrgb = texture->Hints.HasFlag(ResourceHint::External) && desc.Usage == TextureViewUsage::RenderTarget &&
                                ((resourceFormat == DXGI_FORMAT_R8G8B8A8_UNORM && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
                                 (resourceFormat == DXGI_FORMAT_B8G8R8A8_UNORM && format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
     if (resourceFormat != format && resourceFormat != family && !swapchainSrgb)
@@ -1304,7 +1309,7 @@ std::pair<bool, string> DeviceD3D12::ValidateTextureView(const TextureViewDescri
     if (desc.Usage != TextureViewUsage::Resource &&
         (range.MipLevelCount != 1 || desc.Dim == TextureDimension::Cube || desc.Dim == TextureDimension::CubeArray))
         return {false, "D3D12 attachment and UAV views require one mip and a non-cube view dimension"};
-    const auto flags = texture->_rawDesc.Flags;
+    const auto flags = texture->RawDesc.Flags;
     D3D12_FORMAT_SUPPORT1 required{};
     switch (desc.Usage) {
         case TextureViewUsage::Resource:
@@ -1332,13 +1337,13 @@ std::pair<bool, string> DeviceD3D12::ValidateTextureView(const TextureViewDescri
         case TextureViewUsage::UNKNOWN: return {false, "D3D12 view usage is invalid"};
     }
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format, {}, {}};
-    if (FAILED(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
+    if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
         return {false, "D3D12 view format support query failed"};
     if ((support.Support1 & required) != required)
         return {false, "D3D12 view format does not support the requested usage"};
     if (desc.Usage == TextureViewUsage::Resource &&
         ((support.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) == 0 ||
-         (texture->_rawDesc.SampleDesc.Count > 1 && !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD))))
+         (texture->RawDesc.SampleDesc.Count > 1 && !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD))))
         return {false, "D3D12 SRV format does not support shader access for the resource's sample count"};
     if (desc.Usage == TextureViewUsage::UnorderedAccess &&
         (!(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) || !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)))
@@ -1356,16 +1361,16 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
     // https://learn.microsoft.com/zh-cn/windows/win32/direct3d12/subresources
     // 三种 slice: mip 横向, array 纵向, plane 看起来更像是通道
     auto tex = CastD3D12Object(desc.Target);
-    const bool multisampled = tex->_rawDesc.SampleDesc.Count > 1;
+    const bool multisampled = tex->RawDesc.SampleDesc.Count > 1;
     auto requestedRange = desc.Range;
     if ((desc.Dim == TextureDimension::Dim1D || desc.Dim == TextureDimension::Dim2D || desc.Dim == TextureDimension::Dim3D) && requestedRange.ArrayLayerCount == SubresourceRange::All) requestedRange.ArrayLayerCount = 1;
-    if (!requestedRange.Aspects && desc.Usage == TextureViewUsage::Resource && IsDepthStencilFormat(tex->_format)) requestedRange.Aspects = TextureAspect::Depth;
+    if (!requestedRange.Aspects && desc.Usage == TextureViewUsage::Resource && IsDepthStencilFormat(tex->Format)) requestedRange.Aspects = TextureAspect::Depth;
     const auto range = ResolveSubresourceRange(tex->GetDesc(), requestedRange);
     CpuDescriptorHeapViewRAII heapView{};
     DXGI_FORMAT dxgiFormat;
     if (desc.Usage == TextureViewUsage::Resource) {
         {
-            auto heap = _cpuResAlloc.get();
+            auto heap = CpuResAlloc.get();
             auto heapViewOpt = heap->Allocate(1);
             if (!heapViewOpt.has_value()) {
                 RADRAY_ERR_LOG("CpuDescriptorAllocator::Allocate failed: {}", "cannot allocate CBV descriptor");
@@ -1437,11 +1442,11 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
                 RADRAY_ERR_LOG("d3d12 invalid texture view dimension: {}", desc.Dim);
                 return nullptr;
         }
-        heapView.GetHeap()->Create(tex->_tex.Get(), srvDesc, heapView.GetStart());
+        heapView.GetHeap()->Create(tex->Tex.Get(), srvDesc, heapView.GetStart());
         dxgiFormat = srvDesc.Format;
     } else if (desc.Usage == TextureViewUsage::RenderTarget) {
         {
-            auto heap = _cpuRtvAlloc.get();
+            auto heap = CpuRtvAlloc.get();
             auto heapViewOpt = heap->Allocate(1);
             if (!heapViewOpt.has_value()) {
                 RADRAY_ERR_LOG("CpuDescriptorAllocator::Allocate failed: {}", "cannot allocate RTV descriptor");
@@ -1494,11 +1499,11 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
                 RADRAY_ERR_LOG("d3d12 invalid texture view dimension: {}", desc.Dim);
                 return nullptr;
         }
-        heapView.GetHeap()->Create(tex->_tex.Get(), rtvDesc, heapView.GetStart());
+        heapView.GetHeap()->Create(tex->Tex.Get(), rtvDesc, heapView.GetStart());
         dxgiFormat = rtvDesc.Format;
     } else if (IsDepthStencilViewUsage(desc.Usage)) {
         {
-            auto heap = _cpuDsvAlloc.get();
+            auto heap = CpuDsvAlloc.get();
             auto heapViewOpt = heap->Allocate(1);
             if (!heapViewOpt.has_value()) {
                 RADRAY_ERR_LOG("CpuDescriptorAllocator::Allocate failed: {}", "cannot allocate DSV descriptor");
@@ -1546,11 +1551,11 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
                 RADRAY_ERR_LOG("d3d12 invalid texture view dimension: {}", desc.Dim);
                 return nullptr;
         }
-        heapView.GetHeap()->Create(tex->_tex.Get(), dsvDesc, heapView.GetStart());
+        heapView.GetHeap()->Create(tex->Tex.Get(), dsvDesc, heapView.GetStart());
         dxgiFormat = dsvDesc.Format;
     } else if (desc.Usage == TextureViewUsage::UnorderedAccess) {
         {
-            auto heap = _cpuResAlloc.get();
+            auto heap = CpuResAlloc.get();
             auto heapViewOpt = heap->Allocate(1);
             if (!heapViewOpt.has_value()) {
                 RADRAY_ERR_LOG("CpuDescriptorAllocator::Allocate failed: {}", "cannot allocate UAV descriptor");
@@ -1593,15 +1598,15 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
                 RADRAY_ERR_LOG("d3d12 invalid texture view dimension: {}", desc.Dim);
                 return nullptr;
         }
-        heapView.GetHeap()->Create(tex->_tex.Get(), uavDesc, heapView.GetStart());
+        heapView.GetHeap()->Create(tex->Tex.Get(), uavDesc, heapView.GetStart());
         dxgiFormat = uavDesc.Format;
     } else {
         RADRAY_ERR_LOG("d3d12 invalid texture view usage: {}", desc.Usage);
         return nullptr;
     }
     auto result = make_unique<TextureViewD3D12>(this, tex, std::move(heapView));
-    result->_desc = desc;
-    result->_rawFormat = dxgiFormat;
+    result->Desc = desc;
+    result->RawFormat = dxgiFormat;
     return result;
 }
 
@@ -1709,16 +1714,16 @@ static std::optional<D3D12_SAMPLER_DESC> MakeSamplerD3D12(const SamplerDescripto
 Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(const BindingGroupLayoutDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     auto result = make_unique<BindingGroupLayoutD3D12>();
-    result->_device = this;
-    result->_bindings.assign(desc.Bindings.begin(), desc.Bindings.end());
-    std::sort(result->_bindings.begin(), result->_bindings.end(), [](const auto& a, const auto& b) { return a.BindingId < b.BindingId; });
-    for (const auto& binding : result->_bindings) {
+    result->Device = this;
+    result->Bindings.assign(desc.Bindings.begin(), desc.Bindings.end());
+    std::sort(result->Bindings.begin(), result->Bindings.end(), [](const auto& a, const auto& b) { return a.BindingId < b.BindingId; });
+    for (const auto& binding : result->Bindings) {
         if (!binding.D3D12 || !binding.Count) {
             RADRAY_ERR_LOG("D3D12 binding mapping is missing or empty");
             return nullptr;
         }
         const auto& native = *binding.D3D12;
-        auto& entry = result->_entries.emplace_back();
+        auto& entry = result->Entries.emplace_back();
         entry.Binding = binding.BindingId;
         entry.LogicalKind = binding.Kind;
         entry.Count = binding.Count;
@@ -1727,21 +1732,21 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(c
         if (entry.Immutable) continue;
         if (entry.IsRootDescriptor()) {
             if (binding.Count != 1 || !CanBeRootDescriptor(binding.Kind)) return nullptr;
-            entry.RootIndex = static_cast<uint32_t>(result->_rootOrder.size());
-            result->_rootOrder.push_back(static_cast<uint32_t>(result->_entries.size() - 1));
+            entry.RootIndex = static_cast<uint32_t>(result->RootOrder.size());
+            result->RootOrder.push_back(static_cast<uint32_t>(result->Entries.size() - 1));
             continue;
         }
         const auto heap = binding.Kind == BindingKind::Sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         const auto visibility = MapShaderStages(binding.Stages);
-        auto table = std::find_if(result->_tables.begin(), result->_tables.end(), [&](const auto& t) { return t.HeapType == heap && t.Visibility == visibility; });
-        if (table == result->_tables.end()) {
-            result->_tables.emplace_back();
-            table = result->_tables.end() - 1;
+        auto table = std::find_if(result->Tables.begin(), result->Tables.end(), [&](const auto& t) { return t.HeapType == heap && t.Visibility == visibility; });
+        if (table == result->Tables.end()) {
+            result->Tables.emplace_back();
+            table = result->Tables.end() - 1;
             table->HeapType = heap;
             table->Visibility = visibility;
         }
         if (binding.Count > std::numeric_limits<uint32_t>::max() - table->DescriptorCount) return nullptr;
-        entry.TableIndex = static_cast<uint32_t>(table - result->_tables.begin());
+        entry.TableIndex = static_cast<uint32_t>(table - result->Tables.begin());
         entry.TableOffset = table->DescriptorCount;
         table->Ranges.push_back({MapBindingRange(native.RegisterType), binding.Count, native.Register, native.Space, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, entry.TableOffset});
         table->DescriptorCount += binding.Count;
@@ -1752,15 +1757,15 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(c
 Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const PipelineLayoutDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     auto result = make_unique<RootSigD3D12>();
-    result->_device = this;
-    result->_groups.assign(desc.Groups.begin(), desc.Groups.end());
-    result->_pushes.assign(desc.PushConstants.begin(), desc.PushConstants.end());
+    result->Device = this;
+    result->Groups.assign(desc.Groups.begin(), desc.Groups.end());
+    result->Pushes.assign(desc.PushConstants.begin(), desc.PushConstants.end());
     vector<D3D12_ROOT_PARAMETER1> parameters;
     vector<D3D12_STATIC_SAMPLER_DESC> samplers;
     uint64_t dwords = 0;
     for (const auto& push : desc.PushConstants) {
         if (!push.D3D12 || !push.Size || push.Size % 4) return nullptr;
-        result->_pushConstantBindings.push_back({push.PushId, static_cast<uint32_t>(parameters.size())});
+        result->PushConstantBindings.push_back({push.PushId, static_cast<uint32_t>(parameters.size())});
         D3D12_ROOT_PARAMETER1 parameter{};
         parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         parameter.Constants = {push.D3D12->Register, push.D3D12->Space, push.Size / 4};
@@ -1770,11 +1775,11 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
     }
     for (const auto& slot : desc.Groups) {
         auto* group = CastD3D12Object(slot.Layout);
-        auto& mapping = result->_parameterGroups.emplace_back();
+        auto& mapping = result->ParameterGroups.emplace_back();
         mapping.GroupSlot = slot.GroupSlot;
         mapping.Layout = group;
-        for (const auto index : group->_rootOrder) {
-            const auto& binding = group->_bindings[index];
+        for (const auto index : group->RootOrder) {
+            const auto& binding = group->Bindings[index];
             const auto& native = *binding.D3D12;
             mapping.BufferRoots.push_back(static_cast<uint32_t>(parameters.size()));
             D3D12_ROOT_PARAMETER1 parameter{};
@@ -1784,7 +1789,7 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
             parameters.push_back(parameter);
             dwords += 2;
         }
-        for (const auto& table : group->_tables) {
+        for (const auto& table : group->Tables) {
             mapping.TableRoots.push_back(static_cast<uint32_t>(parameters.size()));
             D3D12_ROOT_PARAMETER1 parameter{};
             parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1793,9 +1798,9 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
             parameters.push_back(parameter);
             ++dwords;
         }
-        for (const auto& binding : group->_bindings) {
+        for (const auto& binding : group->Bindings) {
             if (!binding.ImmutableSampler) continue;
-            const auto raw = MakeSamplerD3D12(*binding.ImmutableSampler, _capabilities.Features);
+            const auto raw = MakeSamplerD3D12(*binding.ImmutableSampler, Capabilities.Features);
             if (!raw) return nullptr;
             D3D12_STATIC_SAMPLER_DESC sampler{};
             sampler.Filter = raw->Filter;
@@ -1828,13 +1833,13 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
     native.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
                             D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
     ComPtr<ID3DBlob> blob, errors;
-    auto hr = D3DX12SerializeVersionedRootSignature(&native, _features.HighestRootSignatureVersion(), blob.GetAddressOf(), errors.GetAddressOf());
+    auto hr = D3DX12SerializeVersionedRootSignature(&native, Features.HighestRootSignatureVersion(), blob.GetAddressOf(), errors.GetAddressOf());
     if (FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreatePipelineLayout")) RADRAY_ERR_LOG("root signature serialization failed: {} {}", hr, errors ? std::string_view{static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()} : std::string_view{});
         return nullptr;
     }
-    result->_serializedHash = HashData128(blob->GetBufferPointer(), blob->GetBufferSize());
-    hr = _device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(result->_rootSignature.GetAddressOf()));
+    result->SerializedHash = HashData128(blob->GetBufferPointer(), blob->GetBufferSize());
+    hr = Device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(result->RootSignature.GetAddressOf()));
     if (FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreatePipelineLayout")) RADRAY_ERR_LOG("CreateRootSignature failed: {}", hr);
         return nullptr;
@@ -1846,22 +1851,22 @@ Nullable<unique_ptr<ShaderParameterSet>> DeviceD3D12::CreateShaderParameterSet(c
     if (IsDeviceLost()) return nullptr;
     auto* layout = CastD3D12Object(desc.Layout);
     auto result = make_unique<ShaderParameterSetD3D12>();
-    result->_device = this;
-    result->_layout = layout;
-    result->_rootBindings.resize(layout->_rootOrder.size());
-    result->_tables.reserve(layout->_tables.size());
-    for (const auto& table : layout->_tables) {
-        auto& storage = result->_tables.emplace_back();
-        auto* cpuAllocator = table.HeapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? _cpuSamplerAlloc.get() : _cpuResAlloc.get();
+    result->Device = this;
+    result->Layout = layout;
+    result->RootBindings.resize(layout->RootOrder.size());
+    result->Tables.reserve(layout->Tables.size());
+    for (const auto& table : layout->Tables) {
+        auto& storage = result->Tables.emplace_back();
+        auto* cpuAllocator = table.HeapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? CpuSamplerAlloc.get() : CpuResAlloc.get();
         const auto cpu = cpuAllocator->Allocate(table.DescriptorCount);
         if (!cpu) return nullptr;
         storage.Mirror = CpuDescriptorHeapViewRAII{cpuAllocator, *cpu};
         if (table.HeapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
             storage.SamplerIds.resize(table.DescriptorCount, 0);
         } else {
-            const auto gpu = _gpuResHeap->Allocate(table.DescriptorCount);
+            const auto gpu = GpuResHeap->Allocate(table.DescriptorCount);
             if (!gpu) return nullptr;
-            storage.Descriptors = GpuDescriptorHeapViewRAII{_gpuResHeap.get(), *gpu};
+            storage.Descriptors = GpuDescriptorHeapViewRAII{GpuResHeap.get(), *gpu};
         }
         storage.InitializedSlots.resize(table.DescriptorCount, 0);
     }
@@ -1880,7 +1885,7 @@ static ResolvedShaderBufferBindingD3D12 ResolveShaderBufferBindingD3D12(
     const ShaderBufferBinding& binding) noexcept {
     auto* buffer = CastD3D12Object(binding.Target);
     const uint64_t size = binding.Range.Size == BufferRange::All()
-                              ? buffer->_reqSize - binding.Range.Offset
+                              ? buffer->ReqSize - binding.Range.Offset
                               : binding.Range.Size;
     return {buffer, binding.Range.Offset, size};
 }
@@ -1897,7 +1902,7 @@ static void WriteShaderParameterValueD3D12(
             const ShaderBufferBinding& binding = std::get<ShaderBufferBinding>(value);
             const auto resolved = ResolveShaderBufferBindingD3D12(binding);
             D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
-            desc.BufferLocation = resolved.Buffer->_gpuAddr + resolved.Offset;
+            desc.BufferLocation = resolved.Buffer->GpuAddr + resolved.Offset;
             desc.SizeInBytes = static_cast<UINT>(Align(
                 resolved.Size,
                 uint64_t{D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT}));
@@ -1928,7 +1933,7 @@ static void WriteShaderParameterValueD3D12(
                                         ? D3D12_BUFFER_SRV_FLAG_RAW
                                         : D3D12_BUFFER_SRV_FLAG_NONE;
                 descriptors.GetHeap()->Create(
-                    resolved.Buffer->_buf.Get(),
+                    resolved.Buffer->Buf.Get(),
                     desc,
                     descriptors.GetStart() + descriptorIndex);
             } else {
@@ -1945,7 +1950,7 @@ static void WriteShaderParameterValueD3D12(
                                         ? D3D12_BUFFER_UAV_FLAG_RAW
                                         : D3D12_BUFFER_UAV_FLAG_NONE;
                 descriptors.GetHeap()->Create(
-                    resolved.Buffer->_buf.Get(),
+                    resolved.Buffer->Buf.Get(),
                     desc,
                     descriptors.GetStart() + descriptorIndex);
             }
@@ -1967,7 +1972,7 @@ static void WriteShaderParameterValueD3D12(
                 desc.Buffer.NumElements = static_cast<UINT>(resolved.Size / elementSize);
                 desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
                 descriptors.GetHeap()->Create(
-                    resolved.Buffer->_buf.Get(),
+                    resolved.Buffer->Buf.Get(),
                     desc,
                     descriptors.GetStart() + descriptorIndex);
             } else {
@@ -1978,7 +1983,7 @@ static void WriteShaderParameterValueD3D12(
                 desc.Buffer.NumElements = static_cast<UINT>(resolved.Size / elementSize);
                 desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
                 descriptors.GetHeap()->Create(
-                    resolved.Buffer->_buf.Get(),
+                    resolved.Buffer->Buf.Get(),
                     desc,
                     descriptors.GetStart() + descriptorIndex);
             }
@@ -1987,12 +1992,12 @@ static void WriteShaderParameterValueD3D12(
         case BindingKind::Texture:
         case BindingKind::RWTexture: {
             auto* view = CastD3D12Object(std::get<TextureView*>(value));
-            view->_heapView.CopyTo(0, 1, descriptors, descriptorIndex);
+            view->HeapView.CopyTo(0, 1, descriptors, descriptorIndex);
             return;
         }
         case BindingKind::Sampler: {
             auto* sampler = CastD3D12Object(std::get<Sampler*>(value));
-            sampler->_samplerView.CopyTo(0, 1, descriptors, descriptorIndex);
+            sampler->SamplerView.CopyTo(0, 1, descriptors, descriptorIndex);
             return;
         }
     }
@@ -2001,37 +2006,37 @@ static void WriteShaderParameterValueD3D12(
 ShaderParameterSetD3D12::~ShaderParameterSetD3D12() noexcept { Destroy(); }
 
 bool ShaderParameterSetD3D12::IsValid() const noexcept {
-    return _device != nullptr && _layout != nullptr;
+    return Device != nullptr && Layout != nullptr;
 }
 
 void ShaderParameterSetD3D12::Destroy() noexcept {
-    if (!_device) return;
-    std::lock_guard lock{_device->_samplerTableMutex};
-    for (auto& storage : _tables) ReleaseSamplerTableLocked(storage);
-    _tables.clear();
-    _copySources.clear();
-    _copyDestinations.clear();
-    _copyCounts.clear();
-    _rootBindings.clear();
-    _layout = nullptr;
-    _device = nullptr;
+    if (!Device) return;
+    std::lock_guard lock{Device->SamplerTableMutex};
+    for (auto& storage : Tables) ReleaseSamplerTableLocked(storage);
+    Tables.clear();
+    CopySources.clear();
+    CopyDestinations.clear();
+    CopyCounts.clear();
+    RootBindings.clear();
+    Layout = nullptr;
+    Device = nullptr;
 }
 
 void ShaderParameterSetD3D12::ReleaseSamplerTableLocked(DescriptorTableStorageD3D12& storage) noexcept {
     if (!storage.SharedTable) return;
     auto entry = *storage.SharedTable;
     storage.SharedTable.reset();
-    if (--entry->second.Owners == 0) _device->_samplerTables.erase(entry);
+    if (--entry->second.Owners == 0) Device->SamplerTables.erase(entry);
 }
 
 bool ShaderParameterSetD3D12::FlushSamplerTable(DescriptorTableStorageD3D12& storage) noexcept {
-    std::lock_guard lock{_device->_samplerTableMutex};
+    std::lock_guard lock{Device->SamplerTableMutex};
     if (storage.SharedTable && (*storage.SharedTable)->first == storage.SamplerIds) return true;
     ReleaseSamplerTableLocked(storage);
-    auto& cache = _device->_samplerTables;
+    auto& cache = Device->SamplerTables;
     auto entry = cache.find(storage.SamplerIds);
     if (entry == cache.end()) {
-        auto* heap = _device->_gpuSamplerHeap.get();
+        auto* heap = Device->GpuSamplerHeap.get();
         const auto count = static_cast<uint32_t>(storage.SamplerIds.size());
         const auto allocation = heap->Allocate(count);
         if (!allocation) return false;
@@ -2051,27 +2056,27 @@ bool ShaderParameterSetD3D12::FlushSamplerTable(DescriptorTableStorageD3D12& sto
 }
 
 void ShaderParameterSetD3D12::ResetBindingsForReuse() noexcept {
-    std::lock_guard lock{_device->_samplerTableMutex};
-    for (auto& storage : _tables) {
+    std::lock_guard lock{Device->SamplerTableMutex};
+    for (auto& storage : Tables) {
         ReleaseSamplerTableLocked(storage);
         std::fill(storage.SamplerIds.begin(), storage.SamplerIds.end(), 0);
         std::fill(storage.InitializedSlots.begin(), storage.InitializedSlots.end(), 0);
         storage.Dirty.Ranges.clear();
     }
-    std::fill(_rootBindings.begin(), _rootBindings.end(), 0);
+    std::fill(RootBindings.begin(), RootBindings.end(), 0);
 }
 
 bool ShaderParameterSetD3D12::Set(uint32_t bindingId, uint32_t arrayElement, ShaderParameterValue value) noexcept {
     if (const auto* texel = std::get_if<ShaderTexelBufferBinding>(&value); texel && !GetTextureFormatBytesPerPixel(texel->Format)) return false;
-    const auto entry = std::find_if(_layout->_entries.begin(), _layout->_entries.end(), [&](const auto& e) { return e.Binding == bindingId; });
+    const auto entry = std::find_if(Layout->Entries.begin(), Layout->Entries.end(), [&](const auto& e) { return e.Binding == bindingId; });
     if (entry->IsRootDescriptor()) {
         const auto& buffer = std::get<ShaderBufferBinding>(value);
-        _rootBindings[entry->RootIndex] = CastD3D12Object(buffer.Target)->_gpuAddr + buffer.Range.Offset;
+        RootBindings[entry->RootIndex] = CastD3D12Object(buffer.Target)->GpuAddr + buffer.Range.Offset;
     } else {
-        auto& storage = _tables[entry->TableIndex];
+        auto& storage = Tables[entry->TableIndex];
         const auto offset = entry->TableOffset + arrayElement;
         WriteShaderParameterValueD3D12(storage.Mirror, entry->LogicalKind, offset, value);
-        if (!storage.SamplerIds.empty()) storage.SamplerIds[offset] = CastD3D12Object(std::get<Sampler*>(value))->_samplerId;
+        if (!storage.SamplerIds.empty()) storage.SamplerIds[offset] = CastD3D12Object(std::get<Sampler*>(value))->SamplerId;
         storage.InitializedSlots[offset] = 1;
         storage.Dirty.Add(offset);
     }
@@ -2079,7 +2084,7 @@ bool ShaderParameterSetD3D12::Set(uint32_t bindingId, uint32_t arrayElement, Sha
 }
 
 bool ShaderParameterSetD3D12::FlushWrites() noexcept {
-    for (auto& storage : _tables) {
+    for (auto& storage : Tables) {
         if (storage.Dirty.Ranges.empty()) {
             continue;
         }
@@ -2092,16 +2097,16 @@ bool ShaderParameterSetD3D12::FlushWrites() noexcept {
         if (span.has_value()) {
             storage.Mirror.CopyTo(span->Start, span->Count, storage.Descriptors, span->Start);
         } else {
-            _copySources.clear();
-            _copyDestinations.clear();
-            _copyCounts.clear();
+            CopySources.clear();
+            CopyDestinations.clear();
+            CopyCounts.clear();
             for (const auto& range : storage.Dirty.Ranges) {
-                _copySources.push_back(storage.Mirror.GetHeap()->HandleCpu(storage.Mirror.GetStart() + range.Start));
-                _copyDestinations.push_back(storage.Descriptors.GetHeap()->HandleCpu(storage.Descriptors.GetStart() + range.Start));
-                _copyCounts.push_back(range.Count);
+                CopySources.push_back(storage.Mirror.GetHeap()->HandleCpu(storage.Mirror.GetStart() + range.Start));
+                CopyDestinations.push_back(storage.Descriptors.GetHeap()->HandleCpu(storage.Descriptors.GetStart() + range.Start));
+                CopyCounts.push_back(range.Count);
             }
-            _device->_device->CopyDescriptors(static_cast<UINT>(_copyCounts.size()), _copyDestinations.data(), _copyCounts.data(),
-                                              static_cast<UINT>(_copyCounts.size()), _copySources.data(), _copyCounts.data(), storage.Mirror.GetHeap()->GetHeapType());
+            Device->Device->CopyDescriptors(static_cast<UINT>(CopyCounts.size()), CopyDestinations.data(), CopyCounts.data(),
+                                              static_cast<UINT>(CopyCounts.size()), CopySources.data(), CopyCounts.data(), storage.Mirror.GetHeap()->GetHeapType());
         }
         storage.Dirty.Ranges.clear();
     }
@@ -2118,22 +2123,22 @@ struct LibraryHeader {
 static_assert(sizeof(LibraryHeader) == 5 * sizeof(uint64_t));
 }
 
-PipelineCacheD3D12::PipelineCacheD3D12(uint64_t adapter, uint64_t driver) noexcept : _adapter(adapter), _driver(driver) {}
-bool PipelineCacheD3D12::IsValid() const noexcept { return _live; }
+PipelineCacheD3D12::PipelineCacheD3D12(uint64_t adapter, uint64_t driver) noexcept : Adapter(adapter), Driver(driver) {}
+bool PipelineCacheD3D12::IsValid() const noexcept { return Live; }
 void PipelineCacheD3D12::Destroy() noexcept {
-    _library.Reset();
-    _initialData.clear();
-    _live = false;
+    Library.Reset();
+    InitialData.clear();
+    Live = false;
 }
 vector<byte> PipelineCacheD3D12::GetData() const noexcept {
-    std::lock_guard lock{_mutex};
-    if (!_library) return {};
-    const auto size = _library->GetSerializedSize();
+    std::lock_guard lock{Mutex};
+    if (!Library) return {};
+    const auto size = Library->GetSerializedSize();
     if (!size || size > std::numeric_limits<size_t>::max() - sizeof(LibraryHeader)) return {};
     vector<byte> bytes(sizeof(LibraryHeader) + size);
     auto* blob = bytes.data() + sizeof(LibraryHeader);
-    if (FAILED(_library->Serialize(blob, size))) return {};
-    const LibraryHeader header{.Adapter = _adapter, .Driver = _driver, .Size = size, .Checksum = HashData64(blob, size)};
+    if (FAILED(Library->Serialize(blob, size))) return {};
+    const LibraryHeader header{.Adapter = Adapter, .Driver = Driver, .Size = size, .Checksum = HashData64(blob, size)};
     std::memcpy(bytes.data(), &header, sizeof(header));
     return bytes;
 }
@@ -2141,14 +2146,14 @@ vector<byte> PipelineCacheD3D12::GetData() const noexcept {
 Nullable<unique_ptr<PipelineCache>> DeviceD3D12::CreatePipelineCache(std::span<const byte> initialData) noexcept {
     if (IsDeviceLost()) return nullptr;
     DXGI_ADAPTER_DESC1 adapter{};
-    _dxgiAdapter->GetDesc1(&adapter);
+    DxgiAdapter->GetDesc1(&adapter);
     const array identity{adapter.VendorId, adapter.DeviceId, adapter.SubSysId, adapter.Revision};
     LARGE_INTEGER version{};
-    _dxgiAdapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version);
+    DxgiAdapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version);
     auto cache = make_unique<PipelineCacheD3D12>(HashData64(identity.data(), sizeof(identity)), static_cast<uint64_t>(version.QuadPart));
     ComPtr<ID3D12Device1> device;
     D3D12_FEATURE_DATA_SHADER_CACHE support{};
-    if (FAILED(_device.As(&device)) || FAILED(_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, &support, sizeof(support))) ||
+    if (FAILED(Device.As(&device)) || FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE, &support, sizeof(support))) ||
         !(support.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_LIBRARY)) {
         return cache;
     }
@@ -2156,15 +2161,15 @@ Nullable<unique_ptr<PipelineCache>> DeviceD3D12::CreatePipelineCache(std::span<c
     if (initialData.size() > sizeof(header)) {
         std::memcpy(&header, initialData.data(), sizeof(header));
         auto blob = initialData.subspan(sizeof(header));
-        if (header.Magic == LibraryHeader{}.Magic && header.Adapter == cache->_adapter && header.Driver == cache->_driver &&
+        if (header.Magic == LibraryHeader{}.Magic && header.Adapter == cache->Adapter && header.Driver == cache->Driver &&
             header.Size == blob.size() && header.Checksum == HashData64(blob.data(), blob.size()))
-            cache->_initialData.assign(blob.begin(), blob.end());
+            cache->InitialData.assign(blob.begin(), blob.end());
     }
-    if (!cache->_initialData.empty() &&
-        SUCCEEDED(device->CreatePipelineLibrary(cache->_initialData.data(), cache->_initialData.size(), IID_PPV_ARGS(cache->_library.GetAddressOf()))))
+    if (!cache->InitialData.empty() &&
+        SUCCEEDED(device->CreatePipelineLibrary(cache->InitialData.data(), cache->InitialData.size(), IID_PPV_ARGS(cache->Library.GetAddressOf()))))
         return cache;
-    cache->_initialData.clear();
-    device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(cache->_library.ReleaseAndGetAddressOf()));
+    cache->InitialData.clear();
+    device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(cache->Library.ReleaseAndGetAddressOf()));
     return cache;
 }
 
@@ -2200,7 +2205,7 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
     if (IsDeviceLost()) return nullptr;
     const auto lineMode = desc.Primitive.LineRasterization;
     if (lineMode != LineRasterizationMode::Default &&
-        (lineMode != LineRasterizationMode::RectangularNarrow || !_capabilities.Features.NarrowQuadrilateralLines)) return nullptr;
+        (lineMode != LineRasterizationMode::RectangularNarrow || !Capabilities.Features.NarrowQuadrilateralLines)) return nullptr;
     const auto fillMode = MapType(desc.Primitive.Poly);
     if (!fillMode) return nullptr;
     auto [topoClass, topo] = MapType(desc.Primitive.Topology);
@@ -2346,34 +2351,34 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
     auto* cache = static_cast<PipelineCacheD3D12*>(desc.Cache.Get());
     wstring name;
     std::unique_lock<std::mutex> cacheLock;
-    if (cache && cache->_library) {
-        name = GraphicsLibraryName(rawPsoDesc, CastD3D12Object(desc.PipelineLayout)->_serializedHash, lineMode);
-        cacheLock = std::unique_lock{cache->_mutex};
+    if (cache && cache->Library) {
+        name = GraphicsLibraryName(rawPsoDesc, CastD3D12Object(desc.PipelineLayout)->SerializedHash, lineMode);
+        cacheLock = std::unique_lock{cache->Mutex};
         if (stream)
-            cache->_library->LoadPipeline(name.c_str(), &streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+            cache->Library->LoadPipeline(name.c_str(), &streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
         else
-            cache->_library->LoadGraphicsPipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+            cache->Library->LoadGraphicsPipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
     }
     if (!pso) {
         HRESULT hr;
         if (stream) {
             ComPtr<ID3D12Device2> device2;
-            if (FAILED(_device.As(&device2))) return nullptr;
+            if (FAILED(Device.As(&device2))) return nullptr;
             hr = device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
         } else {
-            hr = _device->CreateGraphicsPipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+            hr = Device->CreateGraphicsPipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
         }
         if (FAILED(hr)) {
             if (!MarkDeviceLost(hr, "CreateGraphicsPipelineState")) RADRAY_ERR_LOG("ID3D12Device::CreateGraphicsPipelineState failed: {} {}", GetErrorName(hr), hr);
             return nullptr;
         }
-        if (!name.empty()) cache->_library->StorePipeline(name.c_str(), pso.Get());
+        if (!name.empty()) cache->Library->StorePipeline(name.c_str(), pso.Get());
     }
     auto result = make_unique<GraphicsPsoD3D12>(
         this,
         CastD3D12Object(desc.PipelineLayout),
         std::move(pso),
-        std::move(vertexStrides),
+        vertexStrides,
         topo);
     return result;
 }
@@ -2389,18 +2394,18 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceD3D12::CreateComputePipelineSta
     auto* cache = static_cast<PipelineCacheD3D12*>(desc.Cache.Get());
     wstring name;
     std::unique_lock<std::mutex> cacheLock;
-    if (cache && cache->_library) {
-        const auto& layout = CastD3D12Object(desc.PipelineLayout)->_serializedHash;
+    if (cache && cache->Library) {
+        const auto& layout = CastD3D12Object(desc.PipelineLayout)->SerializedHash;
         name = *ToWideChar("c" + layout.ToHex() + HashData128(rawPsoDesc.CS.pShaderBytecode, rawPsoDesc.CS.BytecodeLength).ToHex());
-        cacheLock = std::unique_lock{cache->_mutex};
-        cache->_library->LoadComputePipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        cacheLock = std::unique_lock{cache->Mutex};
+        cache->Library->LoadComputePipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
     }
     if (!pso) {
-        if (HRESULT hr = _device->CreateComputePipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf())); FAILED(hr)) {
+        if (HRESULT hr = Device->CreateComputePipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf())); FAILED(hr)) {
             if (!MarkDeviceLost(hr, "CreateComputePipelineState")) RADRAY_ERR_LOG("ID3D12Device::CreateComputePipelineState failed: {} {}", GetErrorName(hr), hr);
             return nullptr;
         }
-        if (!name.empty()) cache->_library->StorePipeline(name.c_str(), pso.Get());
+        if (!name.empty()) cache->Library->StorePipeline(name.c_str(), pso.Get());
     }
     return make_unique<ComputePsoD3D12>(
         this,
@@ -2410,10 +2415,10 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceD3D12::CreateComputePipelineSta
 
 Nullable<unique_ptr<Sampler>> DeviceD3D12::CreateSampler(const SamplerDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
-    const auto raw = MakeSamplerD3D12(desc, _capabilities.Features);
+    const auto raw = MakeSamplerD3D12(desc, Capabilities.Features);
     if (!raw) return nullptr;
     const auto& rawDesc = *raw;
-    auto alloc = this->_cpuSamplerAlloc.get();
+    auto alloc = this->CpuSamplerAlloc.get();
     CpuDescriptorHeapViewRAII heapView{};
     {
         auto opt = alloc->Allocate(1);
@@ -2429,13 +2434,13 @@ Nullable<unique_ptr<Sampler>> DeviceD3D12::CreateSampler(const SamplerDescriptor
 
 Nullable<Sampler*> DeviceD3D12::GetOrCreateSampler(
     const SamplerDescriptor& desc) noexcept {
-    return _samplerCache.GetOrCreate(desc);
+    return SamplerCache.GetOrCreate(desc);
 }
 
 Nullable<unique_ptr<FenceD3D12>> DeviceD3D12::CreateFenceD3D12(uint64_t initValue) noexcept {
     if (IsDeviceLost()) return nullptr;
     ComPtr<ID3D12Fence> fence;
-    if (HRESULT hr = _device->CreateFence(initValue, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
+    if (HRESULT hr = Device->CreateFence(initValue, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
         FAILED(hr)) {
         if (!MarkDeviceLost(hr, "CreateFenceD3D12")) RADRAY_ERR_LOG("ID3D12Device::CreateFence failed: {} {}", GetErrorName(hr), hr);
         return nullptr;
@@ -2445,7 +2450,7 @@ Nullable<unique_ptr<FenceD3D12>> DeviceD3D12::CreateFenceD3D12(uint64_t initValu
         return nullptr;
     }
     auto result = make_unique<FenceD3D12>(this, std::move(fence), std::move(e.value()));
-    result->_lastCompletedValue = initValue;
+    result->LastCompletedValue = initValue;
     return result;
 }
 
@@ -2463,15 +2468,15 @@ CmdQueueD3D12::CmdQueueD3D12(
     ComPtr<ID3D12CommandQueue> queue,
     D3D12_COMMAND_LIST_TYPE type,
     unique_ptr<FenceD3D12> fence) noexcept
-    : _device(device),
-      _queue(std::move(queue)),
-      _fence(std::move(fence)),
-      _type(type) {
+    : Device(device),
+      Queue(std::move(queue)),
+      Fence(std::move(fence)),
+      Type(type) {
 #ifdef RADRAY_ENABLE_PROFILER
-    if (_type != D3D12_COMMAND_LIST_TYPE_COPY && _queue != nullptr) {
-        _profilerContext = TracyD3D12Context(_device->_device.Get(), _queue.Get());
+    if (Type != D3D12_COMMAND_LIST_TYPE_COPY && Queue != nullptr) {
+        ProfilerContext = TracyD3D12Context(Device->Device.Get(), Queue.Get());
         const auto name = radray::format("D3D12 {}", GetQueueType());
-        TracyD3D12ContextName(static_cast<TracyD3D12Ctx>(_profilerContext), name.c_str(), static_cast<uint16_t>(name.size()));
+        TracyD3D12ContextName(static_cast<TracyD3D12Ctx>(ProfilerContext), name.c_str(), static_cast<uint16_t>(name.size()));
     }
 #endif
 }
@@ -2481,63 +2486,63 @@ CmdQueueD3D12::~CmdQueueD3D12() noexcept {
 }
 
 bool CmdQueueD3D12::IsValid() const noexcept {
-    return _queue != nullptr;
+    return Queue != nullptr;
 }
 
 void CmdQueueD3D12::Destroy() noexcept {
 #ifdef RADRAY_ENABLE_PROFILER
-    if (_profilerContext != nullptr) {
-        TracyD3D12Destroy(static_cast<TracyD3D12Ctx>(_profilerContext));
-        _profilerContext = nullptr;
+    if (ProfilerContext != nullptr) {
+        TracyD3D12Destroy(static_cast<TracyD3D12Ctx>(ProfilerContext));
+        ProfilerContext = nullptr;
     }
 #endif
-    _fence = nullptr;
-    _queue = nullptr;
+    Fence = nullptr;
+    Queue = nullptr;
 }
 
 bool CmdQueueD3D12::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
     if (!desc.VulkanWaitSemaphores.empty() || !desc.VulkanSignalSemaphores.empty()) return false;
     RADRAY_PROFILE_SCOPE_N("CmdQueueD3D12::Submit");
-    if (_device->IsDeviceLost() || _device->MarkDeviceLost(_device->_device->GetDeviceRemovedReason(), "CommandQueue::Submit")) return false;
+    if (Device->IsDeviceLost() || Device->MarkDeviceLost(Device->Device->GetDeviceRemovedReason(), "CommandQueue::Submit")) return false;
     for (const auto& wait : desc.WaitFences) {
         auto* f = CastD3D12Object(wait.Target);
-        if (!_CheckD3D12Result(_device, _queue->Wait(f->_fence.Get(), wait.Value), "ID3D12CommandQueue::Wait")) return false;
+        if (!_CheckD3D12Result(Device, Queue->Wait(f->Fence.Get(), wait.Value), "ID3D12CommandQueue::Wait")) return false;
     }
 
-    vector<ID3D12CommandList*> submits;
+    InlineVector<ID3D12CommandList*, 8> submits;
     submits.reserve(desc.CmdBuffers.size());
     for (auto& i : desc.CmdBuffers) {
         auto* cmdList = CastD3D12Object(i);
-        submits.emplace_back(cmdList->_cmdList.Get());
+        submits.emplace_back(cmdList->CmdList.Get());
     }
     if (!submits.empty()) {
-        _queue->ExecuteCommandLists(static_cast<UINT>(submits.size()), submits.data());
-        if (_device->MarkDeviceLost(_device->_device->GetDeviceRemovedReason(), "ID3D12CommandQueue::ExecuteCommandLists")) return false;
+        Queue->ExecuteCommandLists(static_cast<UINT>(submits.size()), submits.data());
+        if (Device->MarkDeviceLost(Device->Device->GetDeviceRemovedReason(), "ID3D12CommandQueue::ExecuteCommandLists")) return false;
 #ifdef RADRAY_ENABLE_PROFILER
-        if (_profilerContext != nullptr) TracyD3D12Collect(static_cast<TracyD3D12Ctx>(_profilerContext));
+        if (ProfilerContext != nullptr) TracyD3D12Collect(static_cast<TracyD3D12Ctx>(ProfilerContext));
 #endif
     }
 
     for (const auto& signal : desc.SignalFences) {
         auto* f = CastD3D12Object(signal.Target);
-        if (!_CheckD3D12Result(_device, _queue->Signal(f->_fence.Get(), signal.Value), "ID3D12CommandQueue::Signal")) return false;
+        if (!_CheckD3D12Result(Device, Queue->Signal(f->Fence.Get(), signal.Value), "ID3D12CommandQueue::Signal")) return false;
     }
     return true;
 }
 
 void CmdQueueD3D12::Wait() noexcept {
-    const auto value = ++_waitValue;
-    if (_device->IsDeviceLost() || !_CheckD3D12Result(_device, _queue->Signal(_fence->_fence.Get(), value), "ID3D12CommandQueue::Signal")) return;
-    _fence->Wait(value);
-    if (_device->_diagnostics) detail::FlushDiagnostics(_device->_diagnostics);
+    const auto value = ++WaitValue;
+    if (Device->IsDeviceLost() || !_CheckD3D12Result(Device, Queue->Signal(Fence->Fence.Get(), value), "ID3D12CommandQueue::Signal")) return;
+    Fence->Wait(value);
+    if (Device->Diagnostics) detail::FlushDiagnostics(Device->Diagnostics);
 }
 
 uint32_t CmdQueueD3D12::GetTimestampValidBits() const noexcept {
-    return _type == D3D12_COMMAND_LIST_TYPE_DIRECT || _type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 64u : 0u;
+    return Type == D3D12_COMMAND_LIST_TYPE_DIRECT || Type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 64u : 0u;
 }
 
 QueueType CmdQueueD3D12::GetQueueType() const noexcept {
-    switch (_type) {
+    switch (Type) {
         case D3D12_COMMAND_LIST_TYPE_DIRECT:
             return QueueType::Direct;
         case D3D12_COMMAND_LIST_TYPE_COMPUTE:
@@ -2545,22 +2550,22 @@ QueueType CmdQueueD3D12::GetQueueType() const noexcept {
         case D3D12_COMMAND_LIST_TYPE_COPY:
             return QueueType::Copy;
         default:
-            RADRAY_ABORT("invalid D3D12 command list type: {}", _type);
+            RADRAY_ABORT("invalid D3D12 command list type: {}", Type);
     }
 }
 
 TimestampClockCalibrationResult CmdQueueD3D12::GetTimestampClockCalibration() const noexcept {
     using Status = TimestampClockCalibrationStatus;
-    if (_queue == nullptr) return {.Status = Status::InvalidQueue};
+    if (Queue == nullptr) return {.Status = Status::InvalidQueue};
     uint64_t frequency{}, gpu{}, cpu{};
-    const HRESULT frequencyResult = _queue->GetTimestampFrequency(&frequency);
+    const HRESULT frequencyResult = Queue->GetTimestampFrequency(&frequency);
     if (FAILED(frequencyResult)) {
         return {.Status = Status::ApiFailure, .NativeError = frequencyResult};
     }
     LARGE_INTEGER cpuFrequency{}, before{}, after{};
     if (!QueryPerformanceFrequency(&cpuFrequency) || !QueryPerformanceCounter(&before))
         return {.Status = Status::ApiFailure, .NativeError = static_cast<int64_t>(GetLastError())};
-    const HRESULT calibrationResult = _queue->GetClockCalibration(&gpu, &cpu);
+    const HRESULT calibrationResult = Queue->GetClockCalibration(&gpu, &cpu);
     if (FAILED(calibrationResult)) {
         return {.Status = Status::ApiFailure, .NativeError = calibrationResult};
     }
@@ -2582,29 +2587,29 @@ FenceD3D12::FenceD3D12(
     DeviceD3D12* device,
     ComPtr<ID3D12Fence> fence,
     Win32Event event) noexcept
-    : _device(device),
-      _fence(std::move(fence)) {
-    _eventPool.push_back({std::move(event), 0});
+    : Device(device),
+      Fence(std::move(fence)) {
+    EventPool.push_back({std::move(event), 0});
 }
 
 bool FenceD3D12::IsValid() const noexcept {
-    return _fence != nullptr;
+    return Fence != nullptr;
 }
 
 void FenceD3D12::Destroy() noexcept {
-    _externalHandle.Reset();
-    _externalInfo.reset();
-    _fence = nullptr;
-    _eventPool.clear();
+    ExternalHandle.Reset();
+    ExternalInfo.reset();
+    Fence = nullptr;
+    EventPool.clear();
 }
 
 void FenceD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _fence.Get());
+    SetObjectName(name, Fence.Get());
 }
 
 void FenceD3D12::Wait(uint64_t value) noexcept {
     if (WaitForStatus(value, 30'000'000'000) == FenceStatus::Timeout) {
-        detail::FlushDiagnostics(_device->_diagnostics);
+        detail::FlushDiagnostics(Device->Diagnostics);
         RADRAY_ABORT("D3D12 fence value {} did not complete within 30 seconds", value);
     }
 }
@@ -2618,46 +2623,46 @@ FenceStatus FenceD3D12::WaitForStatus(uint64_t value, uint64_t timeoutNs) noexce
 FenceStatus FenceD3D12::WaitWithEvents(
     uint64_t value, uint64_t timeoutNs, decltype(&Win32Event::Create) createEvent, RegisterEvent registerEvent) noexcept {
     const auto initial = GetCompletedValue();
-    if (_device->IsDeviceLost()) return FenceStatus::DeviceLost;
+    if (Device->IsDeviceLost()) return FenceStatus::DeviceLost;
     if (initial >= value) return FenceStatus::Completed;
     if (!timeoutNs) return FenceStatus::NotReady;
     const auto start = std::chrono::steady_clock::now();
     WaitEvent event;
     {
-        std::lock_guard lock{_eventPoolMutex};
-        auto available = std::ranges::find_if(_eventPool, [initial](const WaitEvent& e) { return e.ArmedValue <= initial; });
-        if (available == _eventPool.end())
-            available = std::ranges::find_if(_eventPool, [value](const WaitEvent& e) { return e.ArmedValue <= value; });
-        if (available != _eventPool.end()) {
+        std::lock_guard lock{EventPoolMutex};
+        auto available = std::ranges::find_if(EventPool, [initial](const WaitEvent& e) { return e.ArmedValue <= initial; });
+        if (available == EventPool.end())
+            available = std::ranges::find_if(EventPool, [value](const WaitEvent& e) { return e.ArmedValue <= value; });
+        if (available != EventPool.end()) {
             event = std::move(*available);
-            _eventPool.erase(available);
+            EventPool.erase(available);
         } else {
             constexpr size_t kMaxFenceWaitEvents = 16;
-            if (_eventCount < kMaxFenceWaitEvents) {
+            if (EventCount < kMaxFenceWaitEvents) {
                 if (auto fresh = createEvent(false)) {
                     event.Handle = std::move(*fresh);
-                    ++_eventCount;
+                    ++EventCount;
                 }
             }
         }
     }
     const auto giveBack = MakeScopeGuard([&]() noexcept {
         if (event.Handle.Get()) {
-            std::lock_guard lock{_eventPoolMutex};
-            _eventPool.push_back(std::move(event));
+            std::lock_guard lock{EventPoolMutex};
+            EventPool.push_back(std::move(event));
         }
     });
     bool canRegister = event.Handle.Get() != nullptr;
     for (;;) {
         const auto completed = GetCompletedValue();
-        if (_device->IsDeviceLost()) return FenceStatus::DeviceLost;
+        if (Device->IsDeviceLost()) return FenceStatus::DeviceLost;
         if (completed >= value) return FenceStatus::Completed;
         // A timed-out registration stays in the kernel until its fence value completes.
         if (canRegister && event.ArmedValue <= completed) {
-            const HRESULT hr = registerEvent(_fence.Get(), value, event.Handle.Get());
+            const HRESULT hr = registerEvent(Fence.Get(), value, event.Handle.Get());
             if (SUCCEEDED(hr)) event.ArmedValue = value;
             else if (hr == E_OUTOFMEMORY) canRegister = false;
-            else if (!_CheckD3D12Result(_device, hr, "SetEventOnCompletion")) return FenceStatus::DeviceLost;
+            else if (!_CheckD3D12Result(Device, hr, "SetEventOnCompletion")) return FenceStatus::DeviceLost;
         }
         const auto elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
         if (elapsed >= timeoutNs) return FenceStatus::Timeout;
@@ -2673,48 +2678,48 @@ FenceStatus FenceD3D12::WaitWithEvents(
 }
 
 bool FenceD3D12::Signal(uint64_t value) noexcept {
-    if (_device->IsDeviceLost()) return false;
+    if (Device->IsDeviceLost()) return false;
     const auto completed = GetCompletedValue();
-    if (value <= completed) return value == completed && !_device->IsDeviceLost();
-    const auto hr = _fence->Signal(value);
+    if (value <= completed) return value == completed && !Device->IsDeviceLost();
+    const auto hr = Fence->Signal(value);
     if (SUCCEEDED(hr)) return true;
-    _device->MarkDeviceLost(hr, "ID3D12Fence::Signal");
+    Device->MarkDeviceLost(hr, "ID3D12Fence::Signal");
     RADRAY_ERR_LOG("ID3D12Fence::Signal failed: {:#x}", static_cast<uint32_t>(hr));
     return false;
 }
 
 uint64_t FenceD3D12::GetCompletedValue() const noexcept {
-    auto previous = _lastCompletedValue.load();
-    if (_device->IsDeviceLost()) return previous;
-    const auto value = _fence->GetCompletedValue();
+    auto previous = LastCompletedValue.load();
+    if (Device->IsDeviceLost()) return previous;
+    const auto value = Fence->GetCompletedValue();
     if (value == std::numeric_limits<uint64_t>::max()) {
-        _device->MarkDeviceLost(DXGI_ERROR_DEVICE_REMOVED, "ID3D12Fence::GetCompletedValue");
-        return _lastCompletedValue.load();
+        Device->MarkDeviceLost(DXGI_ERROR_DEVICE_REMOVED, "ID3D12Fence::GetCompletedValue");
+        return LastCompletedValue.load();
     }
-    while (previous < value && !_lastCompletedValue.compare_exchange_weak(previous, value)) {}
+    while (previous < value && !LastCompletedValue.compare_exchange_weak(previous, value)) {}
     return std::max(previous, value);
 }
 
 CommandAllocatorD3D12::CommandAllocatorD3D12(DeviceD3D12* device, CmdQueueD3D12* queue, ComPtr<ID3D12CommandAllocator> allocator) noexcept
-    : _device(device), _queue(queue), _native(std::move(allocator)) {}
+    : Device(device), Queue(queue), Native(std::move(allocator)) {}
 
 CommandAllocatorD3D12::~CommandAllocatorD3D12() noexcept { Destroy(); }
 
-bool CommandAllocatorD3D12::IsValid() const noexcept { return _native != nullptr; }
+bool CommandAllocatorD3D12::IsValid() const noexcept { return Native != nullptr; }
 
 void CommandAllocatorD3D12::Destroy() noexcept {
-    _native.Reset();
-    _device = nullptr;
+    Native.Reset();
+    Device = nullptr;
 }
 
 void CommandAllocatorD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _native.Get());
+    SetObjectName(name, Native.Get());
 }
 
 void CommandAllocatorD3D12::Reset() noexcept {
     RADRAY_PROFILE_SCOPE_N("CommandAllocatorD3D12::Reset");
-    if (_device->IsDeviceLost()) return;
-    _CheckD3D12Result(_device, _native->Reset(), "ID3D12CommandAllocator::Reset");
+    if (Device->IsDeviceLost()) return;
+    _CheckD3D12Result(Device, Native->Reset(), "ID3D12CommandAllocator::Reset");
 }
 
 CmdListD3D12::CmdListD3D12(
@@ -2723,16 +2728,16 @@ CmdListD3D12::CmdListD3D12(
     CommandAllocatorD3D12* allocator,
     ComPtr<ID3D12GraphicsCommandList> cmdList,
     D3D12_COMMAND_LIST_TYPE type) noexcept
-    : _device(device),
+    : Device(device),
 #ifdef RADRAY_ENABLE_PROFILER
-      _queue(queue),
+      Queue(queue),
 #endif
-      _allocator(allocator),
-      _cmdList(std::move(cmdList)),
-      _type(type)
+      Allocator(allocator),
+      CmdList(std::move(cmdList)),
+      Type(type)
 #ifdef RADRAY_ENABLE_PROFILER
       ,
-      _profilerZones(make_unique<ProfilerZoneStack>())
+      ProfilerZones(make_unique<ProfilerZoneStack>())
 #endif
 {
 }
@@ -2742,79 +2747,79 @@ CmdListD3D12::~CmdListD3D12() noexcept {
 }
 
 bool CmdListD3D12::IsValid() const noexcept {
-    return _cmdList != nullptr;
+    return CmdList != nullptr;
 }
 
 void CmdListD3D12::Destroy() noexcept {
-    if (!_cmdList) return;
+    if (!CmdList) return;
 #ifdef RADRAY_ENABLE_PROFILER
     // Open zones would record end queries into a list that is being destroyed; drop them.
-    if (!_profilerZones->Zones.empty()) {
-        RADRAY_WARN_LOG("d3d12 command list destroyed with {} open profiler zones", _profilerZones->Zones.size());
-        _profilerZones->Zones.clear();
+    if (!ProfilerZones->Zones.empty()) {
+        RADRAY_WARN_LOG("d3d12 command list destroyed with {} open profiler zones", ProfilerZones->Zones.size());
+        ProfilerZones->Zones.clear();
     }
-    _deferredZonePops = 0;
-    _suppressedZonePushes = 0;
-    _inRenderPass = false;
+    DeferredZonePops = 0;
+    SuppressedZonePushes = 0;
+    InRenderPass = false;
 #endif
-    _renderPassList.Reset();
-    _cmdList = nullptr;
+    RenderPassList.Reset();
+    CmdList = nullptr;
 }
 
 void CmdListD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _cmdList.Get());
+    SetObjectName(name, CmdList.Get());
 }
 
 void CmdListD3D12::Begin() noexcept {
-    if (_device->IsDeviceLost() || !_CheckD3D12Result(_device, _cmdList->Reset(_allocator->_native.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) return;
-    if (_type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (Device->IsDeviceLost() || !_CheckD3D12Result(Device, CmdList->Reset(Allocator->Native.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) return;
+    if (Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         const float blendConstants[4]{};
-        _cmdList->OMSetBlendFactor(blendConstants);
+        CmdList->OMSetBlendFactor(blendConstants);
     }
-    if (_type != D3D12_COMMAND_LIST_TYPE_COPY) {
+    if (Type != D3D12_COMMAND_LIST_TYPE_COPY) {
         ID3D12DescriptorHeap* descriptorHeaps[] = {
-            _device->_gpuResHeap->GetNative(),
-            _device->_gpuSamplerHeap->GetNative(),
+            Device->GpuResHeap->GetNative(),
+            Device->GpuSamplerHeap->GetNative(),
         };
-        _cmdList->SetDescriptorHeaps(
+        CmdList->SetDescriptorHeaps(
             static_cast<UINT>(std::size(descriptorHeaps)),
             descriptorHeaps);
     }
 }
 
 void CmdListD3D12::End() noexcept {
-    if (_device->IsDeviceLost()) return;
+    if (Device->IsDeviceLost()) return;
 #ifdef RADRAY_ENABLE_PROFILER
     // Zone end queries must be recorded before Close(); unbalanced groups are closed here.
-    _profilerZones->Zones.clear();
-    _deferredZonePops = 0;
-    _suppressedZonePushes = 0;
+    ProfilerZones->Zones.clear();
+    DeferredZonePops = 0;
+    SuppressedZonePushes = 0;
 #endif
-    const HRESULT hr = _cmdList->Close();
-    _CheckD3D12Result(_device, hr, "ID3D12GraphicsCommandList::Close");
+    const HRESULT hr = CmdList->Close();
+    _CheckD3D12Result(Device, hr, "ID3D12GraphicsCommandList::Close");
 }
 
 void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept {
-    vector<D3D12_RESOURCE_BARRIER> rawBarriers;
+    InlineVector<D3D12_RESOURCE_BARRIER, 8> rawBarriers;
     rawBarriers.reserve(barriers.size());
     for (const auto& v : barriers) {
         if (const auto* bb = std::get_if<BarrierBufferDescriptor>(&v)) {
             auto buf = CastD3D12Object(bb->Target);
-            if (buf->_heapType == D3D12_HEAP_TYPE_UPLOAD || buf->_heapType == D3D12_HEAP_TYPE_READBACK) {
+            if (buf->HeapType == D3D12_HEAP_TYPE_UPLOAD || buf->HeapType == D3D12_HEAP_TYPE_READBACK) {
                 continue;
             }
             D3D12_RESOURCE_BARRIER raw{};
             if (bb->Before == BufferState::UnorderedAccess && bb->After == BufferState::UnorderedAccess) {
                 raw.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 raw.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                raw.UAV.pResource = buf->_buf.Get();
+                raw.UAV.pResource = buf->Buf.Get();
             } else {
                 raw.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 raw.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                raw.Transition.pResource = buf->_buf.Get();
+                raw.Transition.pResource = buf->Buf.Get();
                 raw.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                raw.Transition.StateBefore = ResolveShaderResourceStatesD3D12(MapType(bb->Before), bb->BeforeStages, _type);
-                raw.Transition.StateAfter = ResolveShaderResourceStatesD3D12(MapType(bb->After), bb->AfterStages, _type);
+                raw.Transition.StateBefore = ResolveShaderResourceStatesD3D12(MapType(bb->Before), bb->BeforeStages, Type);
+                raw.Transition.StateAfter = ResolveShaderResourceStatesD3D12(MapType(bb->After), bb->AfterStages, Type);
                 if (bb->Before == BufferState::HostRead) raw.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                 if (bb->After == BufferState::HostRead) raw.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
                 if (raw.Transition.StateBefore == raw.Transition.StateAfter) {
@@ -2830,21 +2835,21 @@ void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> ba
             if (tb->Before == TextureState::UnorderedAccess && tb->After == TextureState::UnorderedAccess) {
                 raw.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 raw.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                raw.UAV.pResource = tex->_tex.Get();
+                raw.UAV.pResource = tex->Tex.Get();
             } else {
                 raw.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                raw.Transition.pResource = tex->_tex.Get();
-                const uint32_t layers = tex->_dimension == TextureDimension::Dim3D ? 1 : tex->_rawDesc.DepthOrArraySize;
-                const uint32_t planes = D3D12GetFormatPlaneCount(_device->_device.Get(), tex->_rawDesc.Format);
+                raw.Transition.pResource = tex->Tex.Get();
+                const uint32_t layers = tex->Dimension == TextureDimension::Dim3D ? 1 : tex->RawDesc.DepthOrArraySize;
+                const uint32_t planes = D3D12GetFormatPlaneCount(Device->Device.Get(), tex->RawDesc.Format);
                 for (uint32_t plane = 0; plane < planes; ++plane) {
                     const auto aspect = IsDepthStencilFormat(textureDesc.Format) ? (plane == 0 ? TextureAspect::Depth : TextureAspect::Stencil) : TextureAspect::Color;
                     if (!range.Aspects.HasFlag(aspect)) continue;
-                    raw.Transition.StateBefore = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->Before, aspect)), tb->BeforeStages, _type);
-                    raw.Transition.StateAfter = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->After, aspect)), tb->AfterStages, _type);
+                    raw.Transition.StateBefore = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->Before, aspect)), tb->BeforeStages, Type);
+                    raw.Transition.StateAfter = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->After, aspect)), tb->AfterStages, Type);
                     if (raw.Transition.StateBefore == raw.Transition.StateAfter) continue;
                     for (uint32_t layer = range.BaseArrayLayer; layer < range.BaseArrayLayer + range.ArrayLayerCount; ++layer) {
                         for (uint32_t mip = range.BaseMipLevel; mip < range.BaseMipLevel + range.MipLevelCount; ++mip) {
-                            raw.Transition.Subresource = D3D12CalcSubresource(mip, layer, plane, tex->_rawDesc.MipLevels, layers);
+                            raw.Transition.Subresource = D3D12CalcSubresource(mip, layer, plane, tex->RawDesc.MipLevels, layers);
                             rawBarriers.push_back(raw);
                         }
                     }
@@ -2856,9 +2861,9 @@ void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> ba
             D3D12_RESOURCE_BARRIER raw{};
             raw.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             if (uav->Target->GetTag() == GpuObjectTag::Buffer) {
-                raw.UAV.pResource = CastD3D12Object(static_cast<Buffer*>(uav->Target))->_buf.Get();
+                raw.UAV.pResource = CastD3D12Object(static_cast<Buffer*>(uav->Target))->Buf.Get();
             } else if (uav->Target->GetTag() == GpuObjectTag::Texture) {
-                raw.UAV.pResource = CastD3D12Object(static_cast<Texture*>(uav->Target))->_tex.Get();
+                raw.UAV.pResource = CastD3D12Object(static_cast<Texture*>(uav->Target))->Tex.Get();
             } else {
                 RADRAY_ABORT("D3D12 UAV barrier requires a buffer or texture");
             }
@@ -2866,51 +2871,53 @@ void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> ba
         }
     }
     if (!rawBarriers.empty()) {
-        _cmdList->ResourceBarrier(static_cast<UINT>(rawBarriers.size()), rawBarriers.data());
+        CmdList->ResourceBarrier(static_cast<UINT>(rawBarriers.size()), rawBarriers.data());
     }
 }
 
 void CmdListD3D12::PushDebugGroup(std::string_view name) noexcept {
-    const auto wide = ToWideChar(name).value_or(L"RenderGraph");
-    _cmdList->BeginEvent(0, wide.c_str(), static_cast<UINT>((wide.size() + 1) * sizeof(wchar_t)));
+    if (Device->EmitDebugGroups) {
+        const auto wide = ToWideChar(name).value_or(L"RenderGraph");
+        CmdList->BeginEvent(0, wide.c_str(), static_cast<UINT>((wide.size() + 1) * sizeof(wchar_t)));
+    }
 #ifdef RADRAY_ENABLE_PROFILER
-    if (_inRenderPass) {
+    if (InRenderPass) {
         // Query resolution is illegal inside a render pass; this pass joins the zone opened by its raster group.
-        ++_suppressedZonePushes;
+        ++SuppressedZonePushes;
         return;
     }
-    if (_queue->_profilerContext != nullptr) {
-        _profilerZones->Zones.emplace_back(
-            static_cast<TracyD3D12Ctx>(_queue->_profilerContext), TracyLine, TracyFile, strlen(TracyFile), TracyFunction, strlen(TracyFunction),
-            name.data(), name.size(), _cmdList.Get(), true);
+    if (Queue->ProfilerContext != nullptr) {
+        ProfilerZones->Zones.emplace_back(
+            static_cast<TracyD3D12Ctx>(Queue->ProfilerContext), TracyLine, TracyFile, strlen(TracyFile), TracyFunction, strlen(TracyFunction),
+            name.data(), name.size(), CmdList.Get(), true);
     }
 #endif
 }
 
 void CmdListD3D12::PopDebugGroup() noexcept {
-    _cmdList->EndEvent();
+    if (Device->EmitDebugGroups) CmdList->EndEvent();
 #ifdef RADRAY_ENABLE_PROFILER
-    if (_suppressedZonePushes > 0) {
-        --_suppressedZonePushes;
+    if (SuppressedZonePushes > 0) {
+        --SuppressedZonePushes;
         return;
     }
-    if (_inRenderPass) {
-        ++_deferredZonePops;
+    if (InRenderPass) {
+        ++DeferredZonePops;
         return;
     }
-    if (!_profilerZones->Zones.empty()) _profilerZones->Zones.pop_back();
+    if (!ProfilerZones->Zones.empty()) ProfilerZones->Zones.pop_back();
 #endif
 }
 
 Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
     const bool hasResolve = std::any_of(desc.Colors.begin(), desc.Colors.end(), [](const auto& color) { return bool(color.ResolveTarget); }) ||
                             (desc.DepthStencil && desc.DepthStencil->Resolve);
-    if (hasResolve && !_device->_features.RenderPassesValid()) {
+    if (hasResolve && !Device->Features.RenderPassesValid()) {
         RADRAY_ERR_LOG("D3D12 attachment resolve requires a runtime with valid render pass support");
         return nullptr;
     }
-    if (!_renderPassList) {
-        const HRESULT result = _cmdList->QueryInterface(IID_PPV_ARGS(_renderPassList.GetAddressOf()));
+    if (!RenderPassList) {
+        const HRESULT result = CmdList->QueryInterface(IID_PPV_ARGS(RenderPassList.GetAddressOf()));
         if (FAILED(result)) {
             RADRAY_ERR_LOG("D3D12 render pass interface failed: {}", result);
             return nullptr;
@@ -2927,7 +2934,7 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
         const auto layers = volume ? std::max(1u, texture.DepthOrArraySize >> range.BaseMipLevel) : range.ArrayLayerCount;
         if (layers == desc.Layers) return CastD3D12Object(view);
         if (!volume) vd.Range.ArrayLayerCount = desc.Layers;
-        auto subset = _device->CreateTextureView(vd, desc.Layers);
+        auto subset = Device->CreateTextureView(vd, desc.Layers);
         if (!subset) return nullptr;
         layerViews.push_back(subset.Release());
         return CastD3D12Object(layerViews.back().get());
@@ -2936,21 +2943,21 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
     const auto resolve = [&](TextureView* source, TextureView* target, ResolveMode mode, uint32_t plane, StoreAction store, D3D12_RENDER_PASS_ENDING_ACCESS& access) {
         auto* src = CastD3D12Object(source);
         auto* dst = CastD3D12Object(target);
-        auto* srcTexture = CastD3D12Object(src->_desc.Target);
-        auto* dstTexture = CastD3D12Object(dst->_desc.Target);
-        const auto sr = ResolveSubresourceRange(srcTexture->GetDesc(), src->_desc.Range);
-        const auto dr = ResolveSubresourceRange(dstTexture->GetDesc(), dst->_desc.Range);
-        auto& regions = encoder->_resolveSubresources.emplace_back();
+        auto* srcTexture = CastD3D12Object(src->Desc.Target);
+        auto* dstTexture = CastD3D12Object(dst->Desc.Target);
+        const auto sr = ResolveSubresourceRange(srcTexture->GetDesc(), src->Desc.Range);
+        const auto dr = ResolveSubresourceRange(dstTexture->GetDesc(), dst->Desc.Range);
+        auto& regions = encoder->ResolveSubresources.emplace_back();
         for (uint32_t layer = 0; layer < desc.Layers; ++layer) {
-            regions.push_back({D3D12CalcSubresource(sr.BaseMipLevel, sr.BaseArrayLayer + layer, plane, srcTexture->_rawDesc.MipLevels, srcTexture->_rawDesc.DepthOrArraySize),
-                               D3D12CalcSubresource(dr.BaseMipLevel, dr.BaseArrayLayer + layer, plane, dstTexture->_rawDesc.MipLevels, dstTexture->_rawDesc.DepthOrArraySize),
+            regions.push_back({D3D12CalcSubresource(sr.BaseMipLevel, sr.BaseArrayLayer + layer, plane, srcTexture->RawDesc.MipLevels, srcTexture->RawDesc.DepthOrArraySize),
+                               D3D12CalcSubresource(dr.BaseMipLevel, dr.BaseArrayLayer + layer, plane, dstTexture->RawDesc.MipLevels, dstTexture->RawDesc.DepthOrArraySize),
                                static_cast<UINT>(renderArea.X),
                                static_cast<UINT>(renderArea.Y),
                                {renderArea.X, renderArea.Y, renderArea.X + static_cast<LONG>(renderArea.Width), renderArea.Y + static_cast<LONG>(renderArea.Height)}});
         }
         const bool fullSource = renderArea.X == 0 && renderArea.Y == 0 && renderArea.Width == std::max(1u, srcTexture->GetDesc().Width >> sr.BaseMipLevel) && renderArea.Height == std::max(1u, srcTexture->GetDesc().Height >> sr.BaseMipLevel);
         access.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
-        access.Resolve = {srcTexture->_tex.Get(), dstTexture->_tex.Get(), static_cast<UINT>(regions.size()), regions.data(), _TexturePlaneFormat(src->_desc, plane),
+        access.Resolve = {srcTexture->Tex.Get(), dstTexture->Tex.Get(), static_cast<UINT>(regions.size()), regions.data(), _TexturePlaneFormat(src->Desc, plane),
                           mode == ResolveMode::Min ? D3D12_RESOLVE_MODE_MIN : mode == ResolveMode::Max ? D3D12_RESOLVE_MODE_MAX
                                                                                                        : D3D12_RESOLVE_MODE_AVERAGE,
                           store == StoreAction::Store || !fullSource};
@@ -2977,10 +2984,10 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
         if (!selected) return nullptr;
         auto* view = selected.Get();
         D3D12_RENDER_PASS_RENDER_TARGET_DESC rt{};
-        rt.cpuDescriptor = view->_heapView.HandleCpu();
+        rt.cpuDescriptor = view->HeapView.HandleCpu();
         rt.BeginningAccess.Type = MapType(color.Load);
         rt.EndingAccess.Type = MapType(color.Store);
-        rt.BeginningAccess.Clear.ClearValue.Format = view->_rawFormat;
+        rt.BeginningAccess.Clear.ClearValue.Format = view->RawFormat;
         for (uint32_t c = 0; c < 4; ++c) rt.BeginningAccess.Clear.ClearValue.Color[c] = color.Clear.Value[c];
         if (area && color.Load == LoadAction::Clear) {
             rectClears.push_back(rt);
@@ -2999,25 +3006,25 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
         if (!selected) return nullptr;
         auto* view = selected.Get();
         D3D12_RENDER_PASS_DEPTH_STENCIL_DESC ds{};
-        ds.cpuDescriptor = view->_heapView.HandleCpu();
+        ds.cpuDescriptor = view->HeapView.HandleCpu();
         ds.DepthBeginningAccess.Type = MapType(d.DepthLoad);
         ds.DepthEndingAccess.Type = MapType(d.DepthStore);
-        ds.StencilBeginningAccess.Type = IsStencilFormatDXGI(view->_rawFormat) ? MapType(d.StencilLoad) : D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
-        ds.StencilEndingAccess.Type = IsStencilFormatDXGI(view->_rawFormat) ? MapType(d.StencilStore) : D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
+        ds.StencilBeginningAccess.Type = IsStencilFormatDXGI(view->RawFormat) ? MapType(d.StencilLoad) : D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
+        ds.StencilEndingAccess.Type = IsStencilFormatDXGI(view->RawFormat) ? MapType(d.StencilStore) : D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
         D3D12_CLEAR_VALUE clear{};
-        clear.Format = view->_rawFormat;
+        clear.Format = view->RawFormat;
         clear.DepthStencil = {d.Clear.Depth, static_cast<UINT8>(d.Clear.Stencil)};
         ds.DepthBeginningAccess.Clear.ClearValue = clear;
         ds.StencilBeginningAccess.Clear.ClearValue = clear;
-        if (IsDepthReadOnly(view->_desc.Usage)) flags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH;
-        if (IsStencilReadOnly(view->_desc.Usage) && IsStencilFormatDXGI(view->_rawFormat)) flags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_STENCIL;
+        if (IsDepthReadOnly(view->Desc.Usage)) flags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH;
+        if (IsStencilReadOnly(view->Desc.Usage) && IsStencilFormatDXGI(view->RawFormat)) flags |= D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_STENCIL;
         if (area) {
             depthClear = clear;
             if (d.DepthLoad == LoadAction::Clear) {
                 depthClearFlags |= D3D12_CLEAR_FLAG_DEPTH;
                 ds.DepthBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
             }
-            if (IsStencilFormatDXGI(view->_rawFormat) && d.StencilLoad == LoadAction::Clear) {
+            if (IsStencilFormatDXGI(view->RawFormat) && d.StencilLoad == LoadAction::Clear) {
                 depthClearFlags |= D3D12_CLEAR_FLAG_STENCIL;
                 ds.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
             }
@@ -3025,7 +3032,7 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
         if (area) {
             ds.DepthBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
             ds.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
-            if (IsStencilFormatDXGI(view->_rawFormat)) {
+            if (IsStencilFormatDXGI(view->RawFormat)) {
                 ds.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
                 ds.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
             }
@@ -3037,32 +3044,32 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
         depth = ds;
     }
     if (area) {
-        for (const auto& clear : rectClears) _cmdList->ClearRenderTargetView(clear.cpuDescriptor, clear.BeginningAccess.Clear.ClearValue.Color, 1, &*area);
-        if (depthClearFlags) _cmdList->ClearDepthStencilView(depth->cpuDescriptor, depthClearFlags,
+        for (const auto& clear : rectClears) CmdList->ClearRenderTargetView(clear.cpuDescriptor, clear.BeginningAccess.Clear.ClearValue.Color, 1, &*area);
+        if (depthClearFlags) CmdList->ClearDepthStencilView(depth->cpuDescriptor, depthClearFlags,
                                                              depthClear.DepthStencil.Depth, depthClear.DepthStencil.Stencil, 1, &*area);
     }
 #ifdef RADRAY_ENABLE_PROFILER
     PushDebugGroup(desc.Name.empty() ? "Raster pass" : desc.Name);
 #endif
-    _renderPassList->BeginRenderPass(static_cast<UINT>(colors.size()), colors.data(), depth ? &*depth : nullptr, flags);
+    RenderPassList->BeginRenderPass(static_cast<UINT>(colors.size()), colors.data(), depth ? &*depth : nullptr, flags);
     encoder->SetStencilReference(0);
 #ifdef RADRAY_ENABLE_PROFILER
-    _inRenderPass = true;
+    InRenderPass = true;
 #endif
     return encoder;
 }
 
 void CmdListD3D12::EndRenderPass(unique_ptr<GraphicsCommandEncoder> encoder) noexcept {
-    _renderPassList->EndRenderPass();
+    RenderPassList->EndRenderPass();
 #ifdef RADRAY_ENABLE_PROFILER
-    _inRenderPass = false;
+    InRenderPass = false;
     PopDebugGroup();
 #endif
     encoder.reset();
 #ifdef RADRAY_ENABLE_PROFILER
     // Pops deferred while the render pass was recording close their zones now that query resolution is legal.
-    for (; _deferredZonePops > 0; --_deferredZonePops)
-        if (!_profilerZones->Zones.empty()) _profilerZones->Zones.pop_back();
+    for (; DeferredZonePops > 0; --DeferredZonePops)
+        if (!ProfilerZones->Zones.empty()) ProfilerZones->Zones.pop_back();
 #endif
 }
 
@@ -3080,7 +3087,7 @@ void CmdListD3D12::EndComputePass(unique_ptr<ComputeCommandEncoder> encoder) noe
 void CmdListD3D12::CopyBufferToBuffer(Buffer* dst_, uint64_t dstOffset, Buffer* src_, uint64_t srcOffset, uint64_t size) noexcept {
     auto src = CastD3D12Object(src_);
     auto dst = CastD3D12Object(dst_);
-    _cmdList->CopyBufferRegion(dst->_buf.Get(), dstOffset, src->_buf.Get(), srcOffset, size);
+    CmdList->CopyBufferRegion(dst->Buf.Get(), dstOffset, src->Buf.Get(), srcOffset, size);
 }
 
 bool CmdListD3D12::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor& desc) noexcept {
@@ -3089,7 +3096,7 @@ bool CmdListD3D12::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor
     const auto& r = desc.Region;
     const auto& target = r.Destination;
     D3D12_TEXTURE_COPY_LOCATION from{};
-    from.pResource = src->_buf.Get();
+    from.pResource = src->Buf.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     from.PlacedFootprint.Offset = r.SourceOffset;
     const auto block = GetTextureFormatBlockInfo(dst->GetDesc().Format);
@@ -3097,13 +3104,13 @@ bool CmdListD3D12::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor
     const uint32_t rows = block.Rows(target.Height);
     const uint32_t imageRows = r.RowsPerImage ? r.RowsPerImage : rows;
     auto& footprint = from.PlacedFootprint.Footprint;
-    footprint = {dst->_rawDesc.Format, width, rows * block.BlockHeight, target.Depth, r.RowPitch};
+    footprint = {dst->RawDesc.Format, width, rows * block.BlockHeight, target.Depth, r.RowPitch};
     D3D12_TEXTURE_COPY_LOCATION to{};
-    to.pResource = dst->_tex.Get();
+    to.pResource = dst->Tex.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    to.SubresourceIndex = D3D12CalcSubresource(target.MipLevel, target.ArrayLayer, 0, dst->_rawDesc.MipLevels, dst->_rawDesc.DepthOrArraySize);
+    to.SubresourceIndex = D3D12CalcSubresource(target.MipLevel, target.ArrayLayer, 0, dst->RawDesc.MipLevels, dst->RawDesc.DepthOrArraySize);
     if (imageRows == rows || target.Depth == 1) {
-        _cmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z, &from, nullptr);
+        CmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z, &from, nullptr);
         return true;
     }
     const uint64_t rowBytes = uint64_t{block.Columns(target.Width)} * block.BytesPerBlock;
@@ -3113,7 +3120,7 @@ bool CmdListD3D12::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor
     footprint.Height = imageRows * block.BlockHeight;
     footprint.Depth = fullFootprintFits ? target.Depth : target.Depth - 1;
     D3D12_BOX box{0, 0, 0, width, rows * block.BlockHeight, footprint.Depth};
-    _cmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z, &from, &box);
+    CmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z, &from, &box);
     if (!fullFootprintFits) {
         // D3D12 bounds-checks the whole footprint even with a source box. The last slice
         // can end at its last copied byte. Include one preceding row if its offset is unaligned.
@@ -3123,7 +3130,7 @@ bool CmdListD3D12::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor
         footprint.Height = (prefixRows + rows) * block.BlockHeight;
         footprint.Depth = 1;
         box = {0, prefixRows * block.BlockHeight, 0, width, footprint.Height, 1};
-        _cmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z + target.Depth - 1, &from, &box);
+        CmdList->CopyTextureRegion(&to, target.X, target.Y, target.Z + target.Depth - 1, &from, &box);
     }
     return true;
 }
@@ -3138,19 +3145,19 @@ bool CmdListD3D12::CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor
     const uint32_t rows = block.Rows(image.Height);
     const uint32_t imageRows = region.RowsPerImage ? region.RowsPerImage : rows;
     D3D12_TEXTURE_COPY_LOCATION from{};
-    from.pResource = source->_tex.Get();
+    from.pResource = source->Tex.Get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    from.SubresourceIndex = D3D12CalcSubresource(image.MipLevel, image.ArrayLayer, 0, source->_rawDesc.MipLevels, source->_rawDesc.DepthOrArraySize);
+    from.SubresourceIndex = D3D12CalcSubresource(image.MipLevel, image.ArrayLayer, 0, source->RawDesc.MipLevels, source->RawDesc.DepthOrArraySize);
     D3D12_TEXTURE_COPY_LOCATION to{};
-    to.pResource = destination->_buf.Get();
+    to.pResource = destination->Buf.Get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     to.PlacedFootprint.Offset = region.DestinationOffset;
     auto& footprint = to.PlacedFootprint.Footprint;
-    footprint = {source->_rawDesc.Format, width, rows * block.BlockHeight, image.Depth, region.RowPitch};
+    footprint = {source->RawDesc.Format, width, rows * block.BlockHeight, image.Depth, region.RowPitch};
     // BC subresources expose a whole final block to CopyTextureRegion, including tail mips.
     D3D12_BOX box{image.X, image.Y, image.Z, image.X + width, image.Y + rows * block.BlockHeight, image.Z + image.Depth};
     if (image.Depth == 1 || imageRows == rows) {
-        _cmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+        CmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         return true;
     }
     const uint64_t available = destination->GetDesc().Size - region.DestinationOffset;
@@ -3159,7 +3166,7 @@ bool CmdListD3D12::CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor
     footprint.Height = imageRows * block.BlockHeight;
     footprint.Depth = fullFootprintFits ? image.Depth : image.Depth - 1;
     box.back = box.front + footprint.Depth;
-    _cmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    CmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
     if (!fullFootprintFits) {
         // The final slice may end at its last copied byte, with no trailing padding.
         const uint64_t lastOffset = region.DestinationOffset + uint64_t{image.Depth - 1} * imageRows * region.RowPitch;
@@ -3169,7 +3176,7 @@ bool CmdListD3D12::CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor
         footprint.Depth = 1;
         box.front = box.back;
         ++box.back;
-        _cmdList->CopyTextureRegion(&to, 0, prefixRows * block.BlockHeight, 0, &from, &box);
+        CmdList->CopyTextureRegion(&to, 0, prefixRows * block.BlockHeight, 0, &from, &box);
     }
     return true;
 }
@@ -3177,36 +3184,36 @@ bool CmdListD3D12::CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor
 void CmdListD3D12::CopyBufferToTexture(Texture* dst_, SubresourceRange dstRange, Buffer* src_, uint64_t srcOffset) noexcept {
     auto src = CastD3D12Object(src_);
     auto dst = CastD3D12Object(dst_);
-    const D3D12_RESOURCE_DESC& dstDesc = dst->_rawDesc;
+    const D3D12_RESOURCE_DESC& dstDesc = dst->RawDesc;
     dstRange = ResolveSubresourceRange(dst->GetDesc(), dstRange);
     const uint32_t plane = dstRange.Aspects == TextureAspect::Stencil ? 1 : 0;
 
     uint32_t mipLevels = dstRange.MipLevelCount;
     uint32_t layerCount = dstRange.ArrayLayerCount;
-    uint32_t arraySize = dst->_dimension == TextureDimension::Dim3D ? 1u : dst->_rawDesc.DepthOrArraySize;
+    uint32_t arraySize = dst->Dimension == TextureDimension::Dim3D ? 1u : dst->RawDesc.DepthOrArraySize;
 
     uint64_t bufferOffset = srcOffset;
     for (uint32_t mip = 0; mip < mipLevels; ++mip) {
         uint32_t mipLevel = dstRange.BaseMipLevel + mip;
         for (uint32_t layer = 0; layer < layerCount; ++layer) {
             uint32_t arrayLayer = dstRange.BaseArrayLayer + layer;
-            UINT subres = D3D12CalcSubresource(mipLevel, arrayLayer, plane, dst->_rawDesc.MipLevels, arraySize);
+            UINT subres = D3D12CalcSubresource(mipLevel, arrayLayer, plane, dst->RawDesc.MipLevels, arraySize);
 
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
             UINT64 totalBytes = 0;
-            _device->_device->GetCopyableFootprints(&dstDesc, subres, 1, bufferOffset, &footprint, nullptr, nullptr, &totalBytes);
+            Device->Device->GetCopyableFootprints(&dstDesc, subres, 1, bufferOffset, &footprint, nullptr, nullptr, &totalBytes);
 
             D3D12_TEXTURE_COPY_LOCATION srcLoc{};
             srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcLoc.pResource = src->_buf.Get();
+            srcLoc.pResource = src->Buf.Get();
             srcLoc.PlacedFootprint = footprint;
 
             D3D12_TEXTURE_COPY_LOCATION dstLoc{};
             dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.pResource = dst->_tex.Get();
+            dstLoc.pResource = dst->Tex.Get();
             dstLoc.SubresourceIndex = subres;
 
-            _cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            CmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
             bufferOffset = Align(footprint.Offset + totalBytes, uint64_t{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT});
         }
     }
@@ -3215,36 +3222,36 @@ void CmdListD3D12::CopyBufferToTexture(Texture* dst_, SubresourceRange dstRange,
 void CmdListD3D12::CopyTextureToBuffer(Buffer* dst_, uint64_t dstOffset, Texture* src_, SubresourceRange srcRange) noexcept {
     auto dst = CastD3D12Object(dst_);
     auto src = CastD3D12Object(src_);
-    const D3D12_RESOURCE_DESC& srcDesc = src->_rawDesc;
+    const D3D12_RESOURCE_DESC& srcDesc = src->RawDesc;
     srcRange = ResolveSubresourceRange(src->GetDesc(), srcRange);
     const uint32_t plane = srcRange.Aspects == TextureAspect::Stencil ? 1 : 0;
 
     uint32_t mipLevels = srcRange.MipLevelCount;
     uint32_t layerCount = srcRange.ArrayLayerCount;
-    uint32_t arraySize = src->_dimension == TextureDimension::Dim3D ? 1u : src->_rawDesc.DepthOrArraySize;
+    uint32_t arraySize = src->Dimension == TextureDimension::Dim3D ? 1u : src->RawDesc.DepthOrArraySize;
 
     uint64_t bufferOffset = dstOffset;
     for (uint32_t mip = 0; mip < mipLevels; ++mip) {
         uint32_t mipLevel = srcRange.BaseMipLevel + mip;
         for (uint32_t layer = 0; layer < layerCount; ++layer) {
             uint32_t arrayLayer = srcRange.BaseArrayLayer + layer;
-            UINT subres = D3D12CalcSubresource(mipLevel, arrayLayer, plane, src->_rawDesc.MipLevels, arraySize);
+            UINT subres = D3D12CalcSubresource(mipLevel, arrayLayer, plane, src->RawDesc.MipLevels, arraySize);
 
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
             UINT64 totalBytes = 0;
-            _device->_device->GetCopyableFootprints(&srcDesc, subres, 1, bufferOffset, &footprint, nullptr, nullptr, &totalBytes);
+            Device->Device->GetCopyableFootprints(&srcDesc, subres, 1, bufferOffset, &footprint, nullptr, nullptr, &totalBytes);
 
             D3D12_TEXTURE_COPY_LOCATION srcLoc{};
             srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcLoc.pResource = src->_tex.Get();
+            srcLoc.pResource = src->Tex.Get();
             srcLoc.SubresourceIndex = subres;
 
             D3D12_TEXTURE_COPY_LOCATION dstLoc{};
             dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dstLoc.pResource = dst->_buf.Get();
+            dstLoc.pResource = dst->Buf.Get();
             dstLoc.PlacedFootprint = footprint;
 
-            _cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            CmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
             bufferOffset = Align(footprint.Offset + totalBytes, uint64_t{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT});
         }
     }
@@ -3253,13 +3260,13 @@ void CmdListD3D12::CopyTextureToBuffer(Buffer* dst_, uint64_t dstOffset, Texture
 void CmdListD3D12::CopyTextureToTexture(const TextureCopyDescriptor& desc) noexcept {
     auto* src = CastD3D12Object(desc.Source);
     auto* dst = CastD3D12Object(desc.Destination);
-    const bool is3D = src->_rawDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    const uint32_t srcArraySize = is3D ? 1u : src->_rawDesc.DepthOrArraySize;
-    const uint32_t dstArraySize = is3D ? 1u : dst->_rawDesc.DepthOrArraySize;
+    const bool is3D = src->RawDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const uint32_t srcArraySize = is3D ? 1u : src->RawDesc.DepthOrArraySize;
+    const uint32_t dstArraySize = is3D ? 1u : dst->RawDesc.DepthOrArraySize;
     const bool fullSource = !desc.SourceX && !desc.SourceY && !desc.SourceZ &&
-        desc.Width == std::max(uint64_t{1}, src->_rawDesc.Width >> desc.SourceMipLevel) &&
-        desc.Height == std::max(1u, src->_rawDesc.Height >> desc.SourceMipLevel) &&
-        desc.Depth == (is3D ? std::max(1u, uint32_t{src->_rawDesc.DepthOrArraySize} >> desc.SourceMipLevel) : 1u);
+        desc.Width == std::max(uint64_t{1}, src->RawDesc.Width >> desc.SourceMipLevel) &&
+        desc.Height == std::max(1u, src->RawDesc.Height >> desc.SourceMipLevel) &&
+        desc.Depth == (is3D ? std::max(1u, uint32_t{src->RawDesc.DepthOrArraySize} >> desc.SourceMipLevel) : 1u);
 
     D3D12_BOX sourceBox{
         desc.SourceX,
@@ -3270,25 +3277,25 @@ void CmdListD3D12::CopyTextureToTexture(const TextureCopyDescriptor& desc) noexc
         desc.SourceZ + desc.Depth};
     for (uint32_t layer = 0; layer < desc.ArrayLayerCount; ++layer) {
         D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-        sourceLocation.pResource = src->_tex.Get();
+        sourceLocation.pResource = src->Tex.Get();
         sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         sourceLocation.SubresourceIndex = D3D12CalcSubresource(
             desc.SourceMipLevel,
             desc.SourceArrayLayer + layer,
             0,
-            src->_rawDesc.MipLevels,
+            src->RawDesc.MipLevels,
             srcArraySize);
 
         D3D12_TEXTURE_COPY_LOCATION destinationLocation{};
-        destinationLocation.pResource = dst->_tex.Get();
+        destinationLocation.pResource = dst->Tex.Get();
         destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         destinationLocation.SubresourceIndex = D3D12CalcSubresource(
             desc.DestinationMipLevel,
             desc.DestinationArrayLayer + layer,
             0,
-            dst->_rawDesc.MipLevels,
+            dst->RawDesc.MipLevels,
             dstArraySize);
-        _cmdList->CopyTextureRegion(
+        CmdList->CopyTextureRegion(
             &destinationLocation,
             desc.DestinationX,
             desc.DestinationY,
@@ -3301,25 +3308,25 @@ void CmdListD3D12::CopyTextureToTexture(const TextureCopyDescriptor& desc) noexc
 void CmdListD3D12::ResolveTexture(const TextureResolveDescriptor& desc) noexcept {
     auto* src = CastD3D12Object(desc.Source);
     auto* dst = CastD3D12Object(desc.Destination);
-    const uint32_t srcArraySize = src->_rawDesc.DepthOrArraySize;
-    const uint32_t dstArraySize = dst->_rawDesc.DepthOrArraySize;
+    const uint32_t srcArraySize = src->RawDesc.DepthOrArraySize;
+    const uint32_t dstArraySize = dst->RawDesc.DepthOrArraySize;
 
-    const DXGI_FORMAT format = MapType(src->_format);
+    const DXGI_FORMAT format = MapType(src->Format);
     for (uint32_t layer = 0; layer < desc.ArrayLayerCount; ++layer) {
         const uint32_t sourceSubresource = D3D12CalcSubresource(
             desc.SourceMipLevel,
             desc.SourceArrayLayer + layer,
             0,
-            src->_rawDesc.MipLevels,
+            src->RawDesc.MipLevels,
             srcArraySize);
         const uint32_t destinationSubresource = D3D12CalcSubresource(
             desc.DestinationMipLevel,
             desc.DestinationArrayLayer + layer,
             0,
-            dst->_rawDesc.MipLevels,
+            dst->RawDesc.MipLevels,
             dstArraySize);
-        _cmdList->ResolveSubresource(
-            dst->_tex.Get(), destinationSubresource, src->_tex.Get(), sourceSubresource, format);
+        CmdList->ResolveSubresource(
+            dst->Tex.Get(), destinationSubresource, src->Tex.Get(), sourceSubresource, format);
     }
 }
 
@@ -3327,38 +3334,38 @@ void CmdListD3D12::ResetQueryPool(QueryPool*, uint32_t, uint32_t) noexcept {}
 
 void CmdListD3D12::WriteTimestamp(const QueryTimestampDescriptor& desc) noexcept {
     auto pool = CastD3D12Object(desc.Pool);
-    _cmdList->EndQuery(pool->_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, desc.Index);
+    CmdList->EndQuery(pool->Heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, desc.Index);
 }
 
 void CmdListD3D12::ResolveQueryData(const QueryResolveDescriptor& desc) noexcept {
     auto pool = CastD3D12Object(desc.Pool);
     auto dst = CastD3D12Object(desc.Destination);
-    _cmdList->ResolveQueryData(
-        pool->_heap.Get(),
+    CmdList->ResolveQueryData(
+        pool->Heap.Get(),
         D3D12_QUERY_TYPE_TIMESTAMP,
         desc.FirstIndex,
         desc.Count,
-        dst->_buf.Get(),
+        dst->Buf.Get(),
         desc.DestinationOffset);
 }
 
 // == 编码器与 SwapChain ==
 
 CmdRenderPassD3D12::CmdRenderPassD3D12(CmdListD3D12* cmdList) noexcept
-    : _cmdList(cmdList) {}
+    : CmdList(cmdList) {}
 
 bool CmdRenderPassD3D12::IsValid() const noexcept {
-    return _cmdList != nullptr;
+    return CmdList != nullptr;
 }
 
 void CmdRenderPassD3D12::Destroy() noexcept {
-    _boundRs = nullptr;
-    _boundPso = nullptr;
-    _cmdList = nullptr;
+    BoundRs = nullptr;
+    BoundPso = nullptr;
+    CmdList = nullptr;
 }
 
 CommandBuffer* CmdRenderPassD3D12::GetCommandBuffer() const noexcept {
-    return _cmdList;
+    return CmdList;
 }
 
 void CmdRenderPassD3D12::SetViewport(Viewport viewport) noexcept {
@@ -3369,7 +3376,7 @@ void CmdRenderPassD3D12::SetViewport(Viewport viewport) noexcept {
     vp.Height = viewport.Height;
     vp.MinDepth = viewport.MinDepth;
     vp.MaxDepth = viewport.MaxDepth;
-    _cmdList->_cmdList->RSSetViewports(1, &vp);
+    CmdList->CmdList->RSSetViewports(1, &vp);
 }
 
 void CmdRenderPassD3D12::SetScissor(Rect scissor) noexcept {
@@ -3378,11 +3385,11 @@ void CmdRenderPassD3D12::SetScissor(Rect scissor) noexcept {
     rect.top = scissor.Y;
     rect.right = scissor.X + scissor.Width;
     rect.bottom = scissor.Y + scissor.Height;
-    _cmdList->_cmdList->RSSetScissorRects(1, &rect);
+    CmdList->CmdList->RSSetScissorRects(1, &rect);
 }
 
 void CmdRenderPassD3D12::SetStencilReference(uint8_t reference) noexcept {
-    _cmdList->_cmdList->OMSetStencilRef(reference);
+    CmdList->CmdList->OMSetStencilRef(reference);
 }
 
 void CmdRenderPassD3D12::BindVertexBuffers(std::span<const VertexBufferBinding> bindings) noexcept {
@@ -3395,41 +3402,41 @@ void CmdRenderPassD3D12::BindVertexBuffers(std::span<const VertexBufferBinding> 
     const uint32_t slotCount = highest - lowest + 1;
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> rawViews{};
     for (const VertexBufferBinding& binding : bindings) {
-        const std::optional<uint32_t>& stride = _boundPso->_vertexStrides[binding.Binding];
+        const std::optional<uint32_t>& stride = BoundPso->VertexStrides[binding.Binding];
         if (!stride.has_value()) {
             continue;
         }
         const VertexBufferView& view = binding.View;
         const BufferD3D12* buffer = CastD3D12Object(view.Target);
         rawViews[binding.Binding - lowest] = D3D12_VERTEX_BUFFER_VIEW{
-            .BufferLocation = buffer->_gpuAddr + view.Offset,
+            .BufferLocation = buffer->GpuAddr + view.Offset,
             .SizeInBytes = static_cast<UINT>(view.Size),
             .StrideInBytes = stride.value()};
     }
-    _cmdList->_cmdList->IASetVertexBuffers(lowest, slotCount, rawViews.data());
+    CmdList->CmdList->IASetVertexBuffers(lowest, slotCount, rawViews.data());
 }
 
 void CmdRenderPassD3D12::BindIndexBuffer(IndexBufferView ibv) noexcept {
     auto buf = CastD3D12Object(ibv.Target);
     D3D12_INDEX_BUFFER_VIEW view{};
-    view.BufferLocation = buf->_gpuAddr + ibv.Offset;
-    view.SizeInBytes = (UINT)buf->_rawDesc.Width - ibv.Offset;
+    view.BufferLocation = buf->GpuAddr + ibv.Offset;
+    view.SizeInBytes = static_cast<UINT>(std::min<uint64_t>(buf->RawDesc.Width - ibv.Offset, std::numeric_limits<UINT>::max()));
     view.Format = ibv.Stride == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
-    _cmdList->_cmdList->IASetIndexBuffer(&view);
+    CmdList->CmdList->IASetIndexBuffer(&view);
 }
 
 void CmdRenderPassD3D12::BindGraphicsPipelineState(GraphicsPipelineState* pso) noexcept {
     auto ps = CastD3D12Object(pso);
-    if (_boundPso == ps) {
+    if (BoundPso == ps) {
         return;
     }
-    if (_boundRs != ps->_layout) {
-        _cmdList->_cmdList->SetGraphicsRootSignature(ps->_layout->GetNative());
-        _boundRs = ps->_layout;
+    if (BoundRs != ps->Layout) {
+        CmdList->CmdList->SetGraphicsRootSignature(ps->Layout->GetNative());
+        BoundRs = ps->Layout;
     }
-    _cmdList->_cmdList->SetPipelineState(ps->_pso.Get());
-    _cmdList->_cmdList->IASetPrimitiveTopology(ps->_topo);
-    _boundPso = ps;
+    CmdList->CmdList->SetPipelineState(ps->Pso.Get());
+    CmdList->CmdList->IASetPrimitiveTopology(ps->Topo);
+    BoundPso = ps;
 }
 
 static bool BindShaderParameterSetD3D12(
@@ -3442,7 +3449,7 @@ static bool BindShaderParameterSetD3D12(
     const auto destinationGroup = destinationLayout->FindParameterGroup(groupIndex);
     const auto& destination = *destinationGroup.Get();
     for (size_t i = 0; i < destination.TableRoots.size(); ++i) {
-        const auto& table = set->_tables[i];
+        const auto& table = set->Tables[i];
         if (!table.SamplerIds.empty() && !table.SharedTable) return false;
         const auto handle = table.SharedTable ? (*table.SharedTable)->second.Descriptors.HandleGpu() : table.Descriptors.HandleGpu();
         if (graphics)
@@ -3451,11 +3458,11 @@ static bool BindShaderParameterSetD3D12(
             cmdList->SetComputeRootDescriptorTable(destination.TableRoots[i], handle);
     }
     for (const auto& offset : dynamicOffsets) {
-        const auto& entries = set->_layout->_entries;
+        const auto& entries = set->Layout->Entries;
         const auto source = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.Binding == offset.BindingId; });
-        const auto& targetEntries = destination.Layout->_entries;
+        const auto& targetEntries = destination.Layout->Entries;
         const auto target = std::find_if(targetEntries.begin(), targetEntries.end(), [&](const auto& e) { return e.Binding == offset.BindingId; });
-        const auto address = set->_rootBindings[source->RootIndex] + offset.Offset;
+        const auto address = set->RootBindings[source->RootIndex] + offset.Offset;
         const auto root = destination.BufferRoots[target->RootIndex];
         switch (GetBindingRegisterClass(target->LogicalKind)) {
             case BindingRegisterClass::CBV:
@@ -3487,8 +3494,8 @@ void CmdRenderPassD3D12::BindShaderParameterSet(
     ShaderParameterSet* set,
     std::span<const ShaderParameterDynamicOffset> dynamicOffsets) noexcept {
     BindShaderParameterSetD3D12(
-        _cmdList->_cmdList.Get(),
-        _boundRs,
+        CmdList->CmdList.Get(),
+        BoundRs,
         groupIndex,
         CastD3D12Object(set),
         dynamicOffsets,
@@ -3497,11 +3504,11 @@ void CmdRenderPassD3D12::BindShaderParameterSet(
 
 static bool SetPushConstantsD3D12(CmdListD3D12* commandBuffer, RootSigD3D12* boundLayout,
                                   uint32_t pushId, uint32_t byteOffset, std::span<const byte> data, bool graphics) noexcept {
-    const auto push = std::find_if(boundLayout->_pushConstantBindings.begin(), boundLayout->_pushConstantBindings.end(), [&](const auto& p) { return p.PushId == pushId; });
+    const auto push = std::find_if(boundLayout->PushConstantBindings.begin(), boundLayout->PushConstantBindings.end(), [&](const auto& p) { return p.PushId == pushId; });
     if (graphics)
-        commandBuffer->_cmdList->SetGraphicsRoot32BitConstants(push->RootParameterIndex, static_cast<uint32_t>(data.size() / 4), data.data(), byteOffset / 4);
+        commandBuffer->CmdList->SetGraphicsRoot32BitConstants(push->RootParameterIndex, static_cast<uint32_t>(data.size() / 4), data.data(), byteOffset / 4);
     else
-        commandBuffer->_cmdList->SetComputeRoot32BitConstants(push->RootParameterIndex, static_cast<uint32_t>(data.size() / 4), data.data(), byteOffset / 4);
+        commandBuffer->CmdList->SetComputeRoot32BitConstants(push->RootParameterIndex, static_cast<uint32_t>(data.size() / 4), data.data(), byteOffset / 4);
     return true;
 }
 
@@ -3509,27 +3516,27 @@ bool CmdRenderPassD3D12::SetPushConstants(
     uint32_t pushId, uint32_t byteOffset,
     std::span<const byte> data) noexcept {
     return SetPushConstantsD3D12(
-        _cmdList,
-        _boundRs,
+        CmdList,
+        BoundRs,
         pushId, byteOffset,
         data,
         true);
 }
 
 void CmdRenderPassD3D12::Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) noexcept {
-    _cmdList->_cmdList->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
+    CmdList->CmdList->DrawInstanced(vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 void CmdRenderPassD3D12::DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) noexcept {
-    _cmdList->_cmdList->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    CmdList->CmdList->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
 void CmdRenderPassD3D12::DrawIndirect(Buffer* argumentBuffer, uint64_t argumentOffset, uint32_t drawCount) noexcept {
     auto* buffer = CastD3D12Object(argumentBuffer);
-    _cmdList->_cmdList->ExecuteIndirect(
-        _cmdList->_device->_drawIndirectSignature.Get(),
+    CmdList->CmdList->ExecuteIndirect(
+        CmdList->Device->DrawIndirectSignature.Get(),
         drawCount,
-        buffer->_buf.Get(),
+        buffer->Buf.Get(),
         argumentOffset,
         nullptr,
         0);
@@ -3537,43 +3544,43 @@ void CmdRenderPassD3D12::DrawIndirect(Buffer* argumentBuffer, uint64_t argumentO
 
 void CmdRenderPassD3D12::DrawIndexedIndirect(Buffer* argumentBuffer, uint64_t argumentOffset, uint32_t drawCount) noexcept {
     auto* buffer = CastD3D12Object(argumentBuffer);
-    _cmdList->_cmdList->ExecuteIndirect(
-        _cmdList->_device->_drawIndexedIndirectSignature.Get(),
+    CmdList->CmdList->ExecuteIndirect(
+        CmdList->Device->DrawIndexedIndirectSignature.Get(),
         drawCount,
-        buffer->_buf.Get(),
+        buffer->Buf.Get(),
         argumentOffset,
         nullptr,
         0);
 }
 
 CmdComputePassD3D12::CmdComputePassD3D12(CmdListD3D12* cmdList) noexcept
-    : _cmdList(cmdList) {}
+    : CmdList(cmdList) {}
 
 bool CmdComputePassD3D12::IsValid() const noexcept {
-    return _cmdList != nullptr;
+    return CmdList != nullptr;
 }
 
 void CmdComputePassD3D12::Destroy() noexcept {
-    _boundRs = nullptr;
-    _boundPso = nullptr;
-    _cmdList = nullptr;
+    BoundRs = nullptr;
+    BoundPso = nullptr;
+    CmdList = nullptr;
 }
 
 CommandBuffer* CmdComputePassD3D12::GetCommandBuffer() const noexcept {
-    return _cmdList;
+    return CmdList;
 }
 
 void CmdComputePassD3D12::BindComputePipelineState(ComputePipelineState* pso) noexcept {
     auto ps = CastD3D12Object(pso);
-    if (_boundPso == ps) {
+    if (BoundPso == ps) {
         return;
     }
-    if (_boundRs != ps->_layout) {
-        _cmdList->_cmdList->SetComputeRootSignature(ps->_layout->GetNative());
-        _boundRs = ps->_layout;
+    if (BoundRs != ps->Layout) {
+        CmdList->CmdList->SetComputeRootSignature(ps->Layout->GetNative());
+        BoundRs = ps->Layout;
     }
-    _cmdList->_cmdList->SetPipelineState(ps->_pso.Get());
-    _boundPso = ps;
+    CmdList->CmdList->SetPipelineState(ps->Pso.Get());
+    BoundPso = ps;
 }
 
 void CmdComputePassD3D12::BindShaderParameterSet(
@@ -3581,8 +3588,8 @@ void CmdComputePassD3D12::BindShaderParameterSet(
     ShaderParameterSet* set,
     std::span<const ShaderParameterDynamicOffset> dynamicOffsets) noexcept {
     BindShaderParameterSetD3D12(
-        _cmdList->_cmdList.Get(),
-        _boundRs,
+        CmdList->CmdList.Get(),
+        BoundRs,
         groupIndex,
         CastD3D12Object(set),
         dynamicOffsets,
@@ -3593,23 +3600,23 @@ bool CmdComputePassD3D12::SetPushConstants(
     uint32_t pushId, uint32_t byteOffset,
     std::span<const byte> data) noexcept {
     return SetPushConstantsD3D12(
-        _cmdList,
-        _boundRs,
+        CmdList,
+        BoundRs,
         pushId, byteOffset,
         data,
         false);
 }
 
 void CmdComputePassD3D12::Dispatch(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) noexcept {
-    _cmdList->_cmdList->Dispatch(groupCountX, groupCountY, groupCountZ);
+    CmdList->CmdList->Dispatch(groupCountX, groupCountY, groupCountZ);
 }
 
 void CmdComputePassD3D12::DispatchIndirect(Buffer* argumentBuffer, uint64_t argumentOffset) noexcept {
     auto* buffer = CastD3D12Object(argumentBuffer);
-    _cmdList->_cmdList->ExecuteIndirect(
-        _cmdList->_device->_dispatchIndirectSignature.Get(),
+    CmdList->CmdList->ExecuteIndirect(
+        CmdList->Device->DispatchIndirectSignature.Get(),
         1,
-        buffer->_buf.Get(),
+        buffer->Buf.Get(),
         argumentOffset,
         nullptr,
         0);
@@ -3621,54 +3628,57 @@ BufferD3D12::BufferD3D12(
     DeviceD3D12* device,
     ComPtr<ID3D12Resource> buf,
     ComPtr<D3D12MA::Allocation> alloc) noexcept
-    : _device(device),
-      _buf(std::move(buf)),
-      _alloc(std::move(alloc)) {
-    _rawDesc = _buf->GetDesc();
-    _gpuAddr = _buf->GetGPUVirtualAddress();
+    : Device(device),
+      Buf(std::move(buf)),
+      Alloc(std::move(alloc)) {
+    BindingIdentity = device->NextBindingId.fetch_add(1, std::memory_order_relaxed);
+    if (!BindingIdentity) RADRAY_ABORT("D3D12 binding identities exhausted");
+
+    RawDesc = Buf->GetDesc();
+    GpuAddr = Buf->GetGPUVirtualAddress();
 }
 
 bool BufferD3D12::IsValid() const noexcept {
-    return _buf != nullptr;
+    return Buf != nullptr;
 }
 
 BufferD3D12::~BufferD3D12() noexcept { Destroy(); }
 
 void BufferD3D12::Destroy() noexcept {
-    _externalHandle.Reset();
-    _externalInfo.reset();
-    if (_mappedData) {
+    ExternalHandle.Reset();
+    ExternalInfo.reset();
+    if (MappedData) {
         const D3D12_RANGE noWrites{0, 0};
-        _buf->Unmap(0, _memory == MemoryType::HostReadBack ? &noWrites : nullptr);
+        Buf->Unmap(0, Memory == MemoryType::HostReadBack ? &noWrites : nullptr);
     }
-    _mappedData = nullptr;
-    _buf = nullptr;
-    _alloc = nullptr;
+    MappedData = nullptr;
+    Buf = nullptr;
+    Alloc = nullptr;
 }
 
-BufferMemoryProperties BufferD3D12::GetMemoryProperties() const noexcept { return _properties; }
+BufferMemoryProperties BufferD3D12::GetMemoryProperties() const noexcept { return Properties; }
 
-Nullable<void*> BufferD3D12::GetMappedData() noexcept { return _mappedData; }
+Nullable<void*> BufferD3D12::GetMappedData() noexcept { return MappedData; }
 
 bool BufferD3D12::FlushMappedRange(BufferRange range) noexcept {
-    return _mappedData && _usage.HasFlag(BufferUse::MapWrite) && BufferRangeFits(_reqSize, range) && !_device->IsDeviceLost();
+    return MappedData && Usage.HasFlag(BufferUse::MapWrite) && BufferRangeFits(ReqSize, range) && !Device->IsDeviceLost();
 }
 
 bool BufferD3D12::InvalidateMappedRange(BufferRange range) noexcept {
-    return _mappedData && _memory == MemoryType::HostReadBack && BufferRangeFits(_reqSize, range) && !_device->IsDeviceLost();
+    return MappedData && Memory == MemoryType::HostReadBack && BufferRangeFits(ReqSize, range) && !Device->IsDeviceLost();
 }
 
 void BufferD3D12::SetDebugName(std::string_view name) noexcept {
-    _name = string(name);
-    SetObjectName(name, _buf.Get(), _alloc.Get());
+    Name = string(name);
+    SetObjectName(name, Buf.Get(), Alloc.Get());
 }
 
 BufferDescriptor BufferD3D12::GetDesc() const noexcept {
     return BufferDescriptor{
-        .Size = _reqSize,
-        .Memory = _memory,
-        .Usage = _usage,
-        .Hints = _hints};
+        .Size = ReqSize,
+        .Memory = Memory,
+        .Usage = Usage,
+        .Hints = Hints};
 }
 
 QueryPoolD3D12::QueryPoolD3D12(
@@ -3676,35 +3686,35 @@ QueryPoolD3D12::QueryPoolD3D12(
     ComPtr<ID3D12QueryHeap> heap,
     QueryType type,
     uint32_t count) noexcept
-    : _device(device),
-      _heap(std::move(heap)),
-      _type(type),
-      _count(count) {}
+    : Device(device),
+      Heap(std::move(heap)),
+      Type(type),
+      Count(count) {}
 
 bool QueryPoolD3D12::IsValid() const noexcept {
-    return _heap != nullptr;
+    return Heap != nullptr;
 }
 
 void QueryPoolD3D12::Destroy() noexcept {
-    _heap = nullptr;
+    Heap = nullptr;
 }
 
 void QueryPoolD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _heap.Get());
+    SetObjectName(name, Heap.Get());
 }
 
 QueryType QueryPoolD3D12::GetType() const noexcept {
-    return _type;
+    return Type;
 }
 
 uint32_t QueryPoolD3D12::GetCount() const noexcept {
-    return _count;
+    return Count;
 }
 
 TimestampQueryCalibration QueryPoolD3D12::GetTimestampCalibration(CommandQueue* queue_) const noexcept {
     auto queue = CastD3D12Object(queue_);
     uint64_t frequency = 0;
-    if (HRESULT hr = queue->_queue->GetTimestampFrequency(&frequency);
+    if (HRESULT hr = queue->Queue->GetTimestampFrequency(&frequency);
         FAILED(hr) || frequency == 0) {
         RADRAY_ERR_LOG("ID3D12CommandQueue::GetTimestampFrequency failed: {} {}", GetErrorName(hr), hr);
         return {};
@@ -3717,55 +3727,58 @@ TimestampQueryCalibration QueryPoolD3D12::GetTimestampCalibration(CommandQueue* 
 TextureD3D12::TextureD3D12(
     ComPtr<ID3D12Resource> tex,
     ComPtr<D3D12MA::Allocation> alloc) noexcept
-    : _tex(std::move(tex)),
-      _alloc(std::move(alloc)) {
-    _rawDesc = _tex->GetDesc();
+    : Tex(std::move(tex)),
+      Alloc(std::move(alloc)) {
+    RawDesc = Tex->GetDesc();
 }
 
 bool TextureD3D12::IsValid() const noexcept {
-    return _tex != nullptr;
+    return Tex != nullptr;
 }
 
 void TextureD3D12::Destroy() noexcept {
-    _externalHandle.Reset();
-    _externalInfo.reset();
-    _tex = nullptr;
-    _alloc = nullptr;
+    ExternalHandle.Reset();
+    ExternalInfo.reset();
+    Tex = nullptr;
+    Alloc = nullptr;
 }
 
 void TextureD3D12::SetDebugName(std::string_view name) noexcept {
-    _name = string(name);
-    SetObjectName(name, _tex.Get(), _alloc.Get());
+    Name = string(name);
+    SetObjectName(name, Tex.Get(), Alloc.Get());
 }
 
 TextureDescriptor TextureD3D12::GetDesc() const noexcept {
     return TextureDescriptor{
-        _dimension,
-        static_cast<uint32_t>(_rawDesc.Width),
-        static_cast<uint32_t>(_rawDesc.Height),
-        static_cast<uint32_t>(_rawDesc.DepthOrArraySize),
-        _rawDesc.MipLevels,
-        _rawDesc.SampleDesc.Count,
-        _format,
-        _memory,
-        _usage,
-        _hints};
+        Dimension,
+        static_cast<uint32_t>(RawDesc.Width),
+        static_cast<uint32_t>(RawDesc.Height),
+        static_cast<uint32_t>(RawDesc.DepthOrArraySize),
+        RawDesc.MipLevels,
+        RawDesc.SampleDesc.Count,
+        Format,
+        Memory,
+        Usage,
+        Hints};
 }
 
 TextureViewD3D12::TextureViewD3D12(
     DeviceD3D12* device,
     TextureD3D12* texture,
     CpuDescriptorHeapViewRAII heapView) noexcept
-    : _device(device),
-      _texture(texture),
-      _heapView(std::move(heapView)) {}
+    : Device(device),
+      Texture(texture),
+      HeapView(std::move(heapView)) {
+    BindingIdentity = device->NextBindingId.fetch_add(1, std::memory_order_relaxed);
+    if (!BindingIdentity) RADRAY_ABORT("D3D12 binding identities exhausted");
+}
 
 bool TextureViewD3D12::IsValid() const noexcept {
-    return _heapView.IsValid();
+    return HeapView.IsValid();
 }
 
 void TextureViewD3D12::Destroy() noexcept {
-    _heapView.Destroy();
+    HeapView.Destroy();
 }
 
 void TextureViewD3D12::SetDebugName(std::string_view name) noexcept {
@@ -3773,46 +3786,46 @@ void TextureViewD3D12::SetDebugName(std::string_view name) noexcept {
 }
 
 bool Dxil::IsValid() const noexcept {
-    return !_dxil.empty();
+    return !Bytecode.empty();
 }
 
 void Dxil::Destroy() noexcept {
-    _dxil.clear();
-    _dxil.shrink_to_fit();
-    _stages = ShaderStage::UNKNOWN;
+    Bytecode.clear();
+    Bytecode.shrink_to_fit();
+    Stages = ShaderStage::UNKNOWN;
 }
 
 D3D12_SHADER_BYTECODE Dxil::ToByteCode() const noexcept {
-    return {_dxil.data(), _dxil.size()};
+    return {Bytecode.data(), Bytecode.size()};
 }
 
 BindingGroupLayoutD3D12::~BindingGroupLayoutD3D12() noexcept { Destroy(); }
-bool BindingGroupLayoutD3D12::IsValid() const noexcept { return _device != nullptr; }
+bool BindingGroupLayoutD3D12::IsValid() const noexcept { return Device != nullptr; }
 void BindingGroupLayoutD3D12::Destroy() noexcept {
-    _entries.clear();
-    _tables.clear();
-    _bindings.clear();
-    _rootOrder.clear();
-    _device = nullptr;
+    Entries.clear();
+    Tables.clear();
+    Bindings.clear();
+    RootOrder.clear();
+    Device = nullptr;
 }
 void BindingGroupLayoutD3D12::SetDebugName(std::string_view name) noexcept { RADRAY_UNUSED(name); }
-BindingGroupLayoutDescriptor BindingGroupLayoutD3D12::GetDesc() const noexcept { return {_bindings}; }
+BindingGroupLayoutDescriptor BindingGroupLayoutD3D12::GetDesc() const noexcept { return {Bindings}; }
 RootSigD3D12::~RootSigD3D12() noexcept { Destroy(); }
-ID3D12RootSignature* RootSigD3D12::GetNative() const noexcept { return _rootSignature.Get(); }
-bool RootSigD3D12::IsValid() const noexcept { return _rootSignature != nullptr; }
+ID3D12RootSignature* RootSigD3D12::GetNative() const noexcept { return RootSignature.Get(); }
+bool RootSigD3D12::IsValid() const noexcept { return RootSignature != nullptr; }
 void RootSigD3D12::Destroy() noexcept {
-    _rootSignature.Reset();
-    _parameterGroups.clear();
-    _pushConstantBindings.clear();
-    _groups.clear();
-    _pushes.clear();
-    _device = nullptr;
+    RootSignature.Reset();
+    ParameterGroups.clear();
+    PushConstantBindings.clear();
+    Groups.clear();
+    Pushes.clear();
+    Device = nullptr;
 }
 void RootSigD3D12::SetDebugName(std::string_view name) noexcept { SetObjectName(name, GetNative()); }
-PipelineLayoutDescriptor RootSigD3D12::GetDesc() const noexcept { return {_groups, _pushes}; }
+PipelineLayoutDescriptor RootSigD3D12::GetDesc() const noexcept { return {Groups, Pushes}; }
 Nullable<const ShaderParameterGroupLayoutD3D12*> RootSigD3D12::FindParameterGroup(uint32_t slot) const noexcept {
-    const auto it = std::find_if(_parameterGroups.begin(), _parameterGroups.end(), [&](const auto& g) { return g.GroupSlot == slot; });
-    return it == _parameterGroups.end() ? Nullable<const ShaderParameterGroupLayoutD3D12*>{nullptr} : &*it;
+    const auto it = std::find_if(ParameterGroups.begin(), ParameterGroups.end(), [&](const auto& g) { return g.GroupSlot == slot; });
+    return it == ParameterGroups.end() ? Nullable<const ShaderParameterGroupLayoutD3D12*>{nullptr} : &*it;
 }
 
 GraphicsPsoD3D12::GraphicsPsoD3D12(
@@ -3821,72 +3834,72 @@ GraphicsPsoD3D12::GraphicsPsoD3D12(
     ComPtr<ID3D12PipelineState> pso,
     std::array<std::optional<uint32_t>, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertexStrides,
     D3D12_PRIMITIVE_TOPOLOGY topo) noexcept
-    : _device(device),
-      _layout(layout),
-      _pso(std::move(pso)),
-      _vertexStrides(std::move(vertexStrides)),
-      _topo(topo) {}
+    : Device(device),
+      Layout(layout),
+      Pso(std::move(pso)),
+      VertexStrides(vertexStrides),
+      Topo(topo) {}
 
 bool GraphicsPsoD3D12::IsValid() const noexcept {
-    return _pso != nullptr;
+    return Pso != nullptr;
 }
 
 void GraphicsPsoD3D12::Destroy() noexcept {
-    _pso = nullptr;
-    _layout = nullptr;
+    Pso = nullptr;
+    Layout = nullptr;
 }
 
 void GraphicsPsoD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _pso.Get());
+    SetObjectName(name, Pso.Get());
 }
 
 Nullable<PipelineLayout*> GraphicsPsoD3D12::GetLayout() const noexcept {
-    return IsValid() ? _layout : nullptr;
+    return IsValid() ? Layout : nullptr;
 }
 
 ComputePsoD3D12::ComputePsoD3D12(
     DeviceD3D12* device,
     RootSigD3D12* layout,
     ComPtr<ID3D12PipelineState> pso) noexcept
-    : _device(device),
-      _layout(layout),
-      _pso(std::move(pso)) {}
+    : Device(device),
+      Layout(layout),
+      Pso(std::move(pso)) {}
 
 bool ComputePsoD3D12::IsValid() const noexcept {
-    return _pso != nullptr;
+    return Pso != nullptr;
 }
 
 void ComputePsoD3D12::Destroy() noexcept {
-    _pso = nullptr;
-    _layout = nullptr;
+    Pso = nullptr;
+    Layout = nullptr;
 }
 
 void ComputePsoD3D12::SetDebugName(std::string_view name) noexcept {
-    SetObjectName(name, _pso.Get());
+    SetObjectName(name, Pso.Get());
 }
 
 Nullable<PipelineLayout*> ComputePsoD3D12::GetLayout() const noexcept {
-    return IsValid() ? _layout : nullptr;
+    return IsValid() ? Layout : nullptr;
 }
 
 SamplerD3D12::SamplerD3D12(
     DeviceD3D12* device,
     CpuDescriptorHeapViewRAII heapView) noexcept
-    : _device(device),
-      _samplerView(std::move(heapView)), _samplerId(device->_nextSamplerId.fetch_add(1, std::memory_order_relaxed)) {
-    if (!_samplerId) RADRAY_ABORT("D3D12 sampler identities exhausted");
+    : Device(device),
+      SamplerView(std::move(heapView)), SamplerId(device->NextBindingId.fetch_add(1, std::memory_order_relaxed)) {
+    if (!SamplerId) RADRAY_ABORT("D3D12 sampler identities exhausted");
 }
 
 bool SamplerD3D12::IsValid() const noexcept {
-    return _samplerView.IsValid();
+    return SamplerView.IsValid();
 }
 
 void SamplerD3D12::Destroy() noexcept {
-    _samplerView.Destroy();
+    SamplerView.Destroy();
 }
 
 void SamplerD3D12::SetDebugName(std::string_view name) noexcept {
-    _name = string(name);
+    Name = string(name);
 }
 
 ID3D12DescriptorHeap* GpuDescriptorAllocator::GetNative() const noexcept {
@@ -3898,7 +3911,7 @@ DescriptorHeap* GpuDescriptorAllocator::GetHeap() const noexcept {
 }
 
 bool DXGIFactoryImpl::IsValidationEnabled() const noexcept {
-    return _validationEnabled;
+    return ValidationEnabled;
 }
 
 GpuBackend DeviceD3D12::GetBackend() noexcept {
@@ -3907,24 +3920,24 @@ GpuBackend DeviceD3D12::GetBackend() noexcept {
 
 GpuMemoryBudget DeviceD3D12::QueryMemoryBudget() const noexcept {
     D3D12MA::Budget local{}, shared{};
-    _mainAlloc->GetBudget(&local, &shared);
+    MainAlloc->GetBudget(&local, &shared);
     GpuMemoryBudget budget{};
     budget.DeviceLocal = {local.BudgetBytes, local.UsageBytes};
-    if (_features.UMA() || _features.GPUUploadHeapSupported()) budget.DeviceUpload = budget.DeviceLocal;
-    if (!_features.UMA()) budget.HostShared = {shared.BudgetBytes, shared.UsageBytes};
+    if (Features.UMA() || Features.GPUUploadHeapSupported()) budget.DeviceUpload = budget.DeviceLocal;
+    if (!Features.UMA()) budget.HostShared = {shared.BudgetBytes, shared.UsageBytes};
     return budget;
 }
 
 const GpuDeviceCapabilities& DeviceD3D12::GetCapabilities() const noexcept {
-    return _capabilities;
+    return Capabilities;
 }
 
 TextureViewDescriptor TextureViewD3D12::GetDesc() const noexcept {
-    return _desc;
+    return Desc;
 }
 
 ShaderStages Dxil::GetStages() const noexcept {
-    return _stages;
+    return Stages;
 }
 
 bool ShaderParameterSetLayoutEntryD3D12::IsRootDescriptor() const noexcept {

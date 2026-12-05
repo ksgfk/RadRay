@@ -1,5 +1,4 @@
 #include <radray/profiler.h>
-// Measurement boundaries and case selection: docs/guide/performance.md#sparse-set
 #include <algorithm>
 
 #include <radray/logger.h>

@@ -2,7 +2,6 @@
 
 // Instrumentation entry point for the whole codebase. Business code uses only these macros and never
 // includes the profiler backend directly, so the backend can be swapped or compiled out per configuration.
-// Design and usage notes: docs/architecture/core-facilities.md
 //
 // Contract:
 // - RADRAY_PROFILE_SCOPE()          zone named after the enclosing function.

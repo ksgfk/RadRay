@@ -51,9 +51,9 @@ TEST_F(VulkanBufferMappingTest, HostUploadUsesUncachedHostMemoryWhenCompatible) 
     ASSERT_TRUE(buffer);
     const auto* native = vulkan::CastVkObject(buffer.Get());
     VkMemoryRequirements requirements{};
-    device->_ftb.vkGetBufferMemoryRequirements(device->_device, native->_buffer, &requirements);
+    device->Ftb.vkGetBufferMemoryRequirements(device->Device, native->Buffer, &requirements);
     const VkPhysicalDeviceMemoryProperties* memory{};
-    vmaGetMemoryProperties(device->_vma->_vma, &memory);
+    vmaGetMemoryProperties(device->Vma->Vma, &memory);
     constexpr auto mask = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     for (uint32_t i = 0; i < memory->memoryTypeCount; ++i) {
         if ((requirements.memoryTypeBits & (1u << i)) && (memory->memoryTypes[i].propertyFlags & mask) == VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
@@ -71,9 +71,9 @@ TEST_F(VulkanBufferMappingTest, NativeMapFailureRejectsBothHostMemoryTypesAtCrea
     ASSERT_TRUE(device);
     VmaVulkanFunctions functions{};
     VmaAllocatorCreateInfo create{};
-    create.physicalDevice = device->_physicalDevice;
-    create.device = device->_device;
-    create.instance = device->_instance->_instance;
+    create.physicalDevice = device->PhysicalDevice;
+    create.device = device->Device;
+    create.instance = device->Instance->Instance;
     create.vulkanApiVersion = VK_API_VERSION_1_2;
     create.pVulkanFunctions = &functions;
     create.pAllocationCallbacks = device->GetAllocationCallbacks();
@@ -83,7 +83,7 @@ TEST_F(VulkanBufferMappingTest, NativeMapFailureRejectsBothHostMemoryTypesAtCrea
     };
     VmaAllocator allocator{};
     ASSERT_EQ(vmaCreateAllocator(&create, &allocator), VK_SUCCESS);
-    device->_vma = make_unique<vulkan::VMA>(allocator);
+    device->Vma = make_unique<vulkan::VMA>(allocator);
     EXPECT_FALSE(device->CreateBuffer({.Size = BufferSize, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CopySource,
                                        .Hints = ResourceHint::Dedicated}));
     EXPECT_FALSE(device->CreateBuffer({.Size = BufferSize, .Memory = MemoryType::HostReadBack, .Usage = BufferUse::MapRead | BufferUse::CopyDestination,

@@ -1,7 +1,5 @@
 #pragma once
 
-// 上传页与帧生命周期契约见 docs/architecture/runtime.md。
-
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -67,6 +65,7 @@ private:
         gpu::BufferStates SubmittedState{gpu::BufferState::HostWrite};
     };
     gpu::Device& _device;
+    bool _deviceUploadExhausted{};
     uint64_t _pageSize;
     gpu::BufferUses _usage;
     IdlePagePolicy _idlePagePolicy;

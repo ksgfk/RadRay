@@ -1,7 +1,5 @@
 #pragma once
 
-// 帧循环与所有权契约见 docs/architecture/runtime.md。
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,11 +41,6 @@ public:
     vector<VisibleMeshDrawCommand> VisibleCommands;
     DynamicMeshPassDrawListContext DynamicContext;
     PreparedMeshPassIndirectDraws IndirectDraws;
-
-    // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
-    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
-    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
-    void WaitCompletion() noexcept;
 
 private:
     vector<VisibleMeshDrawCommand> _scratchCommands;
@@ -164,12 +157,7 @@ private:
         explicit CountingResource(std::pmr::memory_resource& upstream) noexcept;
         AllocationCounts Counts{};
 
-        // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
-    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
-    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
-    void WaitCompletion() noexcept;
-
-private:
+    private:
         void* do_allocate(size_t bytes, size_t alignment) override;
         void do_deallocate(void* data, size_t bytes, size_t alignment) override;
         bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;

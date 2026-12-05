@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <limits>
 #include <span>
 #include <utility>
@@ -112,11 +114,8 @@ SurfacePacingStatus PacingStatus(Code code) noexcept {
     return SurfacePacingStatus::Skipped;
 }
 
-bool ShouldUseD3D12Waitable(SurfaceLatencyPacing pacing) noexcept {
-    return pacing != SurfaceLatencyPacing::Disabled;
-}
-
-bool ShouldUseVulkanPresentWait(const SurfaceFrameRequest& request) noexcept {
+template <class Request>
+bool ShouldPace(const Request& request) noexcept {
     if (request.LatencyPacing == SurfaceLatencyPacing::Disabled) return false;
     if (request.LatencyPacing == SurfaceLatencyPacing::Enabled) return true;
     return request.Vsync;
@@ -206,18 +205,17 @@ struct D3D12ChainState {
     gpu::CommandQueue* Queue;
     unique_ptr<gpu::Fence> PresentFence;
     uint64_t LastPresentValue{};
-    bool HasUnfencedPresent{}, HoldsLatencyToken{}, Occluded{};
+    bool HasUnfencedPresent{}, Occluded{};
 
     Code CheckDrawable(gpu::SwapChain& chain) noexcept;
     Code Update(const gpu::SwapChainDescriptor& requested) noexcept;
     Code Resize(const gpu::SwapChainDescriptor& requested) noexcept;
-    Code WaitForFrame(const std::optional<Clock::time_point>& deadline) noexcept;
     gpu::SwapChainPresentResult FinishPresent(gpu::SwapChainPresentResult result) noexcept;
     void Drain() noexcept;
 };
 
 Code D3D12ChainState::CheckDrawable(gpu::SwapChain& chain) noexcept {
-    const auto hwnd = static_cast<HWND>(const_cast<void*>(Native->_desc.Surface.Handle));
+    const auto hwnd = static_cast<HWND>(const_cast<void*>(Native->Desc.Surface.Handle));
     RECT area{};
     if (!IsWindow(hwnd) || !GetClientRect(hwnd, &area)) return Code::SurfaceLost;
     if (IsIconic(hwnd) || area.right <= area.left || area.bottom <= area.top) return Code::NotReady;
@@ -229,7 +227,7 @@ Code D3D12ChainState::CheckDrawable(gpu::SwapChain& chain) noexcept {
 }
 
 Code D3D12ChainState::Update(const gpu::SwapChainDescriptor& requested) noexcept {
-    auto& active = Native->_desc;
+    auto& active = Native->Desc;
     if (active.D3D12->Scaling != requested.D3D12->Scaling ||
         active.D3D12->FrameLatencyWaitable != requested.D3D12->FrameLatencyWaitable ||
         active.Width != requested.Width || active.Height != requested.Height ||
@@ -238,16 +236,16 @@ Code D3D12ChainState::Update(const gpu::SwapChainDescriptor& requested) noexcept
     const bool latencyChanged = active.D3D12->FrameLatencyWaitable &&
                                 active.D3D12->MaxFrameLatency != requested.D3D12->MaxFrameLatency;
     if (latencyChanged) {
-        const auto hr = Native->_swapchain->SetMaximumFrameLatency(requested.D3D12->MaxFrameLatency);
-        if (FAILED(hr)) return gpu::d3d12::GetPresentStatus(*Native->_device, hr);
+        const auto hr = Native->Swapchain->SetMaximumFrameLatency(requested.D3D12->MaxFrameLatency);
+        if (FAILED(hr)) return gpu::d3d12::GetPresentStatus(*Native->Device, hr);
     }
     if (active.HdrMetadata != requested.HdrMetadata) {
         const auto hr = Native->ApplyHdrMetadata(requested.HdrMetadata);
         if (FAILED(hr)) {
-            const auto status = gpu::d3d12::GetPresentStatus(*Native->_device, hr);
+            const auto status = gpu::d3d12::GetPresentStatus(*Native->Device, hr);
             if (latencyChanged && status != Code::DeviceLost) {
-                const auto restored = Native->_swapchain->SetMaximumFrameLatency(active.D3D12->MaxFrameLatency);
-                if (FAILED(restored)) return Native->_device->MarkDeviceLost(restored, "Restore frame latency") ? Code::DeviceLost : Code::Error;
+                const auto restored = Native->Swapchain->SetMaximumFrameLatency(active.D3D12->MaxFrameLatency);
+                if (FAILED(restored)) return Native->Device->MarkDeviceLost(restored, "Restore frame latency") ? Code::DeviceLost : Code::Error;
             }
             return status;
         }
@@ -259,34 +257,34 @@ Code D3D12ChainState::Update(const gpu::SwapChainDescriptor& requested) noexcept
 }
 
 Code D3D12ChainState::Resize(const gpu::SwapChainDescriptor& requested) noexcept {
-    auto& active = Native->_desc;
+    auto& active = Native->Desc;
     if (active.D3D12->Scaling != requested.D3D12->Scaling ||
         active.D3D12->FrameLatencyWaitable != requested.D3D12->FrameLatencyWaitable)
         return Code::OutOfDate;
     // ResizeBuffers 前须释放所有 GetBuffer 引用，并保留建链时的标记。
     DXGI_SWAP_CHAIN_DESC1 info{};
-    auto hr = Native->_swapchain->GetDesc1(&info);
-    if (FAILED(hr)) return gpu::d3d12::GetPresentStatus(*Native->_device, hr);
-    Native->_images.clear();
+    auto hr = Native->Swapchain->GetDesc1(&info);
+    if (FAILED(hr)) return gpu::d3d12::GetPresentStatus(*Native->Device, hr);
+    Native->Images.clear();
     const auto resize = [&](const gpu::SwapChainDescriptor& desc) {
         const auto nativeFormat = gpu::d3d12::GetSwapChainBufferFormat(desc.Format);
-        return Native->_swapchain->ResizeBuffers(desc.BackBufferCount, desc.Width, desc.Height, nativeFormat, info.Flags);
+        return Native->Swapchain->ResizeBuffers(desc.BackBufferCount, desc.Width, desc.Height, nativeFormat, info.Flags);
     };
     hr = resize(requested);
     const bool resized = SUCCEEDED(hr);
     if (resized) hr = Native->CreateImages(requested, active.HdrMetadata.has_value());
     const bool configured = SUCCEEDED(hr);
     if (configured && active.D3D12->FrameLatencyWaitable && active.D3D12->MaxFrameLatency != requested.D3D12->MaxFrameLatency)
-        hr = Native->_swapchain->SetMaximumFrameLatency(requested.D3D12->MaxFrameLatency);
+        hr = Native->Swapchain->SetMaximumFrameLatency(requested.D3D12->MaxFrameLatency);
     if (FAILED(hr)) {
-        const auto status = gpu::d3d12::GetPresentStatus(*Native->_device, hr);
+        const auto status = gpu::d3d12::GetPresentStatus(*Native->Device, hr);
         if (status == Code::DeviceLost) return status;
         // 缓冲格式调整成功后，输出仍可能拒绝新的色彩空间。
         // 返回失败前恢复原缓冲、色彩空间和静态元数据。
-        Native->_images.clear();
+        Native->Images.clear();
         auto restored = resized ? resize(active) : S_OK;
         if (SUCCEEDED(restored)) restored = Native->CreateImages(active, configured && requested.HdrMetadata.has_value());
-        if (FAILED(restored)) return Native->_device->MarkDeviceLost(restored, "Restore swap chain") ? Code::DeviceLost : Code::Error;
+        if (FAILED(restored)) return Native->Device->MarkDeviceLost(restored, "Restore swap chain") ? Code::DeviceLost : Code::Error;
         return status;
     }
     active.Width = requested.Width;
@@ -297,20 +295,6 @@ Code D3D12ChainState::Resize(const gpu::SwapChainDescriptor& requested) noexcept
     active.D3D12->MaxFrameLatency = requested.D3D12->MaxFrameLatency;
     active.Vsync = requested.Vsync;
     return Code::Ok;
-}
-
-Code D3D12ChainState::WaitForFrame(const std::optional<Clock::time_point>& deadline) noexcept {
-    // 首帧也须等待。取消取帧时，本链保留已取得的准入。
-    if (HoldsLatencyToken || !Native->_frameLatencyEvent) return Code::Ok;
-    DWORD timeoutMs = 0;
-    if (deadline) {
-        const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now());
-        timeoutMs = static_cast<DWORD>(std::clamp<int64_t>(timeout.count(), 0, INFINITE - 1));
-    }
-    const auto result = WaitForSingleObjectEx(Native->_frameLatencyEvent, timeoutMs, FALSE);
-    HoldsLatencyToken = result == WAIT_OBJECT_0;
-    if (HoldsLatencyToken) return Code::Ok;
-    return result == WAIT_TIMEOUT ? Code::NotReady : Code::Error;
 }
 
 // MODE_CHANGED 已消耗本次准入，WAS_STILL_DRAWING 可沿用准入重试。
@@ -325,21 +309,20 @@ gpu::SwapChainPresentResult D3D12ChainState::FinishPresent(gpu::SwapChainPresent
     // Direct 队列严格按提交序执行；不在稳态每帧额外 Submit Signal，延迟至 Drain() 时按需排空队尾。
     if (result.Status != Code::DeviceLost) HasUnfencedPresent = true;
     Occluded = result.NativeStatusCode == DXGI_STATUS_OCCLUDED;
-    if (ConsumesAdmission(result)) HoldsLatencyToken = false;
     return result;
 }
 
 void D3D12ChainState::Drain() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Drain");
     if (!HasUnfencedPresent) return;
-    if (!Native->_device->IsDeviceLost()) {
+    if (!Native->Device->IsDeviceLost()) {
         if (LastPresentValue == std::numeric_limits<uint64_t>::max() - 1) RADRAY_ABORT("DXGI presentation fence exhausted");
         const gpu::FenceSignalDescriptor signal{PresentFence.get(), LastPresentValue + 1};
         if (Queue->Submit({.SignalFences = {&signal, 1}})) {
             ++LastPresentValue;
-            if (!Native->_device->IsDeviceLost() && PresentFence->GetCompletedValue() < LastPresentValue)
+            if (!Native->Device->IsDeviceLost() && PresentFence->GetCompletedValue() < LastPresentValue)
                 PresentFence->Wait(LastPresentValue);
-        } else if (!Native->_device->IsDeviceLost()) {
+        } else if (!Native->Device->IsDeviceLost()) {
             RADRAY_ABORT("Failed to fence DXGI presentation");
         }
     }
@@ -361,13 +344,11 @@ struct VulkanChainState {
     vector<VulkanReleaseSemaphore> ReleaseSemaphores;
     SmallRing<VkFence> PendingFences;
     vector<VkFence> FreeFences;
-    SmallRing<uint64_t> SuccessfulIds;
     uint64_t LastId{};
     bool UsePresentWait{};
     bool HadQueuedPresent{};
 
     Code Update(const gpu::SwapChainDescriptor& requested, bool usePresentWait, bool deferExtent) noexcept;
-    Code WaitForFrame(uint32_t maxLatency, const std::optional<Clock::time_point>& deadline) noexcept;
     VkResult AcquirePresentFence(VkFence& fence) noexcept;
     bool CreateReleaseSemaphores(gpu::Device& device) noexcept;
     gpu::SwapChainPresentResult Present(uint32_t index) noexcept;
@@ -380,51 +361,36 @@ Code VulkanChainState::Update(const gpu::SwapChainDescriptor& requested, bool us
     gpu::vulkan::SwapChainConfigVulkan config{};
     gpu::vulkan::SwapChainImageCountRangeVulkan counts{};
     auto vr = Native->Resolve(requested, config, mode, counts, nullptr);
-    Native->_device->MarkDeviceLost(vr, "Query presentation configuration");
+    Native->Device->MarkDeviceLost(vr, "Query presentation configuration");
     if (vr != VK_SUCCESS) return gpu::vulkan::GetPresentStatus(vr);
     if (deferExtent) {
-        config.Width = Native->_config.Width;
-        config.Height = Native->_config.Height;
+        config.Width = Native->Config.Width;
+        config.Height = Native->Config.Height;
     }
-    if (Native->_minImageCount < counts.Min || Native->_minImageCount > counts.Max ||
-        (requested.BackBufferCount != Native->_desc.BackBufferCount && counts.Min != Native->_minImageCount) ||
-        config != Native->_config || std::ranges::find(Native->_modes, mode) == Native->_modes.end())
+    if (Native->MinImageCount < counts.Min || Native->MinImageCount > counts.Max ||
+        (requested.BackBufferCount != Native->Desc.BackBufferCount && counts.Min != Native->MinImageCount) ||
+        config != Native->Config || std::ranges::find(Native->Modes, mode) == Native->Modes.end())
         return Code::OutOfDate;
-    if (Native->_device->_hdrMetadata && requested.HdrMetadata != Native->_desc.HdrMetadata) {
+    if (Native->Device->HdrMetadata && requested.HdrMetadata != Native->Desc.HdrMetadata) {
         // 元数据在本链上持续生效，恢复到未指定状态需要换链。
         if (!requested.HdrMetadata) return Code::OutOfDate;
         Native->ApplyHdrMetadata(*requested.HdrMetadata);
     }
-    Native->_desc.HdrMetadata = requested.HdrMetadata;
-    Native->_desc.BackBufferCount = requested.BackBufferCount;
-    if (Native->_desc.Vsync != requested.Vsync || UsePresentWait != usePresentWait) SuccessfulIds.Clear();
+    Native->Desc.HdrMetadata = requested.HdrMetadata;
+    Native->Desc.BackBufferCount = requested.BackBufferCount;
     UsePresentWait = usePresentWait;
-    Native->_mode = mode;
-    Native->_desc.Vsync = requested.Vsync;
-    Native->_desc.Vulkan = requested.Vulkan;
+    Native->Mode = mode;
+    Native->Desc.Vsync = requested.Vsync;
+    Native->Desc.Vulkan = requested.Vulkan;
     return Code::Ok;
 }
 
-Code VulkanChainState::WaitForFrame(uint32_t maxLatency, const std::optional<Clock::time_point>& deadline) noexcept {
-    if (!UsePresentWait || SuccessfulIds.Size() < maxLatency) return Code::Ok;
-    auto& device = *Native->_device;
-    const size_t targetIndex = SuccessfulIds.Size() - maxLatency;
-    const uint64_t targetId = SuccessfulIds[targetIndex];
-    const uint64_t timeoutNs = RemainingTimeoutNs(deadline);
-    VkPresentWait2InfoKHR wait{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, targetId, timeoutNs};
-    auto vr = Native->_config.Wait2 ? device._ftb.vkWaitForPresent2KHR(device._device, Native->_chain, &wait)
-                                    : device._ftb.vkWaitForPresentKHR(device._device, Native->_chain, targetId, wait.timeout);
-    device.MarkDeviceLost(vr, "WaitForPresent");
-    if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) SuccessfulIds.PopFrontN(targetIndex + 1);
-    return gpu::vulkan::GetPresentStatus(vr);
-}
-
 VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
-    auto& device = *Native->_device;
+    auto& device = *Native->Device;
     fence = VK_NULL_HANDLE;
     if (!FreeFences.empty()) {
         const auto candidate = FreeFences.back();
-        const auto vr = device._ftb.vkResetFences(device._device, 1, &candidate);
+        const auto vr = device.Ftb.vkResetFences(device.Device, 1, &candidate);
         if (vr == VK_SUCCESS) {
             FreeFences.pop_back();
             fence = candidate;
@@ -433,14 +399,14 @@ VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
     }
     while (!PendingFences.Empty()) {
         const auto candidate = PendingFences.Front();
-        const auto vr = device._ftb.vkGetFenceStatus(device._device, candidate);
+        const auto vr = device.Ftb.vkGetFenceStatus(device.Device, candidate);
         if (vr == VK_NOT_READY) break;
         if (vr != VK_SUCCESS) return vr;
         PendingFences.PopFront();
         if (fence == VK_NULL_HANDLE) {
-            const auto reset = device._ftb.vkResetFences(device._device, 1, &candidate);
+            const auto reset = device.Ftb.vkResetFences(device.Device, 1, &candidate);
             if (reset != VK_SUCCESS) {
-                device.DestroyNative(candidate, device._ftb.vkDestroyFence);
+                device.DestroyNative(candidate, device.Ftb.vkDestroyFence);
                 return reset;
             }
             fence = candidate;
@@ -449,12 +415,12 @@ VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
         } else if (FreeFences.size() < kMaxCachedPresentFences) {
             FreeFences.push_back(candidate);
         } else {
-            device.DestroyNative(candidate, device._ftb.vkDestroyFence);
+            device.DestroyNative(candidate, device.Ftb.vkDestroyFence);
         }
     }
     if (fence != VK_NULL_HANDLE) return VK_SUCCESS;
     const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-    return device._ftb.vkCreateFence(device._device, &info, device.GetAllocationCallbacks(), &fence);
+    return device.Ftb.vkCreateFence(device.Device, &info, device.GetAllocationCallbacks(), &fence);
 }
 
 bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
@@ -466,7 +432,7 @@ bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
         auto* semaphore = static_cast<gpu::VulkanBinarySemaphore*>(gpu::detail::UnwrapValidationObject(owner.Get()).Get());
         if (!semaphore) return false;
         auto native = gpu::vulkan::VulkanBinarySemaphoreVulkan::From(*semaphore);
-        if (!native || !native->IsValid() || native->Native->_device != Native->_device) return false;
+        if (!native || !native->IsValid() || native->Native->Device != Native->Device) return false;
         // 借用原生包装对象。Owner 覆盖整代，Present 时仍检查底层信号量是否有效。
         ReleaseSemaphores.push_back({owner.Release(), native.Get()});
     }
@@ -474,14 +440,14 @@ bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
 }
 
 gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index) noexcept {
-    auto& device = *Native->_device;
+    auto& device = *Native->Device;
     uint64_t presentId{};
-    if (UsePresentWait && (Native->_config.Wait2 || device._presentWait)) {
+    if (UsePresentWait && (Native->Config.Wait2 || device.PresentWait)) {
         if (LastId == std::numeric_limits<uint64_t>::max()) RADRAY_ABORT("Vulkan present IDs exhausted");
         presentId = ++LastId;
     }
     VkFence fence{};
-    if (device._swapChainMaintenance) {
+    if (device.SwapChainMaintenance) {
         const auto vr = AcquirePresentFence(fence);
         if (vr != VK_SUCCESS) {
             device.MarkDeviceLost(vr, "AcquirePresentFence");
@@ -494,41 +460,39 @@ gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index) noexcept {
     if (success || result.Status == Code::OutOfDate || result.Status == Code::SurfaceLost) {
         HadQueuedPresent = true;
         if (fence) PendingFences.PushBack(fence);
-        if (success && presentId) SuccessfulIds.PushBack(presentId);
     } else if (fence) {
-        device.DestroyNative(fence, device._ftb.vkDestroyFence);
+        device.DestroyNative(fence, device.Ftb.vkDestroyFence);
     }
     return result;
 }
 
 bool VulkanChainState::NeedsSuccessorProof() const noexcept {
-    return !Native->_device->_swapChainMaintenance && HadQueuedPresent;
+    return !Native->Device->SwapChainMaintenance && HadQueuedPresent;
 }
 
 void VulkanChainState::Drain() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Drain");
-    auto& device = *Native->_device;
+    auto& device = *Native->Device;
     VkResult vr = VK_SUCCESS;
     if (!device.IsDeviceLost() && HadQueuedPresent) {
         // 呈现围栏证明实现已释放引用，呈现 ID 仅用于节流。
         if (!PendingFences.Empty()) {
             PendingFences.ForEachSpan([&](std::span<const VkFence> span) noexcept {
                 if (vr != VK_SUCCESS || span.empty()) return;
-                vr = device._ftb.vkWaitForFences(device._device, static_cast<uint32_t>(span.size()), span.data(), VK_TRUE, std::numeric_limits<uint64_t>::max());
+                vr = device.Ftb.vkWaitForFences(device.Device, static_cast<uint32_t>(span.size()), span.data(), VK_TRUE, std::numeric_limits<uint64_t>::max());
             });
         } else {
-            vr = device.WaitPresentationIdle(*gpu::vulkan::CastVkObject(Native->_desc.PresentQueue));
+            vr = device.WaitPresentationIdle(*gpu::vulkan::CastVkObject(Native->Desc.PresentQueue));
         }
         if (vr != VK_SUCCESS && !device.MarkDeviceLost(vr, "Retire swapchain")) RADRAY_ABORT("Failed to retire Vulkan presentation: {}", vr);
     }
     if (device.IsDeviceLost()) device.EnsureLostDeviceDrained();
     PendingFences.ForEachSpan([&](std::span<const VkFence> span) noexcept {
-        for (auto fence : span) device.DestroyNative(fence, device._ftb.vkDestroyFence);
+        for (auto fence : span) device.DestroyNative(fence, device.Ftb.vkDestroyFence);
     });
     PendingFences.Clear();
-    for (auto fence : FreeFences) device.DestroyNative(fence, device._ftb.vkDestroyFence);
+    for (auto fence : FreeFences) device.DestroyNative(fence, device.Ftb.vkDestroyFence);
     FreeFences.clear();
-    SuccessfulIds.Clear();
     HadQueuedPresent = false;
 }
 
@@ -548,11 +512,11 @@ struct Generation {
     std::pair<uint32_t, uint32_t> GetExtent() const noexcept {
 #ifdef RADRAY_ENABLE_D3D12
         if (const auto* dx = std::get_if<D3D12ChainState>(&Native))
-            return {dx->Native->_desc.Width, dx->Native->_desc.Height};
+            return {dx->Native->Desc.Width, dx->Native->Desc.Height};
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
         if (const auto* vk = std::get_if<VulkanChainState>(&Native))
-            return {vk->Native->_desc.Width, vk->Native->_desc.Height};
+            return {vk->Native->Desc.Width, vk->Native->Desc.Height};
 #endif
         return {0, 0};
     }
@@ -574,6 +538,112 @@ struct DefaultBackBufferView {
 };
 
 }  // namespace
+
+struct SurfacePacer::SharedState {
+    std::mutex Mutex;
+    std::condition_variable Changed;
+    uint64_t GenerationId{};
+    bool Closed{}, InFrame{}, Waiting{}, TokenHeld{};
+#ifdef RADRAY_ENABLE_D3D12
+    struct Win32EventLease {
+        HANDLE Event{};
+        ~Win32EventLease() noexcept {
+            if (Event) CloseHandle(Event);
+        }
+    };
+    shared_ptr<Win32EventLease> Event;
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<gpu::vulkan::SwapChainVulkan*> Chain{nullptr};
+    SmallRing<uint64_t> SuccessfulIds;
+    bool ActiveVkWaiter{};
+#endif
+
+    // Detach before passing oldSwapchain to Vulkan, which retires it even on failure.
+    void Detach(bool close = false) noexcept {
+        std::unique_lock lock(Mutex);
+        ++GenerationId;
+        Closed |= close;
+        InFrame = Waiting = TokenHeld = false;
+#ifdef RADRAY_ENABLE_D3D12
+        Event.reset();
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+        Chain = nullptr;
+        SuccessfulIds.Clear();
+        Changed.wait(lock, [&] { return !ActiveVkWaiter; });
+#endif
+        Changed.notify_all();
+    }
+
+    Code Wait(uint32_t latency, const std::optional<Clock::time_point>& deadline) noexcept {
+        std::unique_lock lock(Mutex);
+        const auto generation = GenerationId;
+        const auto ready = [&] { return generation != GenerationId || (!Waiting && !InFrame); };
+        if (!ready() && (!deadline || !Changed.wait_until(lock, *deadline, ready))) return Code::NotReady;
+        if (Closed || generation != GenerationId) return Code::NotReady;
+#ifdef RADRAY_ENABLE_D3D12
+        if (Event && !TokenHeld) {
+            const auto lease = Event;
+            Waiting = true;
+            lock.unlock();
+            const auto ms = deadline ? std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now()).count() : 0;
+            const auto result = WaitForSingleObjectEx(lease->Event, static_cast<DWORD>(std::clamp<int64_t>(ms, 0, INFINITE - 1)), FALSE);
+            lock.lock();
+            if (generation != GenerationId) return Code::NotReady;
+            Waiting = false;
+            TokenHeld = result == WAIT_OBJECT_0;
+            Changed.notify_all();
+            return TokenHeld ? Code::Ok : result == WAIT_TIMEOUT ? Code::NotReady
+                                                                 : Code::Error;
+        }
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Chain && SuccessfulIds.Size() >= latency) {
+            const auto id = SuccessfulIds[SuccessfulIds.Size() - latency];
+            auto& device = *Chain->Device;
+            const auto native = Chain->Chain;
+            const bool wait2 = Chain->Config.Wait2;
+            Waiting = ActiveVkWaiter = true;
+            lock.unlock();
+            VkPresentWait2InfoKHR wait{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, id, RemainingTimeoutNs(deadline)};
+            const auto vr = wait2 ? device.Ftb.vkWaitForPresent2KHR(device.Device, native, &wait)
+                                  : device.Ftb.vkWaitForPresentKHR(device.Device, native, id, wait.timeout);
+            device.MarkDeviceLost(vr, "WaitForPresent");
+            lock.lock();
+            ActiveVkWaiter = Waiting = false;
+            Changed.notify_all();
+            if (generation != GenerationId) return Code::NotReady;
+            if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR)
+                while (!SuccessfulIds.Empty() && SuccessfulIds.Front() <= id) SuccessfulIds.PopFront();
+            return gpu::vulkan::GetPresentStatus(vr);
+        }
+#endif
+        return Code::Ok;
+    }
+
+    void EndFrame() noexcept {
+        std::lock_guard lock(Mutex);
+        InFrame = false;
+        Changed.notify_all();
+    }
+};
+
+SurfacePacer::SurfacePacer(shared_ptr<SharedState> state) noexcept : _state(std::move(state)) {}
+SurfacePacer::~SurfacePacer() noexcept = default;
+SurfacePacer::SurfacePacer(const SurfacePacer&) noexcept = default;
+SurfacePacer& SurfacePacer::operator=(const SurfacePacer&) noexcept = default;
+SurfacePacer::SurfacePacer(SurfacePacer&&) noexcept = default;
+SurfacePacer& SurfacePacer::operator=(SurfacePacer&&) noexcept = default;
+SurfacePacer::operator bool() const noexcept { return static_cast<bool>(_state); }
+
+SurfacePacingStatus SurfacePacer::Wait(const SurfacePacingRequest& request) const noexcept {
+    if (!_state) return SurfacePacingStatus::Skipped;
+    if (!request.MaxFrameLatency || !EnumContains(request.LatencyPacing)) return SurfacePacingStatus::Unsupported;
+    if (!ShouldPace(request)) return SurfacePacingStatus::Ready;
+    const auto status = _state->Wait(request.MaxFrameLatency, request.WaitTimeoutMs ? std::optional{FrameWaitDeadline(request.WaitTimeoutMs)} : std::nullopt);
+    return status == Code::Ok || status == Code::Suboptimal ? SurfacePacingStatus::Ready : PacingStatus(status);
+}
 
 class SurfacePresenter::State {
 public:
@@ -597,6 +667,7 @@ public:
     bool Submitted{};
     RDGBackBufferImportDescriptor Import{};
 
+    shared_ptr<SurfacePacer::SharedState> Pacing{make_shared<SurfacePacer::SharedState>()};
     Generation Active;
     vector<Generation> Retired;
     vector<uint8_t> PresentedImages;
@@ -635,7 +706,7 @@ public:
         else
             desc.D3D12 = gpu::D3D12SwapChainDescriptor{
                 .AllowTearing = true,
-                .FrameLatencyWaitable = ShouldUseD3D12Waitable(request.LatencyPacing),
+                .FrameLatencyWaitable = ShouldPace(request),
                 .MaxFrameLatency = request.MaxFrameLatency,
                 .Scaling = request.Scaling,
             };
@@ -659,17 +730,19 @@ public:
 
     Code Configure(const SurfaceFrameRequest& request, bool force) noexcept {
         auto desired = request;
-        const bool settling = Active.Chain && !force && !ResizeRequired && StableFrames < request.ResizeSettleFrames &&
+        const bool settling = Active.Chain && !force && !ResizeRequired && StableFrames < (request.ResizeSettleFrames ? request.ResizeSettleFrames : Vulkan ? 3u
+                                                                                                                                                            : 1u) &&
                               request.Scaling != gpu::SwapChainScaling::OneToOne && (request.Width != Applied.Width || request.Height != Applied.Height);
         if (settling) {
             desired.Width = Applied.Width;
             desired.Height = Applied.Height;
         }
+        if (!Vulkan) Applied.AllowTearing = desired.AllowTearing;
         const bool sameConfig = Active.Chain && SameConfiguration(desired, Applied);
         if (sameConfig && !force && !ResizeRequired && (settling || !Suboptimal || SuboptimalAcknowledged)) return Code::Ok;
         RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Configure");
         const bool checkingSuboptimal = sameConfig && !force && !ResizeRequired && !settling && Suboptimal;
-        const bool usePresentWait = ShouldUseVulkanPresentWait(desired);
+        const bool usePresentWait = ShouldPace(desired);
         const auto desc = Describe(desired);
         Code status = Code::OutOfDate;
         bool replaced = false;
@@ -678,7 +751,14 @@ public:
             if (auto* dx = std::get_if<D3D12ChainState>(&Active.Native)) status = dx->Update(desc);
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
-            if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) status = vk->Update(desc, usePresentWait, settling);
+            if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) {
+                const bool reset = vk->UsePresentWait != usePresentWait || Applied.Vsync != desired.Vsync;
+                status = vk->Update(desc, usePresentWait, settling);
+                if (status == Code::Ok && reset) {
+                    std::lock_guard lock(Pacing->Mutex);
+                    Pacing->SuccessfulIds.Clear();
+                }
+            }
 #endif
         }
         if (status == Code::OutOfDate) {
@@ -827,6 +907,7 @@ Code SurfacePresenter::State::Replace(gpu::SwapChainDescriptor desc, [[maybe_unu
         }
     }
 #endif
+    Pacing->Detach();
     if (Vulkan && !surfaceLost)
         desc.Vulkan->OldSwapChain = Active.Chain.get();
     else
@@ -845,6 +926,15 @@ Code SurfacePresenter::State::Replace(gpu::SwapChainDescriptor desc, [[maybe_unu
         auto* dx = dynamic_cast<gpu::d3d12::SwapChainD3D12*>(native.Get());
         auto fence = Device.GetDevice().CreateFence();
         if (dx && fence) {
+            if (dx->FrameLatencyEvent) {
+                auto lease = make_shared<SurfacePacer::SharedState::Win32EventLease>();
+                if (!DuplicateHandle(GetCurrentProcess(), dx->FrameLatencyEvent, GetCurrentProcess(), &lease->Event, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                    RetireChain(false);
+                    return Code::Error;
+                }
+                std::lock_guard lock(Pacing->Mutex);
+                Pacing->Event = std::move(lease);
+            }
             Active.Native.emplace<D3D12ChainState>(dx, &Device.GetQueue(), fence.Release());
             DefaultViews.assign(Active.Chain->GetBackBufferCount(), {});
             return Code::Ok;
@@ -859,6 +949,8 @@ Code SurfacePresenter::State::Replace(gpu::SwapChainDescriptor desc, [[maybe_unu
             state.UsePresentWait = usePresentWait;
             if (state.CreateReleaseSemaphores(Device.GetDevice())) {
                 const auto count = Active.Chain->GetBackBufferCount();
+                std::lock_guard lock(Pacing->Mutex);
+                Pacing->Chain = vk;
                 PresentedImages.assign(count, 0);
                 DefaultViews.assign(count, {});
                 return Code::Ok;
@@ -910,7 +1002,12 @@ gpu::SwapChainPresentResult SurfacePresenter::State::Present() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Present");
 #ifdef RADRAY_ENABLE_VULKAN
     if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) {
+        const auto previous = vk->LastId;
         const auto result = vk->Present(ImageIndex);
+        if (previous != vk->LastId && (result.Status == Code::Ok || result.Status == Code::Suboptimal)) {
+            std::lock_guard lock(Pacing->Mutex);
+            Pacing->SuccessfulIds.PushBack(vk->LastId);
+        }
         if (result.Status == Code::Ok || result.Status == Code::Suboptimal) PresentedImages[ImageIndex] = 1;
         return result;
     }
@@ -918,7 +1015,12 @@ gpu::SwapChainPresentResult SurfacePresenter::State::Present() noexcept {
 #ifdef RADRAY_ENABLE_D3D12
     if (auto* dx = std::get_if<D3D12ChainState>(&Active.Native)) {
         // 取帧时已经等待准入。DO_NOT_WAIT 会在队列繁忙时拒绝已渲染的帧。
-        return dx->FinishPresent(Active.Chain->Present({.D3D12 = gpu::D3D12PresentOptions{.AllowTearing = !Applied.Vsync && Applied.AllowTearing}}));
+        const auto result = dx->FinishPresent(Active.Chain->Present({.D3D12 = gpu::D3D12PresentOptions{.AllowTearing = !Applied.Vsync && Applied.AllowTearing}}));
+        if (ConsumesAdmission(result)) {
+            std::lock_guard lock(Pacing->Mutex);
+            Pacing->TokenHeld = false;
+        }
+        return result;
     }
 #endif
     return {.Status = Code::Unsupported};
@@ -992,6 +1094,8 @@ Nullable<unique_ptr<SurfacePresenter>> SurfacePresenter::Create(DeviceContext& d
     return unique_ptr<SurfacePresenter>{new SurfacePresenter{make_unique<State>(device, scheduler, surface)}};
 }
 
+SurfacePacer SurfacePresenter::GetPacer() const noexcept { return _state ? SurfacePacer{_state->Pacing} : SurfacePacer{}; }
+
 SurfacePacingStatus SurfacePresenter::WaitForPacing(const SurfaceFrameRequest& request) noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.WaitForPacing");
     if (!_state) return SurfacePacingStatus::Skipped;
@@ -1005,16 +1109,9 @@ SurfacePacingStatus SurfacePresenter::WaitForPacing(const SurfaceFrameRequest& r
 #ifdef RADRAY_ENABLE_D3D12
     if (auto* dx = std::get_if<D3D12ChainState>(&state.Active.Native)) {
         if (!state.SurfaceLost) status = dx->CheckDrawable(*state.Active.Chain);
-        if (status == Code::Ok && ShouldUseD3D12Waitable(request.LatencyPacing))
-            status = dx->WaitForFrame(deadline);
     }
 #endif
-#ifdef RADRAY_ENABLE_VULKAN
-    if (auto* vk = std::get_if<VulkanChainState>(&state.Active.Native)) {
-        if (ShouldUseVulkanPresentWait(request))
-            status = vk->WaitForFrame(request.MaxFrameLatency, deadline);
-    }
-#endif
+    if (status == Code::Ok && ShouldPace(request)) status = state.Pacing->Wait(request.MaxFrameLatency, deadline);
     if (status == Code::Suboptimal) {
         state.FrameSuboptimal = true;
         state.Observe(status);
@@ -1031,12 +1128,6 @@ SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& r
     if (state.Device.GetDevice().IsDeviceLost()) return {.Status = SurfaceAcquireStatus::DeviceLost};
     if (state.Token || !request.Width || !request.Height) return {};
     if (!ValidateRequest(request, state.Vulkan)) return {.Status = SurfaceAcquireStatus::Unsupported};
-    if (state.PendingWidth != request.Width || state.PendingHeight != request.Height) {
-        state.PendingWidth = request.Width;
-        state.PendingHeight = request.Height;
-        state.StableFrames = 0;
-    }
-    if (state.StableFrames < std::numeric_limits<uint32_t>::max()) ++state.StableFrames;
     std::optional<Clock::time_point> deadline;
     const auto ensureDeadline = [&]() noexcept -> const std::optional<Clock::time_point>& {
         if (request.WaitTimeoutMs && !deadline) deadline = FrameWaitDeadline(request.WaitTimeoutMs);
@@ -1048,24 +1139,18 @@ SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& r
         if (auto* dx = std::get_if<D3D12ChainState>(&state.Active.Native); dx && !state.SurfaceLost)
             status = dx->CheckDrawable(*state.Active.Chain);
 #endif
+        if (status == Code::Ok && attempt == 0) {
+            if (state.PendingWidth != request.Width || state.PendingHeight != request.Height) {
+                state.PendingWidth = request.Width;
+                state.PendingHeight = request.Height;
+                state.StableFrames = 0;
+            }
+            if (state.StableFrames < std::numeric_limits<uint32_t>::max()) ++state.StableFrames;
+        }
         if (status == Code::Ok) status = state.Configure(request, request.ForceRecreate || state.MustReplace);
-        if (status == Code::Ok) {
-#ifdef RADRAY_ENABLE_D3D12
-            if (auto* dx = std::get_if<D3D12ChainState>(&state.Active.Native)) {
-                if (!dx->HoldsLatencyToken && dx->Native->_frameLatencyEvent) {
-                    RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.WaitForPacing");
-                    status = dx->WaitForFrame(ensureDeadline());
-                }
-            }
-#endif
-#ifdef RADRAY_ENABLE_VULKAN
-            if (auto* vk = std::get_if<VulkanChainState>(&state.Active.Native)) {
-                if (vk->UsePresentWait && vk->SuccessfulIds.Size() >= request.MaxFrameLatency) {
-                    RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.WaitForPacing");
-                    status = vk->WaitForFrame(request.MaxFrameLatency, ensureDeadline());
-                }
-            }
-#endif
+        if (status == Code::Ok && ShouldPace(request)) {
+            RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.WaitForPacing");
+            status = state.Pacing->Wait(request.MaxFrameLatency, ensureDeadline());
         }
         if (status == Code::Suboptimal) {
             state.FrameSuboptimal = true;
@@ -1079,6 +1164,8 @@ SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& r
             if (status == Code::Ok || status == Code::Suboptimal) {
                 if (status == Code::Suboptimal) state.FrameSuboptimal = true;
                 state.Observe(status);
+                std::lock_guard lock(state.Pacing->Mutex);
+                state.Pacing->InFrame = true;
                 return {.Status = SurfaceAcquireStatus::Acquired, .Frame = SurfaceFrame{*this}};
             }
         }
@@ -1105,6 +1192,7 @@ SurfacePresentStatus SurfacePresenter::Present(SurfaceFrame&& frame) noexcept {
     state.Observe(result.Status);
     if (state.Vulkan && (result.Status == Code::Error || result.Status == Code::InvalidArgument)) state.Cancel();
     state.Token = nullptr;
+    _state->Pacing->EndFrame();
     frame._owner = nullptr;
     if (result.Status == Code::DeviceLost || state.Device.GetDevice().IsDeviceLost()) return SurfacePresentStatus::DeviceLost;
     return result.Status == Code::Ok || result.Status == Code::Suboptimal ? SurfacePresentStatus::Presented : SurfacePresentStatus::Skipped;
@@ -1115,6 +1203,7 @@ void SurfacePresenter::AbortFrame(SurfaceFrame&& frame) noexcept {
     _state->Cancel();
     _state->FrameSuboptimal = false;
     _state->Token = nullptr;
+    _state->Pacing->EndFrame();
     frame._owner = nullptr;
 }
 
@@ -1136,6 +1225,7 @@ std::optional<gpu::DisplayDescriptor> SurfacePresenter::GetDisplayDesc() const n
 void SurfacePresenter::Shutdown() noexcept {
     if (!_state) return;
     if (_state->Token) AbortFrame(std::move(*_state->Token));
+    _state->Pacing->Detach(true);
     _state->DrainRendering();
     _state->RetireChain(false);
     _state.reset();

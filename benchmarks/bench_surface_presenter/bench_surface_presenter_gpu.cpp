@@ -133,10 +133,10 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
     VolkDeviceTable savedFtb{};
     if (cfg.Backend == gpu::GpuBackend::Vulkan && cfg.InjectSuboptimal) {
         nativeVk = dynamic_cast<gpu::vulkan::DeviceVulkan*>(gpu::detail::UnwrapValidationObject(&ctx->GetDevice()).Get());
-        if (nativeVk) savedFtb = nativeVk->_ftb;
+        if (nativeVk) savedFtb = nativeVk->Ftb;
     }
     auto restoreVk = MakeScopeGuard([&]() noexcept {
-        if (nativeVk) nativeVk->_ftb = savedFtb;
+        if (nativeVk) nativeVk->Ftb = savedFtb;
     });
 #endif
 
@@ -161,7 +161,7 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
         }
 #ifdef RADRAY_ENABLE_VULKAN
         if (i == 4 && nativeVk && cfg.InjectSuboptimal) {
-            nativeVk->_ftb.vkAcquireNextImageKHR = +[](VkDevice d, VkSwapchainKHR c, uint64_t t, VkSemaphore s, VkFence f, uint32_t* idx) {
+            nativeVk->Ftb.vkAcquireNextImageKHR = +[](VkDevice d, VkSwapchainKHR c, uint64_t t, VkSemaphore s, VkFence f, uint32_t* idx) {
                 const auto orig = reinterpret_cast<PFN_vkAcquireNextImageKHR>(vkGetDeviceProcAddr(d, "vkAcquireNextImageKHR"));
                 const auto vr = orig(d, c, t, s, f, idx);
                 return vr == VK_SUCCESS ? VK_SUBOPTIMAL_KHR : vr;

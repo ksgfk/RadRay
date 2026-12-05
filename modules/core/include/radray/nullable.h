@@ -77,7 +77,11 @@ public:
 
     constexpr decltype(auto) operator*() const noexcept { return *Get(); }
 
-public:
+private:
+    template <class U>
+    requires std::is_convertible_v<decltype(std::declval<U>() != nullptr), bool> && std::is_constructible_v<U, std::nullptr_t>
+    friend class Nullable;
+
     T _value;
 };
 
@@ -123,7 +127,11 @@ public:
 
     constexpr decltype(auto) operator*() const noexcept { return *Get(); }
 
-public:
+private:
+    template <class U>
+    requires std::is_convertible_v<decltype(std::declval<U>() != nullptr), bool> && std::is_constructible_v<U, std::nullptr_t>
+    friend class Nullable;
+
     std::unique_ptr<T, TDeleter> _value;
 };
 
@@ -177,38 +185,42 @@ public:
 
     constexpr decltype(auto) operator*() const noexcept { return *Get(); }
 
-public:
+private:
+    template <class U>
+    requires std::is_convertible_v<decltype(std::declval<U>() != nullptr), bool> && std::is_constructible_v<U, std::nullptr_t>
+    friend class Nullable;
+
     std::shared_ptr<T> _value;
 };
 
 template <class T, class U>
 constexpr bool operator==(const Nullable<T>& lhs, const Nullable<U>& rhs) noexcept {
-    return lhs._value == rhs._value;
+    return lhs.Get() == rhs.Get();
 }
 
 template <class T, class U>
 constexpr bool operator!=(const Nullable<T>& lhs, const Nullable<U>& rhs) noexcept {
-    return lhs._value != rhs._value;
+    return lhs.Get() != rhs.Get();
 }
 
 template <class T>
 constexpr bool operator==(const Nullable<T>& lhs, std::nullptr_t) noexcept {
-    return lhs._value == nullptr;
+    return !lhs.HasValue();
 }
 
 template <class T>
 constexpr bool operator!=(const Nullable<T>& lhs, std::nullptr_t) noexcept {
-    return lhs._value != nullptr;
+    return lhs.HasValue();
 }
 
 template <class T>
 constexpr bool operator==(std::nullptr_t, const Nullable<T>& rhs) noexcept {
-    return rhs._value == nullptr;
+    return !rhs.HasValue();
 }
 
 template <class T>
 constexpr bool operator!=(std::nullptr_t, const Nullable<T>& rhs) noexcept {
-    return rhs._value != nullptr;
+    return rhs.HasValue();
 }
 
 }  // namespace radray

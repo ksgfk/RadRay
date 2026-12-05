@@ -1,7 +1,5 @@
 #pragma once
 
-// 渲染图、上传与槽位所有权契约见 docs/architecture/runtime.md。
-
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -323,7 +321,8 @@ public:
     RDGTransientResourcePool& operator=(const RDGTransientResourcePool&) = delete;
 
     // 仅在本槽上一帧工作完成且命令存储已重置后调用。
-    void BeginFrame() noexcept;
+    // Submissions on one queue may share resources. Keep every frame >= oldestInFlight alive.
+    void BeginFrame(uint64_t frameId = 0, uint64_t oldestInFlight = 1) noexcept;
     // 释放池内资源所有者前，所有引用它们的命令存储必须先重置。
     void Clear() noexcept;
     RDGTransientTextureAllocation AcquireTexture(const gpu::TextureDescriptor& desc);
@@ -407,12 +406,12 @@ public:
     RDGPassHandle GetHandle() const noexcept;
     RDGRasterPassBuilder& SetRenderArea(Rect area);
     RDGRasterPassBuilder& UseMeshPass(MeshPassId pass);
-    RDGRasterPassBuilder& ReadBuffer(RDGBufferHandle buffer, gpu::BufferStates state);
-    RDGRasterPassBuilder& WriteBuffer(RDGBufferHandle buffer, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
-    RDGRasterPassBuilder& ReadWriteBuffer(RDGBufferHandle buffer, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
-    RDGRasterPassBuilder& ReadTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::ShaderRead);
-    RDGRasterPassBuilder& WriteTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
-    RDGRasterPassBuilder& ReadWriteTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
+    RDGRasterPassBuilder& ReadBuffer(RDGBufferHandle handle, gpu::BufferStates state);
+    RDGRasterPassBuilder& WriteBuffer(RDGBufferHandle handle, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
+    RDGRasterPassBuilder& ReadWriteBuffer(RDGBufferHandle handle, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
+    RDGRasterPassBuilder& ReadTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::ShaderRead);
+    RDGRasterPassBuilder& WriteTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
+    RDGRasterPassBuilder& ReadWriteTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
     RDGRasterPassBuilder& WriteColor(uint32_t slot, RDGTextureHandle texture, gpu::LoadAction load, gpu::StoreAction store,
                                      gpu::ColorClearValue clear = {}, Nullable<gpu::TextureView*> explicitView = nullptr);
     RDGRasterPassBuilder& WriteColor(uint32_t slot, RDGTextureHandle texture, gpu::LoadAction load, gpu::StoreAction store,
@@ -444,12 +443,12 @@ private:
 class RDGComputePassBuilder final {
 public:
     RDGPassHandle GetHandle() const noexcept;
-    RDGComputePassBuilder& ReadBuffer(RDGBufferHandle buffer, gpu::BufferStates state = gpu::BufferState::ShaderRead);
-    RDGComputePassBuilder& WriteBuffer(RDGBufferHandle buffer, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
-    RDGComputePassBuilder& ReadWriteBuffer(RDGBufferHandle buffer, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
-    RDGComputePassBuilder& ReadTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::ShaderRead);
-    RDGComputePassBuilder& WriteTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
-    RDGComputePassBuilder& ReadWriteTexture(RDGTextureHandle texture, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
+    RDGComputePassBuilder& ReadBuffer(RDGBufferHandle handle, gpu::BufferStates state = gpu::BufferState::ShaderRead);
+    RDGComputePassBuilder& WriteBuffer(RDGBufferHandle handle, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
+    RDGComputePassBuilder& ReadWriteBuffer(RDGBufferHandle handle, gpu::BufferState state = gpu::BufferState::UnorderedAccess);
+    RDGComputePassBuilder& ReadTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::ShaderRead);
+    RDGComputePassBuilder& WriteTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
+    RDGComputePassBuilder& ReadWriteTexture(RDGTextureHandle handle, gpu::TextureState state = gpu::TextureState::UnorderedAccess);
     RDGComputePassBuilder& NeverCull() noexcept;
 
 private:
@@ -462,10 +461,10 @@ private:
 class RDGCopyPassBuilder final {
 public:
     RDGPassHandle GetHandle() const noexcept;
-    RDGCopyPassBuilder& ReadTexture(RDGTextureHandle texture);
-    RDGCopyPassBuilder& WriteTexture(RDGTextureHandle texture);
-    RDGCopyPassBuilder& ReadBuffer(RDGBufferHandle buffer);
-    RDGCopyPassBuilder& WriteBuffer(RDGBufferHandle buffer);
+    RDGCopyPassBuilder& ReadTexture(RDGTextureHandle handle);
+    RDGCopyPassBuilder& WriteTexture(RDGTextureHandle handle);
+    RDGCopyPassBuilder& ReadBuffer(RDGBufferHandle handle);
+    RDGCopyPassBuilder& WriteBuffer(RDGBufferHandle handle);
     RDGCopyPassBuilder& NeverCull() noexcept;
 
 private:

@@ -1,7 +1,5 @@
 #pragma once
 
-// 环境与设备生命周期见 docs/architecture/runtime.md。
-
 #include <string_view>
 #include <thread>
 

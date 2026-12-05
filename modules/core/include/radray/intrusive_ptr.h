@@ -1,7 +1,5 @@
 #pragma once
 
-// Reference ownership and threading contracts: docs/architecture/core-facilities.md.
-
 #include <cstddef>
 #include <atomic>
 #include <compare>
@@ -91,6 +89,12 @@ public:
     using element_type = T;
 
     constexpr IntrusivePtr() noexcept = default;
+    /// Take ownership of a reference already retained by the caller.
+    static IntrusivePtr Adopt(T* ptr) noexcept {
+        IntrusivePtr result;
+        result._ptr = ptr;
+        return result;
+    }
     constexpr IntrusivePtr(std::nullptr_t) noexcept {}
 
     explicit IntrusivePtr(Nullable<T*> ptr) noexcept : _ptr(ptr.Get()) {
@@ -122,6 +126,7 @@ public:
     IntrusivePtr(IntrusivePtr<U>&& other) noexcept : _ptr(std::exchange(other._ptr, nullptr)) {}
 
     IntrusivePtr& operator=(const IntrusivePtr& other) noexcept {
+        if (this == &other) return *this;
         IntrusivePtr(other).Swap(*this);
         return *this;
     }

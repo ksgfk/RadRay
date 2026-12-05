@@ -273,10 +273,10 @@ bool MeshDrawingFramePipeline::RecordPass(const PassData& data, RDGRasterPassCon
     return SubmitMeshDrawCommands(encoder, context.GetVisibleCommands(data.Pass), args);
 }
 
-MeshDrawingFramePipeline::MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, const PassContext& view,
+MeshDrawingFramePipeline::MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, PassContext view,
                                                    std::span<const PrimitiveHandle> candidates, std::span<const BatchPassPolicy> policies,
                                                    MaterialParameterIndices parameters, uint32_t slotCount) noexcept
-    : RenderGraphFramePipeline(*gpu.Device, slotCount), _gpu(gpu), _scene(scene), _view(view), _candidates(candidates), _policies(policies),
+    : RenderGraphFramePipeline(*gpu.Device, slotCount), _gpu(gpu), _scene(scene), _view(std::move(view)), _candidates(candidates), _policies(policies),
       _depthProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"}),
       _colorProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"}, parameters),
       _outlineProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"},

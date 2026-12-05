@@ -1,7 +1,5 @@
 #pragma once
 
-// 缓冲池、上传与帧所有权契约见 docs/architecture/runtime.md。
-
 #include <cstdint>
 #include <optional>
 #include <span>

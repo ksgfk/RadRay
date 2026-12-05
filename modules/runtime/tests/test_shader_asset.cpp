@@ -146,9 +146,9 @@ TEST(ShaderAsset, BorrowedTextureViewRetiresInTheReloadSlotAcrossFailedRetries) 
     vector<gpu::Texture*> recorded;
     FakeGpu gpu;
     gpu.Device->EnableTextures = true;
-    gpu.Device->OnViewDestroyed = [&] { trace.push_back("view"); };
-    gpu.Device->OnTextureDestroyed = [&] { trace.push_back("texture"); };
-    gpu.Device->OnAllocatorReset = [&] { trace.push_back("reset"); };
+    gpu.Device->OnViewDestroyed = [&] { trace.emplace_back("view"); };
+    gpu.Device->OnTextureDestroyed = [&] { trace.emplace_back("texture"); };
+    gpu.Device->OnAllocatorReset = [&] { trace.emplace_back("reset"); };
     AssetManager assets;
     auto texture = assets.Emplace(gpu.Device->CreateTexture({}).Release());
     auto view = gpu.Device->CreateTextureView({.Target = texture.Get()->get()});
@@ -157,7 +157,7 @@ TEST(ShaderAsset, BorrowedTextureViewRetiresInTheReloadSlotAcrossFailedRetries) 
     CallbackPipeline* pipeline{};
     auto scheduler = CreateScheduler(gpu.Context, pipeline, 2);
     ASSERT_TRUE(scheduler);
-    pipeline->OnWait = [&](FrameSlot&) { trace.push_back("wait"); };
+    pipeline->OnWait = [&](FrameSlot&) { trace.emplace_back("wait"); };
     pipeline->OnRecord = [&](FrameSlot& slot) {
         EXPECT_TRUE(slot.AcquireCommandBuffer());
         if (view) recorded.push_back(view->GetDesc().Target);
@@ -197,25 +197,25 @@ TEST(ShaderAsset, BorrowedTextureViewRetiresInTheReloadSlotAcrossFailedRetries) 
 
 class ShaderAssetFiles : public testing::Test {
 protected:
-    std::filesystem::path Directory;
-    LayoutDevice Device;
+    std::filesystem::path _directory;
+    LayoutDevice _device;
     void SetUp() override {
-        Directory = std::filesystem::temp_directory_path() / radray::format("radray-asset-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        _directory = std::filesystem::temp_directory_path() / radray::format("radray-asset-{}", std::chrono::steady_clock::now().time_since_epoch().count());
         std::error_code error;
-        ASSERT_TRUE(std::filesystem::create_directory(Directory, error));
+        ASSERT_TRUE(std::filesystem::create_directory(_directory, error));
         ASSERT_FALSE(error);
     }
     void TearDown() override {
         std::error_code error;
-        if (Directory.parent_path() == std::filesystem::temp_directory_path()) std::filesystem::remove_all(Directory, error);
+        if (_directory.parent_path() == std::filesystem::temp_directory_path()) std::filesystem::remove_all(_directory, error);
     }
-    bool Load() { return ShaderAsset::Load(Device, Directory / "shader.index.json").has_value(); }
+    bool Load() { return ShaderAsset::Load(_device, _directory / "shader.index.json").has_value(); }
     void Write(bool duplicate = false, bool missing = false, uint32_t version = 1) {
         auto desc = MakeShaderDesc(MaterialLayout());
         desc.Family.Variants[0].SPIRV = desc.Family.Variants[0].DXIL;
         const auto layout = shader::WriteShaderFamilyLayoutBinary(desc.Family);
         ASSERT_TRUE(layout);
-        ASSERT_TRUE(WriteBinaryFile(Directory / "layout.bin", *layout));
+        ASSERT_TRUE(WriteBinaryFile(_directory / "layout.bin", *layout));
         JsonWriter writer;
         auto root = writer.RootObject();
         root.AddUint("version", version);
@@ -237,27 +237,27 @@ protected:
         ignored.AddString("stage", "vertex");
         ignored.AddString("entry", "VS");
         ignored.AddString("file", "not-distributed.bin");
-        ASSERT_TRUE(writer.WriteFile(Directory / "shader.index.json"));
-        ASSERT_TRUE(WriteBinaryFile(Directory / "vs.bin", desc.Stages[0].Bytecode));
-        ASSERT_TRUE(WriteBinaryFile(Directory / "ps.bin", desc.Stages[1].Bytecode));
+        ASSERT_TRUE(writer.WriteFile(_directory / "shader.index.json"));
+        ASSERT_TRUE(WriteBinaryFile(_directory / "vs.bin", desc.Stages[0].Bytecode));
+        ASSERT_TRUE(WriteBinaryFile(_directory / "ps.bin", desc.Stages[1].Bytecode));
     }
 };
 TEST_F(ShaderAssetFiles, CompileInMemoryWithDiskIncludesAndVariantIndices) {
     if (!shader::test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const auto uri = Uri::TryCreate("virtual://shaders/generated.hlsl");
     ASSERT_TRUE(uri);
-    ASSERT_TRUE(WriteTextFile(Directory / "position.hlsli", "float4 position(float3 p) {return float4(p,1);}"));
+    ASSERT_TRUE(WriteTextFile(_directory / "position.hlsli", "float4 position(float3 p) {return float4(p,1);}"));
     constexpr std::string_view source = R"(
 #include <position.hlsli>
 [shader("vertex")] float4 VSMain(float3 p : POSITION) : SV_Position {return position(p);}
 )";
-    array directories{Directory};
+    array directories{_directory};
     ShaderCompileDesc desc{.SourceUri = *uri, .Source = std::as_bytes(std::span{source}),
                            .IncludePaths = directories, .Variants = {{"Second", {}}, {"First", {}}}};
     shader::Client compiler;
     for (const auto backend : {gpu::GpuBackend::D3D12, gpu::GpuBackend::Vulkan}) {
-        Device.Backend = backend;
-        auto result = ShaderAsset::Compile(Device, compiler, desc);
+        _device.Backend = backend;
+        auto result = ShaderAsset::Compile(_device, compiler, desc);
         ASSERT_TRUE(result.Succeeded()) << result.Diagnostics;
         EXPECT_EQ(result.Value->GetBackend(), backend);
         EXPECT_EQ(result.Value->GetFamilyDesc().Variants.front().Name, "Second");
@@ -265,7 +265,7 @@ TEST_F(ShaderAssetFiles, CompileInMemoryWithDiskIncludesAndVariantIndices) {
         EXPECT_EQ(result.Value->GetVariantInterface(0)->VertexInputs.size(), 1u);
     }
     const auto expectFailure = [&](const shader::Client& client) {
-        auto result = ShaderAsset::Compile(Device, client, desc);
+        auto result = ShaderAsset::Compile(_device, client, desc);
         EXPECT_FALSE(result.Succeeded());
         EXPECT_FALSE(result.Diagnostics.empty());
     };
@@ -283,8 +283,8 @@ TEST_F(ShaderAssetFiles, CompileInMemoryWithDiskIncludesAndVariantIndices) {
 TEST_F(ShaderAssetFiles, LoadsRelativePathsWithoutOtherBackendFilesOrLayouts) {
     Write();
     ASSERT_TRUE(Load());
-    EXPECT_EQ(Device.ShaderCreates, 2u);
-    EXPECT_EQ(Device.LayoutCreates, 0u);
+    EXPECT_EQ(_device.ShaderCreates, 2u);
+    EXPECT_EQ(_device.LayoutCreates, 0u);
 }
 TEST_F(ShaderAssetFiles, RejectsDuplicateMissingStagesAndUnsupportedIndex) {
     Write(true);
@@ -293,7 +293,7 @@ TEST_F(ShaderAssetFiles, RejectsDuplicateMissingStagesAndUnsupportedIndex) {
     EXPECT_FALSE(Load());
     Write(false, false, 2);
     EXPECT_FALSE(Load());
-    EXPECT_EQ(Device.ShaderCreates, 0u);
+    EXPECT_EQ(_device.ShaderCreates, 0u);
 }
 }  // namespace
 }  // namespace radray

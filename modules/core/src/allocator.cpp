@@ -257,7 +257,7 @@ void BestFitAllocator::InsertFree(uint32_t offset, uint32_t count) {
     _freeByCount.emplace(count, offset);
 }
 
-void BestFitAllocator::EraseFree(map<uint32_t, uint32_t>::iterator range) noexcept {
+void BestFitAllocator::EraseFree(const map<uint32_t, uint32_t>::iterator& range) noexcept {
     _freeByCount.erase({range->second, range->first});
     _freeByOffset.erase(range);
 }

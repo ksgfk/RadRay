@@ -12,14 +12,14 @@
 namespace radray {
 
 bool TriangleMesh::IsValid() const noexcept {
-    return Indices.size() > 0 &&
+    return !Indices.empty() &&
            Indices.size() % 3 == 0 &&
-           Positions.size() > 0 &&
+           !Positions.empty() &&
            Positions.size() <= std::numeric_limits<uint32_t>::max() &&
-           (Normals.size() == 0 || Normals.size() == Positions.size()) &&
-           (UV0.size() == 0 || UV0.size() == Positions.size()) &&
-           (Tangents.size() == 0 || Tangents.size() == Positions.size()) &&
-           (Color0.size() == 0 || Color0.size() == Positions.size());
+           (Normals.empty() || Normals.size() == Positions.size()) &&
+           (UV0.empty() || UV0.size() == Positions.size()) &&
+           (Tangents.empty() || Tangents.size() == Positions.size()) &&
+           (Color0.empty() || Color0.size() == Positions.size());
 }
 
 void TriangleMesh::InitAsCube(float halfExtend) noexcept {
@@ -203,7 +203,7 @@ void TriangleMesh::InitAsRectXY(float width, float height) noexcept {
 }
 
 void TriangleMesh::CalculateTangent() noexcept {
-    if (Normals.size() == 0 || UV0.size() == 0) {
+    if (Normals.empty() || UV0.empty()) {
         Tangents.resize(Positions.size(), Eigen::Vector4f{1.0f, 0.0f, 0.0f, 1.0f});
         return;
     }

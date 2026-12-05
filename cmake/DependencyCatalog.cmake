@@ -1,4 +1,3 @@
-# Dependency contract: docs/guide/build-test.md.
 include("${CMAKE_CURRENT_LIST_DIR}/RuntimeLibrary.cmake")
 file(READ "${CMAKE_CURRENT_LIST_DIR}/DependencyCatalog.json" RADRAY_DEPENDENCY_CATALOG)
 string(JSON _radray_count LENGTH "${RADRAY_DEPENDENCY_CATALOG}")

@@ -41,7 +41,7 @@ const char* GetExternalExtensionName(VulkanExternalExtension extension) noexcept
 #ifdef RADRAY_PLATFORM_WINDOWS
 template <class Function>
 Function LoadDeviceFunction(DeviceVulkan* device, const char* name) noexcept {
-    return reinterpret_cast<Function>(vkGetDeviceProcAddr(device->_device, name));
+    return reinterpret_cast<Function>(vkGetDeviceProcAddr(device->Device, name));
 }
 #endif
 
@@ -66,16 +66,16 @@ void InitializeVulkanExternalFunctions([[maybe_unused]] DeviceVulkan* device,
         return std::ranges::find(enabled, name) != enabled.end();
     };
 #if defined(RADRAY_PLATFORM_WINDOWS)
-    device->_externalMemory = isEnabled(VulkanExternalExtension::Memory) &&
+    device->ExternalMemory = isEnabled(VulkanExternalExtension::Memory) &&
         LoadDeviceFunction<PFN_vkGetMemoryWin32HandleKHR>(device, "vkGetMemoryWin32HandleKHR") &&
         LoadDeviceFunction<PFN_vkGetMemoryWin32HandlePropertiesKHR>(device, "vkGetMemoryWin32HandlePropertiesKHR");
-    device->_externalSemaphore = isEnabled(VulkanExternalExtension::Semaphore) &&
+    device->ExternalSemaphore = isEnabled(VulkanExternalExtension::Semaphore) &&
         LoadDeviceFunction<PFN_vkGetSemaphoreWin32HandleKHR>(device, "vkGetSemaphoreWin32HandleKHR") &&
         LoadDeviceFunction<PFN_vkImportSemaphoreWin32HandleKHR>(device, "vkImportSemaphoreWin32HandleKHR");
 #else
-    device->_externalMemory = isEnabled(VulkanExternalExtension::Memory) && device->_ftb.vkGetMemoryFdKHR;
-    device->_externalSemaphore = isEnabled(VulkanExternalExtension::Semaphore) &&
-        device->_ftb.vkGetSemaphoreFdKHR && device->_ftb.vkImportSemaphoreFdKHR;
+    device->ExternalMemory = isEnabled(VulkanExternalExtension::Memory) && device->Ftb.vkGetMemoryFdKHR;
+    device->ExternalSemaphore = isEnabled(VulkanExternalExtension::Semaphore) &&
+        device->Ftb.vkGetSemaphoreFdKHR && device->Ftb.vkImportSemaphoreFdKHR;
 #endif
 #endif
 }
@@ -84,7 +84,7 @@ void InitializeVulkanExternalFunctions([[maybe_unused]] DeviceVulkan* device,
 namespace {
 
 ExternalError Fail(std::string_view op, ExternalError error, std::string_view parameters = {}) noexcept {
-    return detail::LogExternalError(op, GpuBackend::Vulkan, error, parameters);
+    return detail::LogExternalError(op, GpuBackend::Vulkan, std::move(error), parameters);
 }
 
 ExternalError NativeError(DeviceVulkan* device, VkResult r, std::string_view operation) noexcept {
@@ -132,7 +132,7 @@ VkExternalSemaphoreHandleTypeFlagBits VulkanExternalPlatformOps::FenceHandleType
 
 ExternalResult<ExternalDeviceIdentity> VulkanExternalPlatformOps::Identity(DeviceVulkan* device) noexcept {
     ExternalDeviceIdentity result;
-    const auto& id = device->_extProperties.Vulkan11;
+    const auto& id = device->ExtProperties.Vulkan11;
     if (!id.deviceLUIDValid) return ExternalError{"Vulkan device does not provide a valid LUID"};
     if (id.deviceNodeMask != 1) return ExternalError{radray::format("External resources require Vulkan node mask 1; device reports {:#x}", id.deviceNodeMask)};
     std::copy_n(id.deviceLUID, result.Luid.size(), result.Luid.begin());
@@ -150,7 +150,7 @@ ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportMemory(Devi
     const VkMemoryGetWin32HandleInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, memory, MemoryHandleType(type)};
     HANDLE handle = nullptr;
     const auto get = LoadDeviceFunction<PFN_vkGetMemoryWin32HandleKHR>(device, "vkGetMemoryWin32HandleKHR");
-    const auto r = get(device->_device, &info, &handle);
+    const auto r = get(device->Device, &info, &handle);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkGetMemoryWin32HandleKHR");
     return OwnedExternalHandle{BorrowedExternalHandle::Win32(handle)};
 }
@@ -159,7 +159,7 @@ ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportSemaphore(D
     const VkSemaphoreGetWin32HandleInfoKHR info{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR, nullptr, semaphore, FenceHandleType(type)};
     HANDLE handle = nullptr;
     const auto get = LoadDeviceFunction<PFN_vkGetSemaphoreWin32HandleKHR>(device, "vkGetSemaphoreWin32HandleKHR");
-    const auto r = get(device->_device, &info, &handle);
+    const auto r = get(device->Device, &info, &handle);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkGetSemaphoreWin32HandleKHR");
     return OwnedExternalHandle{BorrowedExternalHandle::Win32(handle)};
 }
@@ -167,7 +167,7 @@ ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportSemaphore(D
 std::optional<ExternalError> VulkanExternalPlatformOps::ImportSemaphore(DeviceVulkan* device, VkSemaphore semaphore, BorrowedExternalHandle handle, ExternalFenceHandleType type) noexcept {
     const VkImportSemaphoreWin32HandleInfoKHR info{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, nullptr, semaphore, 0, FenceHandleType(type), reinterpret_cast<HANDLE>(handle.Value), nullptr};
     const auto import = LoadDeviceFunction<PFN_vkImportSemaphoreWin32HandleKHR>(device, "vkImportSemaphoreWin32HandleKHR");
-    const auto r = import(device->_device, &info);
+    const auto r = import(device->Device, &info);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkImportSemaphoreWin32HandleKHR");
     return std::nullopt;
 }
@@ -177,7 +177,7 @@ ExternalResult<uint32_t> VulkanExternalPlatformOps::ImportMemoryTypes(DeviceVulk
     VkMemoryWin32HandlePropertiesKHR properties{};
     properties.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
     const auto get = LoadDeviceFunction<PFN_vkGetMemoryWin32HandlePropertiesKHR>(device, "vkGetMemoryWin32HandlePropertiesKHR");
-    const auto r = get(device->_device, MemoryHandleType(type), reinterpret_cast<HANDLE>(handle.Value), &properties);
+    const auto r = get(device->Device, MemoryHandleType(type), reinterpret_cast<HANDLE>(handle.Value), &properties);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkGetMemoryWin32HandlePropertiesKHR");
     if (properties.memoryTypeBits == 0) return ExternalError{"External memory handle has no compatible Vulkan memory types"};
     return properties.memoryTypeBits;
@@ -190,7 +190,7 @@ VulkanExternalPlatformOps::MemoryImport VulkanExternalPlatformOps::MakeImportInf
 std::optional<ExternalError> VulkanExternalPlatformOps::AllocateImportedMemory(DeviceVulkan* device, const VkMemoryRequirements& requirements,
                                                                               const VmaAllocationCreateInfo& create, VkMemoryDedicatedAllocateInfo& dedicated,
                                                                               VmaAllocation* allocation, VmaAllocationInfo* info) noexcept {
-    const auto r = vmaAllocateDedicatedMemory(device->_vma->_vma, &requirements, &create, &dedicated, allocation, info);
+    const auto r = vmaAllocateDedicatedMemory(device->Vma->Vma, &requirements, &create, &dedicated, allocation, info);
     if (r != VK_SUCCESS) return NativeError(device, r, "vmaAllocateDedicatedMemory (opaque import)");
     return std::nullopt;
 }
@@ -208,7 +208,7 @@ VkExternalSemaphoreHandleTypeFlagBits VulkanExternalPlatformOps::FenceHandleType
 
 ExternalResult<ExternalDeviceIdentity> VulkanExternalPlatformOps::Identity(DeviceVulkan* device) noexcept {
     ExternalDeviceIdentity result;
-    const auto& id = device->_extProperties.Vulkan11;
+    const auto& id = device->ExtProperties.Vulkan11;
     std::copy_n(id.deviceUUID, result.DeviceUuid.size(), result.DeviceUuid.begin());
     return result;
 }
@@ -222,7 +222,7 @@ std::optional<ExternalError> VulkanExternalPlatformOps::ValidateHandle(BorrowedE
 ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportMemory(DeviceVulkan* device, VkDeviceMemory memory, ExternalMemoryHandleType type) noexcept {
     const VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, MemoryHandleType(type)};
     int fd = -1;
-    const auto r = device->_ftb.vkGetMemoryFdKHR(device->_device, &info, &fd);
+    const auto r = device->Ftb.vkGetMemoryFdKHR(device->Device, &info, &fd);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkGetMemoryFdKHR");
     return OwnedExternalHandle{BorrowedExternalHandle::Fd(fd)};
 }
@@ -230,7 +230,7 @@ ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportMemory(Devi
 ExternalResult<OwnedExternalHandle> VulkanExternalPlatformOps::ExportSemaphore(DeviceVulkan* device, VkSemaphore semaphore, ExternalFenceHandleType type) noexcept {
     const VkSemaphoreGetFdInfoKHR info{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, semaphore, FenceHandleType(type)};
     int fd = -1;
-    const auto r = device->_ftb.vkGetSemaphoreFdKHR(device->_device, &info, &fd);
+    const auto r = device->Ftb.vkGetSemaphoreFdKHR(device->Device, &info, &fd);
     if (r != VK_SUCCESS) return NativeError(device, r, "vkGetSemaphoreFdKHR");
     return OwnedExternalHandle{BorrowedExternalHandle::Fd(fd)};
 }
@@ -239,7 +239,7 @@ std::optional<ExternalError> VulkanExternalPlatformOps::ImportSemaphore(DeviceVu
     const int duplicate = fcntl(static_cast<int>(handle.Value), F_DUPFD_CLOEXEC, 0);
     if (duplicate < 0) return ExternalError{"Duplicating Vulkan semaphore FD failed", ExternalNativeApi::Posix, errno};
     const VkImportSemaphoreFdInfoKHR info{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, nullptr, semaphore, 0, FenceHandleType(type), duplicate};
-    const auto r = device->_ftb.vkImportSemaphoreFdKHR(device->_device, &info);
+    const auto r = device->Ftb.vkImportSemaphoreFdKHR(device->Device, &info);
     if (r == VK_SUCCESS) return std::nullopt;
     close(duplicate);
     return NativeError(device, r, "vkImportSemaphoreFdKHR");
@@ -262,7 +262,7 @@ std::optional<ExternalError> VulkanExternalPlatformOps::AllocateImportedMemory(D
     import.fd = duplicate;
     auto allocationInfo = dedicated;
     allocationInfo.pNext = &import;
-    const auto r = vmaAllocateDedicatedMemory(device->_vma->_vma, &requirements, &create, &allocationInfo, allocation, info);
+    const auto r = vmaAllocateDedicatedMemory(device->Vma->Vma, &requirements, &create, &allocationInfo, allocation, info);
     if (r == VK_SUCCESS) return std::nullopt;
     close(duplicate);
     return NativeError(device, r, "vmaAllocateDedicatedMemory (opaque import)");
@@ -271,7 +271,7 @@ std::optional<ExternalError> VulkanExternalPlatformOps::AllocateImportedMemory(D
 
 ExternalVulkanIdentity VulkanIdentity(DeviceVulkan* device) noexcept {
     ExternalVulkanIdentity result;
-    const auto& id = device->_extProperties.Vulkan11;
+    const auto& id = device->ExtProperties.Vulkan11;
     std::copy_n(id.deviceUUID, result.DeviceUuid.size(), result.DeviceUuid.begin());
     std::copy_n(id.driverUUID, result.DriverUuid.size(), result.DriverUuid.begin());
     return result;
@@ -281,7 +281,7 @@ std::optional<ExternalError> AllocateOpaque(DeviceVulkan* device, VkMemoryRequir
                                             void* import, VkBuffer buffer, VkImage image,
                                             VmaAllocation* allocation, VmaAllocationInfo* info) noexcept {
     VkPhysicalDeviceMemoryProperties properties{};
-    vkGetPhysicalDeviceMemoryProperties(device->_physicalDevice, &properties);
+    vkGetPhysicalDeviceMemoryProperties(device->PhysicalDevice, &properties);
     const auto index = memory.MemoryTypeIndex;
     if (index >= properties.memoryTypeCount || !(requirements.memoryTypeBits & (uint32_t{1} << index)) ||
         !(properties.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
@@ -334,16 +334,16 @@ ExternalResult<unique_ptr<BufferVulkan>> MakeBuffer(DeviceVulkan* device, const 
     VmaAllocation allocation = VK_NULL_HANDLE;
     VmaAllocationInfo info{};
     if (opaque) {
-        auto r = device->_ftb.vkCreateBuffer(device->_device, &create, device->GetAllocationCallbacks(), &buffer);
+        auto r = device->Ftb.vkCreateBuffer(device->Device, &create, device->GetAllocationCallbacks(), &buffer);
         if (r != VK_SUCCESS) return NativeError(device, r, "vkCreateBuffer");
         VkMemoryRequirements requirements{};
-        device->_ftb.vkGetBufferMemoryRequirements(device->_device, buffer, &requirements);
+        device->Ftb.vkGetBufferMemoryRequirements(device->Device, buffer, &requirements);
         if (const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
                                               next, buffer, VK_NULL_HANDLE, &allocation, &info)) {
             device->DestroyBuffer(buffer, VK_NULL_HANDLE);
             return *error;
         }
-        r = vmaBindBufferMemory(device->_vma->_vma, allocation, buffer);
+        r = vmaBindBufferMemory(device->Vma->Vma, allocation, buffer);
         if (r != VK_SUCCESS) {
             auto error = NativeError(device, r, "vmaBindBufferMemory");
 
@@ -351,15 +351,15 @@ ExternalResult<unique_ptr<BufferVulkan>> MakeBuffer(DeviceVulkan* device, const 
             return error;
         }
     } else {
-        const auto r = vmaCreateDedicatedBuffer(device->_vma->_vma, &create, &alloc, next, &buffer, &allocation, &info);
+        const auto r = vmaCreateDedicatedBuffer(device->Vma->Vma, &create, &alloc, next, &buffer, &allocation, &info);
         if (r != VK_SUCCESS) return NativeError(device, r, "vmaCreateDedicatedBuffer");
     }
     auto result = make_unique<BufferVulkan>(device, buffer, allocation, info);
-    result->_reqSize = nativeSize;
-    result->_reqSizeLogical = desc.Size;
-    result->_memory = MemoryType::DeviceLocal;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints | ResourceHint::Dedicated;
+    result->ReqSize = nativeSize;
+    result->ReqSizeLogical = desc.Size;
+    result->Memory = MemoryType::DeviceLocal;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints | ResourceHint::Dedicated;
     return result;
 }
 ExternalResult<unique_ptr<ImageVulkan>> MakeImage(DeviceVulkan* device, const TextureDescriptor& desc, const ExternalTextureDescriptor& options, void* next, uint32_t types, Nullable<const ExternalTextureInfo*> imported = nullptr) noexcept {
@@ -381,16 +381,16 @@ ExternalResult<unique_ptr<ImageVulkan>> MakeImage(DeviceVulkan* device, const Te
     VmaAllocation allocation = VK_NULL_HANDLE;
     VmaAllocationInfo info{};
     if (opaque) {
-        auto r = device->_ftb.vkCreateImage(device->_device, &create, device->GetAllocationCallbacks(), &image);
+        auto r = device->Ftb.vkCreateImage(device->Device, &create, device->GetAllocationCallbacks(), &image);
         if (r != VK_SUCCESS) return NativeError(device, r, "vkCreateImage");
         VkMemoryRequirements requirements{};
-        device->_ftb.vkGetImageMemoryRequirements(device->_device, image, &requirements);
+        device->Ftb.vkGetImageMemoryRequirements(device->Device, image, &requirements);
         if (const auto error = AllocateOpaque(device, requirements, opaque.Get()->Allocation, *opaque.Get()->VulkanMemory,
                                               next, VK_NULL_HANDLE, image, &allocation, &info)) {
             device->DestroyImage(image, VK_NULL_HANDLE);
             return *error;
         }
-        r = vmaBindImageMemory(device->_vma->_vma, allocation, image);
+        r = vmaBindImageMemory(device->Vma->Vma, allocation, image);
         if (r != VK_SUCCESS) {
             auto error = NativeError(device, r, "vmaBindImageMemory");
 
@@ -398,23 +398,23 @@ ExternalResult<unique_ptr<ImageVulkan>> MakeImage(DeviceVulkan* device, const Te
             return error;
         }
     } else {
-        const auto r = vmaCreateDedicatedImage(device->_vma->_vma, &create, &alloc, next, &image, &allocation, &info);
+        const auto r = vmaCreateDedicatedImage(device->Vma->Vma, &create, &alloc, next, &image, &allocation, &info);
         if (r != VK_SUCCESS) return NativeError(device, r, "vmaCreateDedicatedImage");
     }
     auto result = make_unique<ImageVulkan>(device, image, allocation, info);
-    result->_rawFormat = create.format;
-    result->_dim = desc.Dim;
-    result->_width = desc.Width;
-    result->_height = desc.Height;
-    result->_depthOrArraySize = desc.DepthOrArraySize;
-    result->_mipLevels = desc.MipLevels;
-    result->_sampleCount = desc.SampleCount;
-    result->_format = desc.Format;
-    result->_memory = MemoryType::DeviceLocal;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints | ResourceHint::Dedicated;
-    result->_createFlags = create.flags;
-    result->_nativeUsage = create.usage;
+    result->RawFormat = create.format;
+    result->Dim = desc.Dim;
+    result->Width = desc.Width;
+    result->Height = desc.Height;
+    result->DepthOrArraySize = desc.DepthOrArraySize;
+    result->MipLevels = desc.MipLevels;
+    result->SampleCount = desc.SampleCount;
+    result->Format = desc.Format;
+    result->Memory = MemoryType::DeviceLocal;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints | ResourceHint::Dedicated;
+    result->CreateFlags = create.flags;
+    result->NativeUsage = create.usage;
     return result;
 }
 template <class Native, class Output, class Input>
@@ -425,12 +425,12 @@ ExternalResult<Output> ExportObject(Input* input, std::string_view operation) no
         parameters = radray::format("size={} usage={}", object->GetDesc().Size, object->GetDesc().Usage);
     else if constexpr (std::is_same_v<Input, Texture>) {
         const auto d = object->GetDesc();
-        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->_externalInfo->AllowFormatReinterpretation);
+        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->ExternalInfo->AllowFormatReinterpretation);
     }
-    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->_externalInfo->HandleType));
-    auto handle = object->_externalHandle.Duplicate();
+    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->ExternalInfo->HandleType));
+    auto handle = object->ExternalHandle.Duplicate();
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail(operation, *error, parameters);
-    return Output{*object->_externalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
+    return Output{*object->ExternalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
 }
 }  // namespace
 
@@ -442,25 +442,25 @@ ExternalSupport ExternalResourceVulkan::QueryBufferSupport(const BufferDescripto
     if (desc.Memory != MemoryType::DeviceLocal || !IsBufferMemoryUsageValid(desc)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
-    if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->_externalMemory)
+    if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->ExternalMemory)
         return {false, false, {"External memory handle type or Vulkan entry points unavailable"}};
     if (_device->GetCapabilities().Limits.MaxBufferSize && desc.Size > _device->GetCapabilities().Limits.MaxBufferSize) return {false, false, {"Buffer size exceeds the Vulkan device limit"}};
     const VkPhysicalDeviceExternalBufferInfo input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0, BufferUsage(desc.Usage), VulkanExternalPlatformOps::MemoryHandleType(external.HandleType)};
     VkExternalBufferProperties output{};
     output.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-    vkGetPhysicalDeviceExternalBufferProperties(_device->_physicalDevice, &input, &output);
+    vkGetPhysicalDeviceExternalBufferProperties(_device->PhysicalDevice, &input, &output);
     return MemorySupport(output.externalMemoryProperties.externalMemoryFeatures, external.HandleType);
 }
 ExternalSupport ExternalResourceVulkan::QueryTextureSupport(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) const noexcept {
     if (desc.Memory != MemoryType::DeviceLocal) return {false, false, {"External resources require DeviceLocal memory"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
-    if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->_externalMemory)
+    if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->ExternalMemory)
         return {false, false, {"External memory handle type or Vulkan entry points unavailable"}};
     const VkPhysicalDeviceExternalImageFormatInfo externalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, VulkanExternalPlatformOps::MemoryHandleType(external.HandleType)};
     const auto native = MakeTextureImageCreateInfo(desc, external.AllowFormatReinterpretation);
     if ((native.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
-        (native.extent.width > _device->_properties.limits.maxFramebufferWidth || native.extent.height > _device->_properties.limits.maxFramebufferHeight))
+        (native.extent.width > _device->Properties.limits.maxFramebufferWidth || native.extent.height > _device->Properties.limits.maxFramebufferHeight))
         return {false, false, {"Texture attachment dimensions exceed the Vulkan framebuffer limits"}};
     const VkPhysicalDeviceImageFormatInfo2 input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &externalInfo, native.format, native.imageType, native.tiling, native.usage, native.flags};
     VkExternalImageFormatProperties externalProperties{};
@@ -468,7 +468,7 @@ ExternalSupport ExternalResourceVulkan::QueryTextureSupport(const TextureDescrip
     VkImageFormatProperties2 output{};
     output.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     output.pNext = &externalProperties;
-    const auto r = vkGetPhysicalDeviceImageFormatProperties2(_device->_physicalDevice, &input, &output);
+    const auto r = vkGetPhysicalDeviceImageFormatProperties2(_device->PhysicalDevice, &input, &output);
     if (r != VK_SUCCESS) return {false, false, NativeError(_device, r, radray::format("vkGetPhysicalDeviceImageFormatProperties2 for {}", detail::ExternalHandleName(external.HandleType)))};
     const auto& p = output.imageFormatProperties;
     if (native.extent.width > p.maxExtent.width || native.extent.height > p.maxExtent.height || native.extent.depth > p.maxExtent.depth ||
@@ -478,13 +478,13 @@ ExternalSupport ExternalResourceVulkan::QueryTextureSupport(const TextureDescrip
 ExternalSupport ExternalResourceVulkan::QueryFenceSupport(ExternalFenceHandleType type) const noexcept {
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
-    if (!VulkanExternalPlatformOps::FenceHandleType(type) || !_device->_externalSemaphore)
+    if (!VulkanExternalPlatformOps::FenceHandleType(type) || !_device->ExternalSemaphore)
         return {false, false, {"External semaphore handle type or Vulkan entry points unavailable"}};
     const VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     const VkPhysicalDeviceExternalSemaphoreInfo input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, &timeline, VulkanExternalPlatformOps::FenceHandleType(type)};
     VkExternalSemaphoreProperties output{};
     output.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
-    vkGetPhysicalDeviceExternalSemaphoreProperties(_device->_physicalDevice, &input, &output);
+    vkGetPhysicalDeviceExternalSemaphoreProperties(_device->PhysicalDevice, &input, &output);
     return DirectionSupport((output.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0, (output.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0, radray::format("timeline {}", detail::ExternalHandleName(type)));
 }
 ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::CreateExportableBuffer(const BufferDescriptor& desc, const ExternalResourceDescriptor& external) noexcept {
@@ -503,12 +503,12 @@ ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::CreateExportableBuffe
     auto created = MakeBuffer(_device, desc, size, external.HandleType, &allocation, std::numeric_limits<uint32_t>::max());
     if (auto* error = std::get_if<ExternalError>(&created)) return Fail("CreateExportableBuffer", *error, params);
     auto result = std::get<unique_ptr<BufferVulkan>>(std::move(created));
-    auto handle = VulkanExternalPlatformOps::ExportMemory(_device, result->_allocInfo.deviceMemory, external.HandleType);
+    auto handle = VulkanExternalPlatformOps::ExportMemory(_device, result->AllocInfo.deviceMemory, external.HandleType);
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableBuffer", *error, params);
-    result->_externalInfo = ExternalBufferInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::Vulkan, result->GetDesc(), size, 0, BufferUsage(desc.Usage), {result->_allocInfo.size, 0, true}, std::nullopt};
+    result->ExternalInfo = ExternalBufferInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::Vulkan, result->GetDesc(), size, 0, BufferUsage(desc.Usage), {result->AllocInfo.size, 0, true}, std::nullopt};
     if (external.HandleType != ExternalMemoryHandleType::D3D12Resource)
-        result->_externalInfo->VulkanMemory = ExternalVulkanMemoryInfo{VulkanIdentity(_device), result->_allocInfo.memoryType};
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(handle));
+        result->ExternalInfo->VulkanMemory = ExternalVulkanMemoryInfo{VulkanIdentity(_device), result->AllocInfo.memoryType};
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Buffer>{std::move(result)};
 }
 ExternalResult<unique_ptr<Texture>> ExternalResourceVulkan::CreateExportableTexture(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) noexcept {
@@ -521,13 +521,13 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceVulkan::CreateExportableText
     auto created = MakeImage(_device, desc, external, &allocation, std::numeric_limits<uint32_t>::max());
     if (auto* error = std::get_if<ExternalError>(&created)) return Fail("CreateExportableTexture", *error, params);
     auto result = std::get<unique_ptr<ImageVulkan>>(std::move(created));
-    auto handle = VulkanExternalPlatformOps::ExportMemory(_device, result->_allocInfo.deviceMemory, external.HandleType);
+    auto handle = VulkanExternalPlatformOps::ExportMemory(_device, result->AllocInfo.deviceMemory, external.HandleType);
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableTexture", *error, params);
-    result->_externalInfo = ExternalTextureInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::Vulkan, result->GetDesc(), uint32_t(result->_rawFormat), result->_createFlags, result->_nativeUsage, uint32_t(VK_IMAGE_TILING_OPTIMAL), {result->_allocInfo.size, 0, true}, std::nullopt};
+    result->ExternalInfo = ExternalTextureInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::Vulkan, result->GetDesc(), uint32_t(result->RawFormat), result->CreateFlags, result->NativeUsage, uint32_t(VK_IMAGE_TILING_OPTIMAL), {result->AllocInfo.size, 0, true}, std::nullopt};
     if (external.HandleType != ExternalMemoryHandleType::D3D12Resource)
-        result->_externalInfo->VulkanMemory = ExternalVulkanMemoryInfo{VulkanIdentity(_device), result->_allocInfo.memoryType};
-    result->_externalInfo->AllowFormatReinterpretation = external.AllowFormatReinterpretation;
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(handle));
+        result->ExternalInfo->VulkanMemory = ExternalVulkanMemoryInfo{VulkanIdentity(_device), result->AllocInfo.memoryType};
+    result->ExternalInfo->AllowFormatReinterpretation = external.AllowFormatReinterpretation;
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Texture>{std::move(result)};
 }
 ExternalResult<unique_ptr<Fence>> ExternalResourceVulkan::CreateExportableFence(const ExternalFenceDescriptor& desc) noexcept {
@@ -540,15 +540,15 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceVulkan::CreateExportableFence(
     const VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, &external, VK_SEMAPHORE_TYPE_TIMELINE, desc.InitialValue};
     const VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline, 0};
     VkSemaphore semaphore = VK_NULL_HANDLE;
-    auto r = _device->_ftb.vkCreateSemaphore(_device->_device, &create, _device->GetAllocationCallbacks(), &semaphore);
+    auto r = _device->Ftb.vkCreateSemaphore(_device->Device, &create, _device->GetAllocationCallbacks(), &semaphore);
     if (r != VK_SUCCESS) return Fail("CreateExportableFence", NativeError(_device, r, "vkCreateSemaphore"), params);
     auto owned = make_unique<TimelineSemaphoreVulkan>(_device, semaphore);
     auto exported = VulkanExternalPlatformOps::ExportSemaphore(_device, semaphore, desc.HandleType);
     if (auto* error = std::get_if<ExternalError>(&exported)) return Fail("CreateExportableFence", *error, params);
     auto result = make_unique<FenceVulkan>(_device, std::move(owned));
-    result->_externalInfo = ExternalFenceInfo{desc.HandleType, std::get<ExternalDeviceIdentity>(identity), std::nullopt};
-    if (desc.HandleType != ExternalFenceHandleType::D3D12Fence) result->_externalInfo->VulkanIdentity = VulkanIdentity(_device);
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(exported));
+    result->ExternalInfo = ExternalFenceInfo{desc.HandleType, std::get<ExternalDeviceIdentity>(identity), std::nullopt};
+    if (desc.HandleType != ExternalFenceHandleType::D3D12Fence) result->ExternalInfo->VulkanIdentity = VulkanIdentity(_device);
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(exported));
     return unique_ptr<Fence>{std::move(result)};
 }
 ExternalResult<ExternalBufferExport> ExternalResourceVulkan::ExportBuffer(Buffer* b) noexcept { return ExportObject<BufferVulkan, ExternalBufferExport>(b, "ExportBuffer"); }
@@ -573,7 +573,7 @@ ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::ImportBuffer(Borrowed
     auto created = MakeBuffer(_device, info.Descriptor, info.NativeSize, info.HandleType, &import, types, info.HandleType != ExternalMemoryHandleType::D3D12Resource ? &info : nullptr);
     if (auto* error = std::get_if<ExternalError>(&created)) return Fail("ImportBuffer", *error, params);
     auto result = std::get<unique_ptr<BufferVulkan>>(std::move(created));
-    result->_externalInfo = info;
+    result->ExternalInfo = info;
     return unique_ptr<Buffer>{std::move(result)};
 }
 ExternalResult<unique_ptr<Texture>> ExternalResourceVulkan::ImportTexture(BorrowedExternalHandle handle, const ExternalTextureInfo& info) noexcept {
@@ -596,7 +596,7 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceVulkan::ImportTexture(Borrow
     auto created = MakeImage(_device, desc, {info.HandleType, info.AllowFormatReinterpretation}, &import, types, &info);
     if (auto* error = std::get_if<ExternalError>(&created)) return Fail("ImportTexture", *error, params);
     auto result = std::get<unique_ptr<ImageVulkan>>(std::move(created));
-    result->_externalInfo = info;
+    result->ExternalInfo = info;
     return unique_ptr<Texture>{std::move(result)};
 }
 ExternalResult<unique_ptr<Fence>> ExternalResourceVulkan::ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept {
@@ -612,13 +612,13 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceVulkan::ImportFence(BorrowedEx
     const VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     const VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline, 0};
     VkSemaphore semaphore = VK_NULL_HANDLE;
-    const auto created = _device->_ftb.vkCreateSemaphore(_device->_device, &create, _device->GetAllocationCallbacks(), &semaphore);
+    const auto created = _device->Ftb.vkCreateSemaphore(_device->Device, &create, _device->GetAllocationCallbacks(), &semaphore);
     if (created != VK_SUCCESS) return Fail("ImportFence", NativeError(_device, created, "vkCreateSemaphore"), params);
     auto owned = make_unique<TimelineSemaphoreVulkan>(_device, semaphore);
     if (const auto error = VulkanExternalPlatformOps::ImportSemaphore(_device, semaphore, handle, info.HandleType))
         return Fail("ImportFence", *error, params);
     auto result = make_unique<FenceVulkan>(_device, std::move(owned));
-    result->_externalInfo = info;
+    result->ExternalInfo = info;
     return unique_ptr<Fence>{std::move(result)};
 }
 #endif

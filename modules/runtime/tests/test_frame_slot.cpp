@@ -13,10 +13,10 @@ using test::RecordingEncoder;
 
 class FrameSlotTest : public testing::Test {
 protected:
-    unique_ptr<FrameScheduler> Create(uint32_t slotCount) { return test::CreateScheduler(Gpu.Context, Pipeline, slotCount); }
+    unique_ptr<FrameScheduler> Create(uint32_t slotCount) { return test::CreateScheduler(_gpu.Context, _pipeline, slotCount); }
 
-    test::FakeGpu Gpu;
-    test::CallbackPipeline* Pipeline{nullptr};
+    test::FakeGpu _gpu;
+    test::CallbackPipeline* _pipeline{nullptr};
 };
 
 TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
@@ -63,7 +63,7 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
 TEST_F(FrameSlotTest, AcquireReturnsDistinctBuffersWithinFrame) {
     auto scheduler = Create(1);
     ASSERT_TRUE(scheduler);
-    Pipeline->OnPrepare = [](FrameSlot& slot) {
+    _pipeline->OnPrepare = [](FrameSlot& slot) {
         const auto first = slot.AcquireCommandBuffer();
         const auto second = slot.AcquireCommandBuffer();
         ASSERT_TRUE(first && second);
@@ -77,7 +77,7 @@ TEST_F(FrameSlotTest, AcquireReusesBuffersAfterSlotReset) {
     ASSERT_TRUE(scheduler);
     const array<size_t, 3> counts{2, 1, 2};
     vector<vector<gpu::CommandBuffer*>> frames;
-    Pipeline->OnPrepare = [&](FrameSlot& slot) {
+    _pipeline->OnPrepare = [&](FrameSlot& slot) {
         auto& acquired = frames.emplace_back();
         for (size_t index = 0; index < counts[frames.size() - 1]; ++index) acquired.push_back(slot.AcquireCommandBuffer().Get());
     };
@@ -89,8 +89,8 @@ TEST_F(FrameSlotTest, AcquireReusesBuffersAfterSlotReset) {
 TEST_F(FrameSlotTest, AcquireReturnsNullWhenBufferCreationFails) {
     auto scheduler = Create(1);
     ASSERT_TRUE(scheduler);
-    Gpu.Device->FailCommandBuffers = true;
-    Pipeline->OnPrepare = [](FrameSlot& slot) { EXPECT_FALSE(slot.AcquireCommandBuffer()); };
+    _gpu.Device->FailCommandBuffers = true;
+    _pipeline->OnPrepare = [](FrameSlot& slot) { EXPECT_FALSE(slot.AcquireCommandBuffer()); };
     scheduler->RunFrame();
 }
 

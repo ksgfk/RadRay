@@ -45,7 +45,7 @@ public:
 private:
     friend class MaterialAsset;
     MaterialParameterBindingMap() = default;
-    static std::optional<MaterialParameterBindingMap> Create(std::span<const MaterialParameter> parameters, const ShaderAsset& shader,
+    static std::optional<MaterialParameterBindingMap> Create(std::span<const MaterialParameter> parameters, const ShaderAsset& layout,
                                                              std::span<const string> subset, std::string_view constantBlockName);
     AssetHandle<MaterialAsset> _material;
     vector<uint32_t> _activeGroups;

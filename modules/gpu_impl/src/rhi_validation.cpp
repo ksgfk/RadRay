@@ -25,7 +25,6 @@
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #endif
 
-// Optional RHI interception and CPU contracts: docs/architecture/render-rhi.md
 namespace radray::gpu::detail {
 namespace {
 
@@ -99,7 +98,7 @@ struct DescriptorCountsVulkan {
 
 bool ValidateLayoutLimitsVulkan(const ValidationContext& context, const vulkan::DeviceVulkan& device,
                                 const PipelineLayoutDescriptor& layout) noexcept {
-    const auto& limits = device._properties.limits;
+    const auto& limits = device.Properties.limits;
     DescriptorCountsVulkan total;
     array<DescriptorCountsVulkan, 3> stages{};
     const ShaderStage stageTypes[] = {ShaderStage::Vertex, ShaderStage::Pixel, ShaderStage::Compute};
@@ -487,7 +486,7 @@ public:
                     support.Format = d3d12::MapType(format);
                     const auto required = D3D12_FORMAT_SUPPORT1_BUFFER | (kind == BindingKind::RWTypedBuffer ? D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW : D3D12_FORMAT_SUPPORT1_SHADER_LOAD);
                     const auto device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
-                    if (FAILED(device->_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || (support.Support1 & required) != required)
+                    if (FAILED(device->Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || (support.Support1 & required) != required)
                         return Context->Reject(operation, "typed buffer format is unsupported by D3D12");
                 }
             }
@@ -1066,7 +1065,7 @@ public:
         if (!DispatchReady("Dispatch")) return;
         uint32_t limits[]{65535, 65535, 65535};
 #ifdef RADRAY_ENABLE_VULKAN
-        if (auto device = Context->VulkanDevice) std::copy_n(device->_properties.limits.maxComputeWorkGroupCount, 3, limits);
+        if (auto device = Context->VulkanDevice) std::copy_n(device->Properties.limits.maxComputeWorkGroupCount, 3, limits);
 #endif
         if (x > limits[0] || y > limits[1] || z > limits[2]) {
             Context->Reject("Dispatch", "group count exceeds device limits");
@@ -1244,7 +1243,7 @@ void CommandBufferValidation::ResourceBarrier(std::span<const ResourceBarrierDes
         }
 #ifdef RADRAY_ENABLE_VULKAN
         if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
-            const auto flags = static_cast<vulkan::CommandBufferVulkan*>(Real())->_cmdPool->_queue->_queueFlags;
+            const auto flags = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue->QueueFlags;
             const bool supported = std::visit([&](const auto& value) {
                 using V = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<V, BarrierUavDescriptor>) {
@@ -1271,7 +1270,7 @@ void CommandBufferValidation::ResourceBarrier(std::span<const ResourceBarrierDes
 #endif
 #ifdef RADRAY_ENABLE_D3D12
         if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12) {
-            const auto type = static_cast<d3d12::CmdListD3D12*>(Real())->_type;
+            const auto type = static_cast<d3d12::CmdListD3D12*>(Real())->Type;
             const bool supported = std::visit([&](const auto& value) {
                 using V = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<V, BarrierUavDescriptor>) {
@@ -1327,8 +1326,8 @@ void CommandBufferValidation::CopyBufferToBuffer(Buffer* dst, uint64_t dstOffset
 bool CommandBufferValidation::ValidateTransferQueue(const TextureDescriptor& texture, const TextureRegion2D& image, uint64_t bufferOffset, std::string_view operation) const noexcept {
 #ifdef RADRAY_ENABLE_VULKAN
     if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
-        const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->_cmdPool->_queue;
-        if (!vulkan::IsBufferImageTransferSupported(texture, image, bufferOffset, queue->_queueFlags, queue->_minImageTransferGranularity))
+        const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue;
+        if (!vulkan::IsBufferImageTransferSupported(texture, image, bufferOffset, queue->QueueFlags, queue->MinImageTransferGranularity))
             return Context->Reject(operation, "buffer offset or image region violates queue family transfer limits");
     }
 #endif
@@ -1376,7 +1375,7 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
         if (!std::has_single_bit(range.Aspects.value())) return Context->Reject(operation, "D3D12 buffer-texture copies require exactly one aspect");
         if (offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) return Context->Reject(operation, "texture-buffer copy offset is not aligned");
         const auto* device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
-        const auto& nativeDesc = static_cast<d3d12::TextureD3D12*>(nativeTexture.Get())->_rawDesc;
+        const auto& nativeDesc = static_cast<d3d12::TextureD3D12*>(nativeTexture.Get())->RawDesc;
         const auto plane = range.Aspects == TextureAspect::Stencil ? 1u : 0u;
         const auto layers = Is3D(t) ? 1u : t.DepthOrArraySize;
         uint64_t end = offset;
@@ -1385,7 +1384,7 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
                 end = Align(end, uint64_t{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT});
                 D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
                 uint64_t bytes{};
-                device->_device->GetCopyableFootprints(&nativeDesc, D3D12CalcSubresource(mip, layer, plane, t.MipLevels, layers), 1, end, &footprint, nullptr, nullptr, &bytes);
+                device->Device->GetCopyableFootprints(&nativeDesc, D3D12CalcSubresource(mip, layer, plane, t.MipLevels, layers), 1, end, &footprint, nullptr, nullptr, &bytes);
                 if (bytes == std::numeric_limits<uint64_t>::max() || !RangeFits(b.Size, footprint.Offset, bytes)) return Context->Reject(operation, "texture-buffer copy exceeds buffer range");
                 end = footprint.Offset + bytes;
             }
@@ -1404,7 +1403,7 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
         block = vulkan::GetTextureCopyBlockInfoVulkan(t.Format, range.Aspects);
         if (!block.BytesPerBlock) return Context->Reject(operation, "Vulkan buffer-image copies require exactly one aspect");
         if (IsDepthStencilFormat(t.Format)) {
-            const auto flags = static_cast<vulkan::CommandBufferVulkan*>(Real())->_cmdPool->_queue->_queueFlags;
+            const auto flags = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue->QueueFlags;
             if (!(flags & VK_QUEUE_GRAPHICS_BIT)) return Context->Reject(operation, "Vulkan 1.2 depth/stencil copies require a graphics queue");
             placement = std::max<uint64_t>(placement, 4);
             pitch = std::max<uint64_t>(pitch, 4);
@@ -1471,7 +1470,7 @@ void CommandBufferValidation::CopyTextureToTexture(const TextureCopyDescriptor& 
     converted.Destination = dst.Get();
 #ifdef RADRAY_ENABLE_VULKAN
     if (depthCopy && s.SampleCount > 1 && Context->NativeDevice->GetBackend() == GpuBackend::Vulkan &&
-        !(static_cast<vulkan::CommandBufferVulkan*>(Real())->_cmdPool->_queue->_queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+        !(static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue->QueueFlags & VK_QUEUE_GRAPHICS_BIT)) {
         Context->Reject("CopyTextureToTexture", "multisampled depth copy requires a graphics queue");
         return;
     }
@@ -1505,7 +1504,7 @@ void CommandBufferValidation::ResolveTexture(const TextureResolveDescriptor& des
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
         support.Format = d3d12::MapType(s.Format);
         const auto device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
-        if (FAILED(device->_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE)) {
+        if (FAILED(device->Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE)) {
             Context->Reject("ResolveTexture", "D3D12 format does not support multisample resolve");
             return;
         }
@@ -1524,11 +1523,11 @@ bool CommandBufferValidation::ValidateQueryQueue(std::string_view operation, std
         return Context->Reject(operation, "D3D12 regular timestamp heaps require a direct or compute command list");
 #ifdef RADRAY_ENABLE_VULKAN
     if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
-        const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->_cmdPool->_queue;
+        const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue;
         if (stage) {
-            if (!queue->_timestampValidBits || !vulkan::ArePipelineStagesSupportedVulkan(vulkan::MapType(*stage), queue->_queueFlags))
+            if (!queue->TimestampValidBits || !vulkan::ArePipelineStagesSupportedVulkan(vulkan::MapType(*stage), queue->QueueFlags))
                 return Context->Reject(operation, "timestamp stage or timestamps are unsupported by this Vulkan queue family");
-        } else if (!(queue->_queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+        } else if (!(queue->QueueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
             return Context->Reject(operation, "Vulkan query reset/resolve requires a graphics or compute queue");
         }
     }
@@ -1681,7 +1680,7 @@ public:
                 return Context->Reject("Submit", "wait stages must be nonempty and supported by the queue");
 #ifdef RADRAY_ENABLE_VULKAN
             if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan &&
-                !vulkan::ArePipelineStagesSupportedVulkan(vulkan::PipelineStagesToVulkan(stages), static_cast<vulkan::QueueVulkan*>(Real())->_queueFlags))
+                !vulkan::ArePipelineStagesSupportedVulkan(vulkan::PipelineStagesToVulkan(stages), static_cast<vulkan::QueueVulkan*>(Real())->QueueFlags))
                 return Context->Reject("Submit", "wait stages are unsupported by the Vulkan queue family");
 #endif
             return true;
@@ -1834,93 +1833,93 @@ public:
 class SwapChainExtensionValidation final : public SwapChainExtension {
 public:
     SwapChainExtensionValidation(shared_ptr<ValidationContext> context, SwapChainExtension* native)
-        : Context(std::move(context)), Native(native) {}
+        : _context(std::move(context)), _native(native) {}
     SwapChainSurfaceSupport QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& surface) const noexcept override {
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-        const auto native = Lookup(*Context, queue, "QuerySurfaceSupport");
+        if (_context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+        const auto native = Lookup(*_context, queue, "QuerySurfaceSupport");
         if (!native) return {.Status = SwapChainResultCode::InvalidArgument};
         if (!surface.IsValid()) {
-            Context->Reject("QuerySurfaceSupport", "invalid native surface handle");
+            _context->Reject("QuerySurfaceSupport", "invalid native surface handle");
             return {.Status = SwapChainResultCode::InvalidArgument};
         }
-        return Native->QuerySurfaceSupport(native.Get(), surface);
+        return _native->QuerySurfaceSupport(native.Get(), surface);
     }
     SwapChainCreateResult CreateSwapChain(const SwapChainDescriptor& desc) noexcept override {
-        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-        const auto queue = Lookup(*Context, desc.PresentQueue, "CreateSwapChain");
+        if (_context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+        const auto queue = Lookup(*_context, desc.PresentQueue, "CreateSwapChain");
         if (!queue) return {.Status = SwapChainResultCode::InvalidArgument};
-        if (!IsSwapChainDescriptorValid(desc) || (Context->NativeDevice->GetBackend() == GpuBackend::D3D12 && queue->GetQueueType() != QueueType::Direct)) {
-            Context->Reject("CreateSwapChain", "invalid swapchain descriptor or presentation queue");
+        if (!IsSwapChainDescriptorValid(desc) || (_context->NativeDevice->GetBackend() == GpuBackend::D3D12 && queue->GetQueueType() != QueueType::Direct)) {
+            _context->Reject("CreateSwapChain", "invalid swapchain descriptor or presentation queue");
             return {.Status = SwapChainResultCode::InvalidArgument};
         }
         auto converted = desc;
         converted.PresentQueue = queue.Get();
         if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
-            const auto old = WrapperOf<SwapChainValidation>(*Context, desc.Vulkan->OldSwapChain.Get(), "CreateSwapChain");
+            const auto old = WrapperOf<SwapChainValidation>(*_context, desc.Vulkan->OldSwapChain.Get(), "CreateSwapChain");
             if (!old || !old->CanReleaseBackBuffers("CreateSwapChain")) return {.Status = SwapChainResultCode::InvalidArgument};
             converted.Vulkan->OldSwapChain = old->Real();
         }
-        auto result = Native->CreateSwapChain(converted);
-        if (result.Value) result.Value = make_unique<SwapChainValidation>(Context, result.Value.Release());
+        auto result = _native->CreateSwapChain(converted);
+        if (result.Value) result.Value = make_unique<SwapChainValidation>(_context, result.Value.Release());
         return result;
     }
 
 private:
-    shared_ptr<ValidationContext> Context;
-    SwapChainExtension* Native;
+    shared_ptr<ValidationContext> _context;
+    SwapChainExtension* _native;
 };
 
 class ExternalResourceValidation final : public ExternalResourceExtension {
 public:
     ExternalResourceValidation(shared_ptr<ValidationContext> context, ExternalResourceExtension* native)
-        : Context(std::move(context)), Native(native) {}
-    ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override { return Native->GetDeviceIdentity(); }
-    ExternalSupport QueryBufferSupport(const BufferDescriptor& d, const ExternalResourceDescriptor& e) const noexcept override { return Native->QueryBufferSupport(d, e); }
-    ExternalSupport QueryTextureSupport(const TextureDescriptor& d, const ExternalTextureDescriptor& e) const noexcept override { return Native->QueryTextureSupport(d, e); }
-    ExternalSupport QueryFenceSupport(ExternalFenceHandleType t) const noexcept override { return Native->QueryFenceSupport(t); }
+        : _context(std::move(context)), _native(native) {}
+    ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override { return _native->GetDeviceIdentity(); }
+    ExternalSupport QueryBufferSupport(const BufferDescriptor& d, const ExternalResourceDescriptor& e) const noexcept override { return _native->QueryBufferSupport(d, e); }
+    ExternalSupport QueryTextureSupport(const TextureDescriptor& d, const ExternalTextureDescriptor& e) const noexcept override { return _native->QueryTextureSupport(d, e); }
+    ExternalSupport QueryFenceSupport(ExternalFenceHandleType t) const noexcept override { return _native->QueryFenceSupport(t); }
     ExternalResult<unique_ptr<Buffer>> CreateExportableBuffer(const BufferDescriptor& d, const ExternalResourceDescriptor& e) noexcept override {
-        auto result = Native->CreateExportableBuffer(d, e);
+        auto result = _native->CreateExportableBuffer(d, e);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Buffer>{make_unique<BufferValidation>(Context, std::get<unique_ptr<Buffer>>(std::move(result)))};
+        return unique_ptr<Buffer>{make_unique<BufferValidation>(_context, std::get<unique_ptr<Buffer>>(std::move(result)))};
     }
     ExternalResult<unique_ptr<Buffer>> ImportBuffer(BorrowedExternalHandle h, const ExternalBufferInfo& i) noexcept override {
-        auto result = Native->ImportBuffer(h, i);
+        auto result = _native->ImportBuffer(h, i);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Buffer>{make_unique<BufferValidation>(Context, std::get<unique_ptr<Buffer>>(std::move(result)))};
+        return unique_ptr<Buffer>{make_unique<BufferValidation>(_context, std::get<unique_ptr<Buffer>>(std::move(result)))};
     }
     ExternalResult<ExternalBufferExport> ExportBuffer(Buffer* object) noexcept override {
-        return Native->ExportBuffer(static_cast<BufferValidation*>(object)->Real());
+        return _native->ExportBuffer(static_cast<BufferValidation*>(object)->Real());
     }
     ExternalResult<unique_ptr<Texture>> CreateExportableTexture(const TextureDescriptor& d, const ExternalTextureDescriptor& e) noexcept override {
-        auto result = Native->CreateExportableTexture(d, e);
+        auto result = _native->CreateExportableTexture(d, e);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Texture>{make_unique<TextureValidation>(Context, std::get<unique_ptr<Texture>>(std::move(result)))};
+        return unique_ptr<Texture>{make_unique<TextureValidation>(_context, std::get<unique_ptr<Texture>>(std::move(result)))};
     }
     ExternalResult<unique_ptr<Texture>> ImportTexture(BorrowedExternalHandle h, const ExternalTextureInfo& i) noexcept override {
-        auto result = Native->ImportTexture(h, i);
+        auto result = _native->ImportTexture(h, i);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Texture>{make_unique<TextureValidation>(Context, std::get<unique_ptr<Texture>>(std::move(result)))};
+        return unique_ptr<Texture>{make_unique<TextureValidation>(_context, std::get<unique_ptr<Texture>>(std::move(result)))};
     }
     ExternalResult<ExternalTextureExport> ExportTexture(Texture* object) noexcept override {
-        return Native->ExportTexture(static_cast<TextureValidation*>(object)->Real());
+        return _native->ExportTexture(static_cast<TextureValidation*>(object)->Real());
     }
     ExternalResult<unique_ptr<Fence>> CreateExportableFence(const ExternalFenceDescriptor& d) noexcept override {
-        auto result = Native->CreateExportableFence(d);
+        auto result = _native->CreateExportableFence(d);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Fence>{make_unique<FenceValidation>(Context, std::get<unique_ptr<Fence>>(std::move(result)))};
+        return unique_ptr<Fence>{make_unique<FenceValidation>(_context, std::get<unique_ptr<Fence>>(std::move(result)))};
     }
     ExternalResult<unique_ptr<Fence>> ImportFence(BorrowedExternalHandle h, const ExternalFenceInfo& i) noexcept override {
-        auto result = Native->ImportFence(h, i);
+        auto result = _native->ImportFence(h, i);
         if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Fence>{make_unique<FenceValidation>(Context, std::get<unique_ptr<Fence>>(std::move(result)))};
+        return unique_ptr<Fence>{make_unique<FenceValidation>(_context, std::get<unique_ptr<Fence>>(std::move(result)))};
     }
     ExternalResult<ExternalFenceExport> ExportFence(Fence* object) noexcept override {
-        return Native->ExportFence(static_cast<FenceValidation*>(object)->Real());
+        return _native->ExportFence(static_cast<FenceValidation*>(object)->Real());
     }
 
 private:
-    shared_ptr<ValidationContext> Context;
-    ExternalResourceExtension* Native;
+    shared_ptr<ValidationContext> _context;
+    ExternalResourceExtension* _native;
 };
 
 class DeviceValidation final : public Device {
@@ -2250,7 +2249,7 @@ public:
         }
 #ifdef RADRAY_ENABLE_VULKAN
         if (auto native = _context->VulkanDevice) {
-            if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->_enabledFeatures, native->_extProperties.conservativeRasterization.has_value(), native->_properties.limits.strictLines)) {
+            if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->EnabledFeatures, native->ExtProperties.ConservativeRasterization.has_value(), native->Properties.limits.strictLines)) {
                 _context->Reject("CreateGraphicsPipelineState", *unsupported);
                 return nullptr;
             }

@@ -1,6 +1,6 @@
 #pragma once
 
-// GPU 契约与所有权见 docs/architecture/render-rhi.md。
+#include <radray/inline_vector.h>
 
 #include <cstddef>
 #include <concepts>
@@ -659,7 +659,7 @@ using ClearValue = std::variant<ColorClearValue, DepthStencilClearValue>;
 using GpuLogCallback = void (*)(LogLevel level, std::string_view message, void* userData);
 
 struct GpuValidationOptions {
-#if defined(RADRAY_IS_DEBUG) && !defined(NDEBUG)
+#if defined(RADRAY_IS_DEBUG)
     bool IsEnabled{true};
 #else
     bool IsEnabled{false};
@@ -942,7 +942,7 @@ struct RenderPassBeginDescriptor {
 
 /// Rasterization attachment compatibility; execution-time resolves are excluded.
 struct AttachmentSignature {
-    vector<TextureFormat> Colors;
+    InlineVector<TextureFormat, 8> Colors;
     std::optional<TextureFormat> DepthStencil;
     uint32_t Samples{1};
     friend bool operator==(const AttachmentSignature&, const AttachmentSignature&) noexcept = default;
@@ -1444,11 +1444,13 @@ protected:
 };
 
 class DeviceExtension {
+public:
+    DeviceExtension(const DeviceExtension&) = delete;
+    DeviceExtension& operator=(const DeviceExtension&) = delete;
+
 protected:
     DeviceExtension() noexcept = default;
     virtual ~DeviceExtension() noexcept = default;
-    DeviceExtension(const DeviceExtension&) = delete;
-    DeviceExtension& operator=(const DeviceExtension&) = delete;
 };
 
 class Device : public enable_shared_from_this<Device>, public GpuObject {

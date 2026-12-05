@@ -232,7 +232,7 @@ public:
 
     std::optional<Allocation> Allocate(UINT count) noexcept;
 
-    void Destroy(Allocation allocation) noexcept;
+    void Destroy(Allocation view) noexcept;
 
 private:
     void TryReleaseFreePages() noexcept;
@@ -303,7 +303,7 @@ class DXGIFactoryImpl final : public DXGIFactory {
 public:
     DXGIFactoryImpl(
         ComPtr<IDXGIFactory4> factory,
-        const DXGIFactoryDescriptor& desc,
+        DXGIFactoryDescriptor desc,
         shared_ptr<detail::DiagnosticSession> diagnostics) noexcept;
 
     ~DXGIFactoryImpl() noexcept override;
@@ -320,10 +320,10 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    ComPtr<IDXGIFactory4> _factory;
-    DXGIFactoryDescriptor _desc;
-    bool _validationEnabled{false};
-    shared_ptr<detail::DiagnosticSession> _diagnostics;
+    ComPtr<IDXGIFactory4> Factory;
+    DXGIFactoryDescriptor Desc;
+    bool ValidationEnabled{false};
+    shared_ptr<detail::DiagnosticSession> Diagnostics;
 };
 
 class DeviceD3D12 final : public Device {
@@ -344,7 +344,7 @@ public:
 
     bool IsDeviceLost() const noexcept override;
     bool MarkDeviceLost(HRESULT result, std::string_view operation) noexcept;
-    std::atomic<bool> _deviceLost{false};
+    std::atomic<bool> DeviceLost{false};
     GpuBackend GetBackend() noexcept override;
 
     Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override;
@@ -402,31 +402,32 @@ public:
 
     bool CreateQueues(const array<uint32_t, static_cast<size_t>(QueueType::MAX_COUNT)>& counts) noexcept;
 
-    ComPtr<ID3D12Device> _device;
-    ComPtr<IDXGIFactory4> _dxgiFactory;
-    ComPtr<IDXGIAdapter1> _dxgiAdapter;
-    ComPtr<D3D12MA::Allocator> _mainAlloc;
-    ComPtr<ID3D12CommandSignature> _drawIndirectSignature;
-    ComPtr<ID3D12CommandSignature> _drawIndexedIndirectSignature;
-    ComPtr<ID3D12CommandSignature> _dispatchIndirectSignature;
-    std::array<vector<unique_ptr<CmdQueueD3D12>>, (size_t)QueueType::MAX_COUNT> _queues;
-    unique_ptr<CpuDescriptorAllocator> _cpuResAlloc;
-    unique_ptr<CpuDescriptorAllocator> _cpuRtvAlloc;
-    unique_ptr<CpuDescriptorAllocator> _cpuDsvAlloc;
-    unique_ptr<CpuDescriptorAllocator> _cpuSamplerAlloc;
-    unique_ptr<GpuDescriptorAllocator> _gpuResHeap;
-    unique_ptr<GpuDescriptorAllocator> _gpuSamplerHeap;
-    SamplerTablesD3D12 _samplerTables;
-    std::atomic<uint64_t> _nextSamplerId{1};
-    std::mutex _samplerTableMutex;
-    SamplerCache _samplerCache;
-    GpuDeviceCapabilities _capabilities;
-    CD3DX12FeatureSupport _features;
-    bool _isAllowTearing = false;
-    bool _isDebugLayerEnabled = false;
+    ComPtr<ID3D12Device> Device;
+    ComPtr<IDXGIFactory4> DxgiFactory;
+    ComPtr<IDXGIAdapter1> DxgiAdapter;
+    ComPtr<D3D12MA::Allocator> MainAlloc;
+    ComPtr<ID3D12CommandSignature> DrawIndirectSignature;
+    ComPtr<ID3D12CommandSignature> DrawIndexedIndirectSignature;
+    ComPtr<ID3D12CommandSignature> DispatchIndirectSignature;
+    std::array<vector<unique_ptr<CmdQueueD3D12>>, (size_t)QueueType::MAX_COUNT> Queues;
+    unique_ptr<CpuDescriptorAllocator> CpuResAlloc;
+    unique_ptr<CpuDescriptorAllocator> CpuRtvAlloc;
+    unique_ptr<CpuDescriptorAllocator> CpuDsvAlloc;
+    unique_ptr<CpuDescriptorAllocator> CpuSamplerAlloc;
+    unique_ptr<GpuDescriptorAllocator> GpuResHeap;
+    unique_ptr<GpuDescriptorAllocator> GpuSamplerHeap;
+    SamplerTablesD3D12 SamplerTables;
+    std::atomic<uint64_t> NextBindingId{1};
+    std::mutex SamplerTableMutex;
+    SamplerCache SamplerCache;
+    GpuDeviceCapabilities Capabilities;
+    CD3DX12FeatureSupport Features;
+    bool IsAllowTearing = false;
+    bool IsDebugLayerEnabled = false;
+    bool EmitDebugGroups{};
 
-    shared_ptr<detail::DiagnosticSession> _diagnostics;
-    shared_ptr<detail::DiagnosticChannel> _diagnosticChannel;
+    shared_ptr<detail::DiagnosticSession> Diagnostics;
+    shared_ptr<detail::DiagnosticChannel> DiagnosticChannel;
 
 private:
     std::mutex _extensionMutex;
@@ -457,14 +458,14 @@ public:
     TimestampClockCalibrationResult GetTimestampClockCalibration() const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    ComPtr<ID3D12CommandQueue> _queue;
-    unique_ptr<FenceD3D12> _fence;
-    uint64_t _waitValue{0};
-    D3D12_COMMAND_LIST_TYPE _type;
+    DeviceD3D12* Device;
+    ComPtr<ID3D12CommandQueue> Queue;
+    unique_ptr<FenceD3D12> Fence;
+    uint64_t WaitValue{0};
+    D3D12_COMMAND_LIST_TYPE Type;
 #ifdef RADRAY_ENABLE_PROFILER
     // Profiler GPU timestamp context for this queue; null when profiling is disabled or unsupported.
-    void* _profilerContext{nullptr};
+    void* ProfilerContext{nullptr};
 #endif
 };
 
@@ -493,18 +494,18 @@ public:
     FenceStatus WaitWithEvents(uint64_t value, uint64_t timeoutNs, decltype(&Win32Event::Create) createEvent, RegisterEvent registerEvent) noexcept;
 
 public:
-    DeviceD3D12* _device;
-    ComPtr<ID3D12Fence> _fence;
-    mutable std::atomic<uint64_t> _lastCompletedValue{0};
-    std::mutex _eventPoolMutex;
-    size_t _eventCount{1};
+    DeviceD3D12* Device;
+    ComPtr<ID3D12Fence> Fence;
+    mutable std::atomic<uint64_t> LastCompletedValue{0};
+    std::mutex EventPoolMutex;
+    size_t EventCount{1};
     struct WaitEvent {
         Win32Event Handle;
         uint64_t ArmedValue{};
     };
-    vector<WaitEvent> _eventPool;
-    std::optional<ExternalFenceInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    vector<WaitEvent> EventPool;
+    std::optional<ExternalFenceInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class CommandAllocatorD3D12 final : public CommandAllocator {
@@ -518,9 +519,9 @@ public:
     void SetDebugName(std::string_view name) noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    CmdQueueD3D12* _queue;
-    ComPtr<ID3D12CommandAllocator> _native;
+    DeviceD3D12* Device;
+    CmdQueueD3D12* Queue;
+    ComPtr<ID3D12CommandAllocator> Native;
 };
 
 class CmdListD3D12 final : public CommandBuffer {
@@ -577,23 +578,23 @@ public:
     void ResolveQueryData(const QueryResolveDescriptor& desc) noexcept override;
 
 public:
-    DeviceD3D12* _device;
+    DeviceD3D12* Device;
 #ifdef RADRAY_ENABLE_PROFILER
-    CmdQueueD3D12* _queue;
+    CmdQueueD3D12* Queue;
 #endif
-    CommandAllocatorD3D12* _allocator;
-    ComPtr<ID3D12GraphicsCommandList> _cmdList;
-    ComPtr<ID3D12GraphicsCommandList4> _renderPassList;
-    D3D12_COMMAND_LIST_TYPE _type;
+    CommandAllocatorD3D12* Allocator;
+    ComPtr<ID3D12GraphicsCommandList> CmdList;
+    ComPtr<ID3D12GraphicsCommandList4> RenderPassList;
+    D3D12_COMMAND_LIST_TYPE Type;
 #ifdef RADRAY_ENABLE_PROFILER
     // Profiler GPU zones opened by PushDebugGroup. D3D12 forbids query resolution inside a render pass, so
     // zones open only outside one, and pops issued while a render pass is recording are deferred to
     // EndRenderPass; a merged raster group therefore reports as a single zone named after its first pass.
     struct ProfilerZoneStack;
-    unique_ptr<ProfilerZoneStack> _profilerZones;
-    bool _inRenderPass{false};
-    uint32_t _deferredZonePops{0};
-    uint32_t _suppressedZonePushes{0};
+    unique_ptr<ProfilerZoneStack> ProfilerZones;
+    bool InRenderPass{false};
+    uint32_t DeferredZonePops{0};
+    uint32_t SuppressedZonePushes{0};
 #endif
 };
 
@@ -608,9 +609,9 @@ public:
 
     CommandBuffer* GetCommandBuffer() const noexcept override;
 
-    void SetViewport(Viewport vp) noexcept override;
+    void SetViewport(Viewport viewport) noexcept override;
 
-    void SetScissor(Rect rect) noexcept override;
+    void SetScissor(Rect scissor) noexcept override;
 
     void SetStencilReference(uint8_t reference) noexcept override;
 
@@ -633,10 +634,10 @@ public:
     void DrawIndexedIndirect(Buffer* argumentBuffer, uint64_t argumentOffset, uint32_t drawCount) noexcept override;
 
 public:
-    CmdListD3D12* _cmdList;
-    vector<vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>> _resolveSubresources;
-    GraphicsPsoD3D12* _boundPso{nullptr};
-    RootSigD3D12* _boundRs{nullptr};
+    CmdListD3D12* CmdList;
+    vector<vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>> ResolveSubresources;
+    GraphicsPsoD3D12* BoundPso{nullptr};
+    RootSigD3D12* BoundRs{nullptr};
 };
 
 class CmdComputePassD3D12 final : public ComputeCommandEncoder {
@@ -661,13 +662,14 @@ public:
     void DispatchIndirect(Buffer* argumentBuffer, uint64_t argumentOffset) noexcept override;
 
 public:
-    CmdListD3D12* _cmdList;
-    ComputePsoD3D12* _boundPso{nullptr};
-    RootSigD3D12* _boundRs{nullptr};
+    CmdListD3D12* CmdList;
+    ComputePsoD3D12* BoundPso{nullptr};
+    RootSigD3D12* BoundRs{nullptr};
 };
 
 class BufferD3D12 final : public Buffer {
 public:
+    uint64_t BindingIdentity{};
     BufferD3D12(
         DeviceD3D12* device,
         ComPtr<ID3D12Resource> buf,
@@ -690,21 +692,21 @@ public:
     BufferDescriptor GetDesc() const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    ComPtr<ID3D12Resource> _buf;
-    ComPtr<D3D12MA::Allocation> _alloc;
-    D3D12_RESOURCE_DESC _rawDesc;
-    D3D12_GPU_VIRTUAL_ADDRESS _gpuAddr;
-    string _name;
-    uint64_t _reqSize{0};
-    D3D12_HEAP_TYPE _heapType{D3D12_HEAP_TYPE_DEFAULT};
-    BufferMemoryProperties _properties{.IsDeviceLocal = true};
-    MemoryType _memory{};
-    BufferUses _usage{BufferUse::UNKNOWN};
-    ResourceHints _hints{};
-    void* _mappedData{nullptr};
-    std::optional<ExternalBufferInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    DeviceD3D12* Device;
+    ComPtr<ID3D12Resource> Buf;
+    ComPtr<D3D12MA::Allocation> Alloc;
+    D3D12_RESOURCE_DESC RawDesc;
+    D3D12_GPU_VIRTUAL_ADDRESS GpuAddr;
+    string Name;
+    uint64_t ReqSize{0};
+    D3D12_HEAP_TYPE HeapType{D3D12_HEAP_TYPE_DEFAULT};
+    BufferMemoryProperties Properties{.IsDeviceLocal = true};
+    MemoryType Memory{};
+    BufferUses Usage{BufferUse::UNKNOWN};
+    ResourceHints Hints{};
+    void* MappedData{nullptr};
+    std::optional<ExternalBufferInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class QueryPoolD3D12 final : public QueryPool {
@@ -729,10 +731,10 @@ public:
     TimestampQueryCalibration GetTimestampCalibration(CommandQueue* queue) const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    ComPtr<ID3D12QueryHeap> _heap;
-    QueryType _type;
-    uint32_t _count;
+    DeviceD3D12* Device;
+    ComPtr<ID3D12QueryHeap> Heap;
+    QueryType Type;
+    uint32_t Count;
 };
 
 class TextureD3D12 final : public Texture {
@@ -751,21 +753,22 @@ public:
     TextureDescriptor GetDesc() const noexcept override;
 
 public:
-    ComPtr<ID3D12Resource> _tex;
-    ComPtr<D3D12MA::Allocation> _alloc;
-    D3D12_RESOURCE_DESC _rawDesc;
-    string _name;
-    TextureDimension _dimension{TextureDimension::UNKNOWN};
-    TextureFormat _format{TextureFormat::UNKNOWN};
-    MemoryType _memory{MemoryType::DeviceLocal};
-    TextureUses _usage{TextureUse::UNKNOWN};
-    ResourceHints _hints{ResourceHint::None};
-    std::optional<ExternalTextureInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    ComPtr<ID3D12Resource> Tex;
+    ComPtr<D3D12MA::Allocation> Alloc;
+    D3D12_RESOURCE_DESC RawDesc;
+    string Name;
+    TextureDimension Dimension{TextureDimension::UNKNOWN};
+    TextureFormat Format{TextureFormat::UNKNOWN};
+    MemoryType Memory{MemoryType::DeviceLocal};
+    TextureUses Usage{TextureUse::UNKNOWN};
+    ResourceHints Hints{ResourceHint::None};
+    std::optional<ExternalTextureInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class TextureViewD3D12 final : public TextureView {
 public:
+    uint64_t BindingIdentity{};
     TextureViewD3D12(
         DeviceD3D12* device,
         TextureD3D12* texture,
@@ -781,11 +784,11 @@ public:
     TextureViewDescriptor GetDesc() const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    TextureD3D12* _texture;
-    CpuDescriptorHeapViewRAII _heapView;
-    TextureViewDescriptor _desc;
-    DXGI_FORMAT _rawFormat;
+    DeviceD3D12* Device;
+    TextureD3D12* Texture;
+    CpuDescriptorHeapViewRAII HeapView;
+    TextureViewDescriptor Desc;
+    DXGI_FORMAT RawFormat;
 };
 
 class Dxil final : public Shader {
@@ -797,8 +800,8 @@ public:
         TIter begin,
         TIter end,
         ShaderStages stages) noexcept
-        : _dxil{begin, end},
-          _stages(stages) {}
+        : Bytecode{begin, end},
+          Stages(stages) {}
     ~Dxil() noexcept override = default;
 
     bool IsValid() const noexcept override;
@@ -810,8 +813,8 @@ public:
     D3D12_SHADER_BYTECODE ToByteCode() const noexcept;
 
 public:
-    vector<byte> _dxil;
-    ShaderStages _stages{ShaderStage::UNKNOWN};
+    vector<byte> Bytecode;
+    ShaderStages Stages{ShaderStage::UNKNOWN};
 };
 
 // Group-local descriptor storage is independent of pipeline root parameter indices.
@@ -839,11 +842,11 @@ public:
     void Destroy() noexcept override;
     void SetDebugName(std::string_view name) noexcept override;
     BindingGroupLayoutDescriptor GetDesc() const noexcept override;
-    DeviceD3D12* _device{nullptr};
-    vector<BindingDescriptor> _bindings;
-    vector<ShaderParameterSetLayoutEntryD3D12> _entries;
-    vector<DescriptorTableBindingD3D12> _tables;
-    vector<uint32_t> _rootOrder;
+    DeviceD3D12* Device{nullptr};
+    vector<BindingDescriptor> Bindings;
+    vector<ShaderParameterSetLayoutEntryD3D12> Entries;
+    vector<DescriptorTableBindingD3D12> Tables;
+    vector<uint32_t> RootOrder;
 };
 struct ShaderParameterGroupLayoutD3D12 {
     uint32_t GroupSlot{0};
@@ -889,13 +892,13 @@ public:
     void SetDebugName(std::string_view name) noexcept override;
     PipelineLayoutDescriptor GetDesc() const noexcept override;
     Nullable<const ShaderParameterGroupLayoutD3D12*> FindParameterGroup(uint32_t groupSlot) const noexcept;
-    DeviceD3D12* _device{nullptr};
-    vector<PipelineLayoutGroupDescriptor> _groups;
-    vector<PushConstantDescriptor> _pushes;
-    vector<ShaderParameterGroupLayoutD3D12> _parameterGroups;
-    vector<PushConstantBindingD3D12> _pushConstantBindings;
-    ComPtr<ID3D12RootSignature> _rootSignature;
-    Hash128 _serializedHash{};
+    DeviceD3D12* Device{nullptr};
+    vector<PipelineLayoutGroupDescriptor> Groups;
+    vector<PushConstantDescriptor> Pushes;
+    vector<ShaderParameterGroupLayoutD3D12> ParameterGroups;
+    vector<PushConstantBindingD3D12> PushConstantBindings;
+    ComPtr<ID3D12RootSignature> RootSignature;
+    Hash128 SerializedHash{};
 };
 
 class ShaderParameterSetD3D12 final : public ShaderParameterSet {
@@ -918,23 +921,23 @@ private:
     void ReleaseSamplerTableLocked(DescriptorTableStorageD3D12& storage) noexcept;
 
 public:
-    DeviceD3D12* _device{nullptr};
-    BindingGroupLayoutD3D12* _layout{nullptr};
+    DeviceD3D12* Device{nullptr};
+    BindingGroupLayoutD3D12* Layout{nullptr};
     // root descriptor 的 GPU 地址，与所属组的 _rootOrder 一一对应：
     // 第 i 项对应 _entries[_rootOrder[i]]，不是原生 root parameter 下标。
     // Set 写入 buffer GPU 地址 + BufferRange.Offset；Bind 时再加本次 dynamic offset。
     // 创建时为 0，使用前必须 Set；descriptor table 的参数不存放在这里。
-    vector<D3D12_GPU_VIRTUAL_ADDRESS> _rootBindings;
-    vector<DescriptorTableStorageD3D12> _tables;
+    vector<D3D12_GPU_VIRTUAL_ADDRESS> RootBindings;
+    vector<DescriptorTableStorageD3D12> Tables;
     // 以下三个数组是 FlushWrites 稀疏批量复制的临时参数，长度相同，第 i 项对应同一段 dirty range。
     // 每处理一个需要稀疏复制的 table 时重新填充，保留容量复用；不是持久的 dirty 状态。
     // 源区间起点：该 table 的 CPU mirror 中，每段 dirty range 第一个 descriptor 的 CPU handle。
-    vector<D3D12_CPU_DESCRIPTOR_HANDLE> _copySources;
+    vector<D3D12_CPU_DESCRIPTOR_HANDLE> CopySources;
     // 目标区间起点：该 table 的 shader-visible 区间中对应位置的 CPU handle。
     // CopyDescriptors 的源和目标均使用 CPU handle；命令绑定 table 时才使用 GPU handle。
-    vector<D3D12_CPU_DESCRIPTOR_HANDLE> _copyDestinations;
+    vector<D3D12_CPU_DESCRIPTOR_HANDLE> CopyDestinations;
     // 每段复制的 descriptor 个数，同时用作源区间和目标区间长度；单位不是字节。
-    vector<UINT> _copyCounts;
+    vector<UINT> CopyCounts;
 };
 
 class PipelineCacheD3D12 final : public PipelineCache {
@@ -945,11 +948,11 @@ public:
     vector<byte> GetData() const noexcept override;
 
     // The driver borrows these bytes until the library is released.
-    vector<byte> _initialData;
-    ComPtr<ID3D12PipelineLibrary1> _library;
-    mutable std::mutex _mutex;
-    bool _live{true};
-    uint64_t _adapter, _driver;
+    vector<byte> InitialData;
+    ComPtr<ID3D12PipelineLibrary1> Library;
+    mutable std::mutex Mutex;
+    bool Live{true};
+    uint64_t Adapter, Driver;
 };
 
 class GraphicsPsoD3D12 final : public GraphicsPipelineState {
@@ -971,11 +974,11 @@ public:
     Nullable<PipelineLayout*> GetLayout() const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    RootSigD3D12* _layout;
-    ComPtr<ID3D12PipelineState> _pso;
-    std::array<std::optional<uint32_t>, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> _vertexStrides{};
-    D3D12_PRIMITIVE_TOPOLOGY _topo;
+    DeviceD3D12* Device;
+    RootSigD3D12* Layout;
+    ComPtr<ID3D12PipelineState> Pso;
+    std::array<std::optional<uint32_t>, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexStrides{};
+    D3D12_PRIMITIVE_TOPOLOGY Topo;
 };
 
 class ComputePsoD3D12 final : public ComputePipelineState {
@@ -995,9 +998,9 @@ public:
     Nullable<PipelineLayout*> GetLayout() const noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    RootSigD3D12* _layout;
-    ComPtr<ID3D12PipelineState> _pso;
+    DeviceD3D12* Device;
+    RootSigD3D12* Layout;
+    ComPtr<ID3D12PipelineState> Pso;
 };
 
 class SamplerD3D12 final : public Sampler {
@@ -1014,10 +1017,10 @@ public:
     void SetDebugName(std::string_view name) noexcept override;
 
 public:
-    DeviceD3D12* _device;
-    CpuDescriptorHeapViewRAII _samplerView;
-    const uint64_t _samplerId;
-    string _name;
+    DeviceD3D12* Device;
+    CpuDescriptorHeapViewRAII SamplerView;
+    const uint64_t SamplerId;
+    string Name;
 };
 
 Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc);

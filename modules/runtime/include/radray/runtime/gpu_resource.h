@@ -4,8 +4,6 @@
 #include <mutex>
 #include <utility>
 
-// GPU 资源所有权、上传与持久状态契约见 docs/architecture/runtime.md。
-
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
@@ -37,7 +35,7 @@ public:
     // device 须晚于缓冲销毁。
     // 调用方负责持有缓冲直到全部 GPU 使用和命令存储引用结束。
     static Nullable<IntrusivePtr<GpuBuffer>> Create(gpu::Device& device, const GpuBufferDescriptor& desc);
-    ~GpuBuffer() noexcept override;
+    ~GpuBuffer() noexcept ;
 
     gpu::Buffer* GetBuffer() const noexcept;
     const GpuBufferDescriptor& GetDesc() const noexcept;
@@ -85,7 +83,7 @@ class GpuTexture final : public ThreadSafeRefCountedBase<GpuTexture> {
 public:
     // device 必须晚于纹理销毁；调用方负责持有纹理直到全部 GPU 使用和命令存储引用结束。
     static Nullable<IntrusivePtr<GpuTexture>> Create(gpu::Device& device, const GpuTextureDescriptor& desc);
-    ~GpuTexture() noexcept override;
+    ~GpuTexture() noexcept ;
 
     gpu::Texture* GetTexture() const noexcept;
     Nullable<gpu::TextureView*> GetDefaultView() const noexcept;

@@ -111,7 +111,7 @@ std::optional<std::pair<uint32_t, BestFitAllocator::Allocation>> AllocateRange(G
     const auto index = static_cast<uint32_t>(slot);
     uint64_t byteLimit = storage.Device.GetCapabilities().Limits.MaxBufferSize;
     if (!byteLimit) byteLimit = std::numeric_limits<uint64_t>::max();
-    if (input) byteLimit = std::min<uint64_t>(byteLimit, std::numeric_limits<uint32_t>::max());
+    byteLimit = std::min<uint64_t>(byteLimit, std::numeric_limits<uint32_t>::max());
     const auto capacity = static_cast<uint32_t>(std::min<uint64_t>(std::max(storage.TargetPageCapacity(index), count), byteLimit / storage.Stride));
     if (capacity < count) return std::nullopt;
     auto page = CreateCommittedPage(storage, index, capacity, input);

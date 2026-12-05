@@ -203,38 +203,38 @@ static void EnableProcessDpiAwareness() noexcept {
 }
 
 static void ApplyWindowStyles(Win32Window* window) noexcept {
-    if (window == nullptr || window->_hwnd == nullptr) {
+    if (window == nullptr || window->Hwnd == nullptr) {
         return;
     }
 
-    DWORD style = BuildWindowStyle(window->_decorated, window->_resizable);
-    DWORD exStyle = BuildWindowExStyle(window->_showInTaskbar, window->_topMost);
+    DWORD style = BuildWindowStyle(window->Decorated, window->Resizable);
+    DWORD exStyle = BuildWindowExStyle(window->ShowInTaskbar, window->TopMost);
 
-    const auto oldStyle = static_cast<DWORD>(::GetWindowLongPtrW(window->_hwnd, GWL_STYLE));
-    const auto oldExStyle = static_cast<DWORD>(::GetWindowLongPtrW(window->_hwnd, GWL_EXSTYLE));
+    const auto oldStyle = static_cast<DWORD>(::GetWindowLongPtrW(window->Hwnd, GWL_STYLE));
+    const auto oldExStyle = static_cast<DWORD>(::GetWindowLongPtrW(window->Hwnd, GWL_EXSTYLE));
     style |= oldStyle & (WS_VISIBLE | WS_DISABLED | WS_MINIMIZE | WS_MAXIMIZE);
     exStyle |= oldExStyle & WS_EX_LAYERED;
 
-    if (!window->_isFullscreen && style == oldStyle && exStyle == oldExStyle) {
+    if (!window->IsFullscreen && style == oldStyle && exStyle == oldExStyle) {
         return;
     }
 
-    if (!window->_isFullscreen) {
-        ::SetWindowLongPtrW(window->_hwnd, GWL_STYLE, static_cast<LONG_PTR>(style));
-        ::SetWindowLongPtrW(window->_hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle));
-        window->_windowedStyle = style;
-        window->_windowedExStyle = exStyle;
+    if (!window->IsFullscreen) {
+        ::SetWindowLongPtrW(window->Hwnd, GWL_STYLE, static_cast<LONG_PTR>(style));
+        ::SetWindowLongPtrW(window->Hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle));
+        window->WindowedStyle = style;
+        window->WindowedExStyle = exStyle;
         ::SetWindowPos(
-            window->_hwnd,
-            window->_topMost ? HWND_TOPMOST : HWND_NOTOPMOST,
+            window->Hwnd,
+            window->TopMost ? HWND_TOPMOST : HWND_NOTOPMOST,
             0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         return;
     }
 
     ::SetWindowPos(
-        window->_hwnd,
-        window->_topMost ? HWND_TOPMOST : HWND_NOTOPMOST,
+        window->Hwnd,
+        window->TopMost ? HWND_TOPMOST : HWND_NOTOPMOST,
         0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
@@ -256,40 +256,40 @@ static bool GetClientState(HWND hwnd, POINT& pos, int& width, int& height) noexc
 }
 
 static void RememberClientState(Win32Window* window, POINT pos, int width, int height) noexcept {
-    window->_lastClientPos = pos;
-    window->_lastClientWidth = width;
-    window->_lastClientHeight = height;
-    window->_hasLastClientState = true;
+    window->LastClientPos = pos;
+    window->LastClientWidth = width;
+    window->LastClientHeight = height;
+    window->HasLastClientState = true;
 }
 
 static void RefreshClientState(Win32Window* window) noexcept {
-    if (window == nullptr || window->_hwnd == nullptr) {
+    if (window == nullptr || window->Hwnd == nullptr) {
         return;
     }
 
     POINT pos{};
     int width = 0;
     int height = 0;
-    if (GetClientState(window->_hwnd, pos, width, height)) {
+    if (GetClientState(window->Hwnd, pos, width, height)) {
         RememberClientState(window, pos, width, height);
     }
 }
 
 static void EmitWindowPosChanged(Win32Window* window, bool forceResized) noexcept {
-    if (window == nullptr || window->_hwnd == nullptr) {
+    if (window == nullptr || window->Hwnd == nullptr) {
         return;
     }
 
     POINT pos{};
     int width = 0;
     int height = 0;
-    if (!GetClientState(window->_hwnd, pos, width, height)) {
+    if (!GetClientState(window->Hwnd, pos, width, height)) {
         return;
     }
 
-    const bool hadState = window->_hasLastClientState;
-    const bool moved = !hadState || pos.x != window->_lastClientPos.x || pos.y != window->_lastClientPos.y;
-    const bool resized = !hadState || width != window->_lastClientWidth || height != window->_lastClientHeight;
+    const bool hadState = window->HasLastClientState;
+    const bool moved = !hadState || pos.x != window->LastClientPos.x || pos.y != window->LastClientPos.y;
+    const bool resized = !hadState || width != window->LastClientWidth || height != window->LastClientHeight;
     RememberClientState(window, pos, width, height);
 
     if (moved) {
@@ -299,16 +299,16 @@ static void EmitWindowPosChanged(Win32Window* window, bool forceResized) noexcep
         return;
     }
 
-    if (window->_inModalLoop > 0 && !window->_deferEvents) {
-        window->_sizeMoveResized = true;
+    if (window->InModalLoop > 0 && !window->DeferEvents) {
+        window->SizeMoveResized = true;
     } else {
         window->EmitEvent({.Type = Win32WindowEvent::Kind::Resize, .X = width, .Y = height});
     }
 }
 
 void Win32Window::EmitEvent(Win32WindowEvent event) noexcept {
-    if (_deferEvents) {
-        if (_eventPump != nullptr) _eventPump->Enqueue(this, std::move(event));
+    if (DeferEvents) {
+        if (EventPump != nullptr) EventPump->Enqueue(this, std::move(event));
     } else {
         DeliverEvent(event);
     }
@@ -324,8 +324,8 @@ void Win32Window::DeliverEvent(const Win32WindowEvent& event) noexcept {
         case Kind::Text: _eventTextInput(std::string_view{event.Text.c_str(), event.Text.size()}); break;
         case Kind::Focus: _eventFocused(event.X != 0); break;
         case Kind::Close:
-            if (!_deferEvents || !_closeDelivered) {
-                _closeDelivered = true;
+            if (!DeferEvents || !CloseDelivered) {
+                CloseDelivered = true;
                 _eventCloseRequested();
             }
             break;
@@ -365,8 +365,8 @@ void Win32EventPump::PumpNativeEvents(uint32_t limit) noexcept {
 }
 
 void Win32EventPump::Enqueue(Win32Window* window, Win32WindowEvent event) noexcept {
-    if (_acceptEvents && window->_registration != 0)
-        _pending.push_back({_nextSequence++, window->_registration, std::move(event)});
+    if (_acceptEvents && window->Registration != 0)
+        _pending.push_back({_nextSequence++, window->Registration, std::move(event)});
 }
 
 void Win32EventPump::DispatchPendingEvents(const std::function<bool()>& canDispatch) noexcept {
@@ -377,7 +377,7 @@ void Win32EventPump::DispatchPendingEvents(const std::function<bool()>& canDispa
         auto pending = std::move(_pending.front());
         _pending.pop_front();
         auto found = std::ranges::find_if(_windows, [&](NativeWindow* window) {
-            return static_cast<Win32Window*>(window)->_registration == pending.Registration;
+            return static_cast<Win32Window*>(window)->Registration == pending.Registration;
         });
         if (found != _windows.end()) static_cast<Win32Window*>(*found)->DeliverEvent(pending.Event);
     }
@@ -390,7 +390,7 @@ void Win32EventPump::StopEventDelivery() noexcept {
     // Let native menu/move loops unwind; final host destruction belongs to the outer loop.
     for (auto* registered : _windows) {
         auto* window = static_cast<Win32Window*>(registered);
-        if (window->_inModalLoop != 0) ::SendMessageW(window->_hwnd, WM_CANCELMODE, 0, 0);
+        if (window->InModalLoop != 0) ::SendMessageW(window->Hwnd, WM_CANCELMODE, 0, 0);
     }
 }
 
@@ -416,10 +416,10 @@ bool Win32EventPump::Register(NativeWindow* window) noexcept {
     }
     _windows.push_back(window);
     auto* native = static_cast<Win32Window*>(window);
-    if (native->_eventPump != nullptr) RADRAY_ABORT("Window already registered with another event pump");
-    native->_eventPump = this;
-    native->_registration = _nextRegistration++;
-    native->_deferEvents = _delivery == NativeEventDelivery::Deferred;
+    if (native->EventPump != nullptr) RADRAY_ABORT("Window already registered with another event pump");
+    native->EventPump = this;
+    native->Registration = _nextRegistration++;
+    native->DeferEvents = _delivery == NativeEventDelivery::Deferred;
     return true;
 }
 
@@ -427,13 +427,13 @@ void Win32EventPump::Unregister(NativeWindow* window) noexcept {
     auto iter = std::ranges::find(_windows, window);
     if (iter != _windows.end()) {
         auto win32Window = static_cast<Win32Window*>(window);
-        if (win32Window->_hwnd != nullptr) {
-            ::KillTimer(win32Window->_hwnd, GetModalLoopTimerId());
-            win32Window->_inModalLoop = 0;
-            win32Window->_sizeMoveResized = false;
+        if (win32Window->Hwnd != nullptr) {
+            ::KillTimer(win32Window->Hwnd, GetModalLoopTimerId());
+            win32Window->InModalLoop = 0;
+            win32Window->SizeMoveResized = false;
         }
-        win32Window->_eventPump = nullptr;
-        const auto registration = std::exchange(win32Window->_registration, 0);
+        win32Window->EventPump = nullptr;
+        const auto registration = std::exchange(win32Window->Registration, 0);
         std::erase_if(_pending, [registration](const auto& event) { return event.Registration == registration; });
         _windows.erase(iter);
     }
@@ -453,14 +453,14 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_NCHITTEST: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
-            if (window && window->_inputPassthrough) {
+            if (window && window->InputPassthrough) {
                 return HTTRANSPARENT;
             }
             return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
         }
         case WM_MOUSEACTIVATE: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
-            if (window && !window->_focusOnClick) {
+            if (window && !window->FocusOnClick) {
                 return MA_NOACTIVATE;
             }
             return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
@@ -469,9 +469,9 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_ENTERMENULOOP: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                ++window->_inModalLoop;
-                if (window->_inModalLoop == 1) {
-                    window->_sizeMoveResized = false;
+                ++window->InModalLoop;
+                if (window->InModalLoop == 1) {
+                    window->SizeMoveResized = false;
                     RefreshClientState(window);
                     ::SetTimer(hWnd, GetModalLoopTimerId(), USER_TIMER_MINIMUM, nullptr);
                 }
@@ -481,8 +481,8 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_TIMER: {
             if (wParam == GetModalLoopTimerId()) {
                 auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
-                if (window != nullptr && window->_eventPump != nullptr) {
-                    window->_eventPump->EventModalLoopTick()(window);
+                if (window != nullptr && window->EventPump != nullptr) {
+                    window->EventPump->EventModalLoopTick()(window);
                 }
                 return 0;
             }
@@ -506,25 +506,25 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_EXITMENULOOP: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                if (window->_inModalLoop > 0) {
-                    --window->_inModalLoop;
+                if (window->InModalLoop > 0) {
+                    --window->InModalLoop;
                 }
-                if (window->_inModalLoop != 0) {
+                if (window->InModalLoop != 0) {
                     return 0;
                 }
 
                 ::KillTimer(hWnd, GetModalLoopTimerId());
 
-                const bool sizeMoveResized = window->_sizeMoveResized;
-                window->_sizeMoveResized = false;
+                const bool sizeMoveResized = window->SizeMoveResized;
+                window->SizeMoveResized = false;
 
                 POINT pos{};
                 int width = 0;
                 int height = 0;
                 if (GetClientState(hWnd, pos, width, height)) {
-                    const bool hadState = window->_hasLastClientState;
-                    const bool moved = !hadState || pos.x != window->_lastClientPos.x || pos.y != window->_lastClientPos.y;
-                    const bool resized = !hadState || width != window->_lastClientWidth || height != window->_lastClientHeight;
+                    const bool hadState = window->HasLastClientState;
+                    const bool moved = !hadState || pos.x != window->LastClientPos.x || pos.y != window->LastClientPos.y;
+                    const bool resized = !hadState || width != window->LastClientWidth || height != window->LastClientHeight;
                     RememberClientState(window, pos, width, height);
 
                     if (moved) {
@@ -541,8 +541,8 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 if (static_cast<UINT>(wParam) == SIZE_MINIMIZED) {
-                    window->_inModalLoop = 0;
-                    window->_sizeMoveResized = false;
+                    window->InModalLoop = 0;
+                    window->SizeMoveResized = false;
                     ::KillTimer(hWnd, GetModalLoopTimerId());
                 }
                 EmitWindowPosChanged(window, false);
@@ -559,7 +559,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_SETCURSOR: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && LOWORD(lParam) == HTCLIENT) {
-                window->SetCursor(window->_cursor);
+                window->SetCursor(window->Cursor);
                 return TRUE;
             }
             break;
@@ -601,19 +601,19 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && wParam > 0) {
                 if (IsHighSurrogate(wParam)) {
-                    window->_highSurrogate = static_cast<wchar_t>(wParam);
+                    window->HighSurrogate = static_cast<wchar_t>(wParam);
                 } else {
                     wstring utf16;
                     if (IsLowSurrogate(wParam)) {
-                        if (window->_highSurrogate != 0) {
-                            utf16.push_back(window->_highSurrogate);
+                        if (window->HighSurrogate != 0) {
+                            utf16.push_back(window->HighSurrogate);
                             utf16.push_back(static_cast<wchar_t>(wParam));
                         }
                     } else {
                         utf16.push_back(static_cast<wchar_t>(wParam));
                     }
 
-                    window->_highSurrogate = 0;
+                    window->HighSurrogate = 0;
                     EmitTextInputUtf16(window, utf16);
                 }
             }
@@ -625,7 +625,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             }
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                window->_highSurrogate = 0;
+                window->HighSurrogate = 0;
                 EmitTextInputCodepoint(window, static_cast<uint32_t>(wParam));
             }
             return 0;
@@ -640,7 +640,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_KILLFOCUS: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                window->_highSurrogate = 0;
+                window->HighSurrogate = 0;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Focus, .X = 0});
             }
             return 0;
@@ -648,8 +648,8 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_DESTROY: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                if (window->_eventPump != nullptr) window->_eventPump->Unregister(window);
-                window->_hwnd = nullptr;
+                if (window->EventPump != nullptr) window->EventPump->Unregister(window);
+                window->Hwnd = nullptr;
             }
             ::RemoveProp(hWnd, RADRAY_WIN32_WINDOW_PROP);
             return 0;
@@ -657,7 +657,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_CLOSE: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                window->_closeRequested = true;
+                window->CloseRequested = true;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Close});
             }
             return 0;
@@ -724,13 +724,13 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             };
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                if (!window->_trackingMouseLeave) {
+                if (!window->TrackingMouseLeave) {
                     TRACKMOUSEEVENT trackMouseEvent{};
                     trackMouseEvent.cbSize = sizeof(trackMouseEvent);
                     trackMouseEvent.dwFlags = TME_LEAVE;
                     trackMouseEvent.hwndTrack = hWnd;
                     if (::TrackMouseEvent(&trackMouseEvent) != 0) {
-                        window->_trackingMouseLeave = true;
+                        window->TrackingMouseLeave = true;
                     }
                 }
                 int x = static_cast<short>(LOWORD(lParam));
@@ -743,7 +743,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_MOUSELEAVE: {
             auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
-                window->_trackingMouseLeave = false;
+                window->TrackingMouseLeave = false;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Leave});
             }
             return 0;
@@ -799,7 +799,7 @@ WndClassRAII::~WndClassRAII() noexcept {
 
 ATOM WndClassRAII::GetClass() const noexcept { return _clazz; }
 
-std::wstring_view WndClassRAII::GetName() const noexcept { return _name; }
+const wstring& WndClassRAII::GetName() const noexcept { return _name; }
 
 HINSTANCE WndClassRAII::GetHInstance() const noexcept { return _hInstance; }
 
@@ -854,28 +854,28 @@ Nullable<unique_ptr<Win32Window>> Win32Window::Create(const Win32WindowCreateDes
     }
 
     auto win = std::make_unique<Win32Window>();
-    win->_resizable = desc.Resizable;
-    win->_decorated = desc.Decorated;
-    win->_showInTaskbar = desc.ShowInTaskbar;
-    win->_topMost = desc.TopMost;
-    win->_activateOnShow = desc.ActivateOnShow;
-    win->_focusOnClick = desc.FocusOnClick;
-    win->_inputPassthrough = desc.InputPassthrough;
-    win->_ownerHwnd = ExtractOwnerHwnd(desc.OwnerWindow);
+    win->Resizable = desc.Resizable;
+    win->Decorated = desc.Decorated;
+    win->ShowInTaskbar = desc.ShowInTaskbar;
+    win->TopMost = desc.TopMost;
+    win->ActivateOnShow = desc.ActivateOnShow;
+    win->FocusOnClick = desc.FocusOnClick;
+    win->InputPassthrough = desc.InputPassthrough;
+    win->OwnerHwnd = ExtractOwnerHwnd(desc.OwnerWindow);
 
-    DWORD style = BuildWindowStyle(win->_decorated, win->_resizable);
+    DWORD style = BuildWindowStyle(win->Decorated, win->Resizable);
     if (desc.StartMaximized) {
         style |= WS_MAXIMIZE;
     }
 
-    DWORD exStyle = BuildWindowExStyle(win->_showInTaskbar, win->_topMost);
+    DWORD exStyle = BuildWindowExStyle(win->ShowInTaskbar, win->TopMost);
 
     int x = (desc.X < 0) ? CW_USEDEFAULT : desc.X;
     int y = (desc.Y < 0) ? CW_USEDEFAULT : desc.Y;
     int w = desc.Width;
     int h = desc.Height;
 
-    if (win->_decorated) {
+    if (win->Decorated) {
         RECT rc{0, 0, w, h};
         AdjustWindowRectForWindowDpi(nullptr, &rc, style, exStyle);
         w = rc.right - rc.left;
@@ -889,12 +889,12 @@ Nullable<unique_ptr<Win32Window>> Win32Window::Create(const Win32WindowCreateDes
     }
     HWND hwnd = ::CreateWindowEx(
         exStyle,
-        g_wndClass->GetName().data(),
+        g_wndClass->GetName().c_str(),
         title->c_str(),
         style,
         x, y,
         w, h,
-        win->_ownerHwnd,
+        win->OwnerHwnd,
         nullptr,
         g_wndClass->GetHInstance(),
         win.get());
@@ -904,15 +904,15 @@ Nullable<unique_ptr<Win32Window>> Win32Window::Create(const Win32WindowCreateDes
         RADRAY_ERR_LOG("CreateWindowEx failed: {}", fmtErr);
         return nullptr;
     }
-    win->_hwnd = hwnd;
+    win->Hwnd = hwnd;
     {
         RECT rc{};
         ::GetWindowRect(hwnd, &rc);
-        win->_windowedRect = rc;
+        win->WindowedRect = rc;
     }
     RefreshClientState(win.get());
-    win->_windowedStyle = style;
-    win->_windowedExStyle = exStyle;
+    win->WindowedStyle = style;
+    win->WindowedExStyle = exStyle;
 
     if (desc.StartVisible) {
         int showCommand = desc.StartMaximized ? SW_MAXIMIZE : (desc.ActivateOnShow ? SW_SHOW : SW_SHOWNA);
@@ -931,14 +931,14 @@ Nullable<unique_ptr<Win32Window>> Win32Window::Create(const Win32WindowCreateDes
     return win;
 }
 
-Win32Window::Win32Window() noexcept {}
+Win32Window::Win32Window() noexcept = default;
 
 Win32Window::~Win32Window() noexcept {
     this->DestroyImpl();
 }
 
 bool Win32Window::IsValid() const noexcept {
-    return _hwnd != nullptr;
+    return Hwnd != nullptr;
 }
 
 void Win32Window::Destroy() noexcept {
@@ -946,67 +946,67 @@ void Win32Window::Destroy() noexcept {
 }
 
 void Win32Window::DestroyImpl() noexcept {
-    if (_eventPump != nullptr) _eventPump->Unregister(this);
-    if (_hwnd) {
+    if (EventPump != nullptr) EventPump->Unregister(this);
+    if (Hwnd) {
         EventBeforeSurfaceChange()();
-        ::DestroyWindow(_hwnd);
-        _hwnd = nullptr;
+        ::DestroyWindow(Hwnd);
+        Hwnd = nullptr;
     }
 }
 
 bool Win32Window::ShouldClose() const noexcept {
-    return _closeRequested;
+    return CloseRequested;
 }
 
 NativeWindowHandle Win32Window::GetNativeHandler() const noexcept {
-    return {.Type = NativeWindowType::Win32HWND, .Handle = _hwnd};
+    return {.Type = NativeWindowType::Win32HWND, .Handle = Hwnd};
 }
 
 Eigen::Vector2i Win32Window::GetSize() const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return Eigen::Vector2i{0, 0};
     }
     RECT rc;
-    ::GetClientRect(_hwnd, &rc);
+    ::GetClientRect(Hwnd, &rc);
     return Eigen::Vector2i{rc.right - rc.left, rc.bottom - rc.top};
 }
 
 Eigen::Vector2i Win32Window::GetPosition() const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return Eigen::Vector2i{0, 0};
     }
     POINT pos{0, 0};
-    ::ClientToScreen(_hwnd, &pos);
+    ::ClientToScreen(Hwnd, &pos);
     return Eigen::Vector2i{pos.x, pos.y};
 }
 
 bool Win32Window::IsMinimized() const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return false;
     }
-    return ::IsIconic(_hwnd) != 0;
+    return ::IsIconic(Hwnd) != 0;
 }
 
 bool Win32Window::IsVisible() const noexcept {
-    return _hwnd != nullptr && ::IsWindowVisible(_hwnd) != 0;
+    return Hwnd != nullptr && ::IsWindowVisible(Hwnd) != 0;
 }
 
 bool Win32Window::IsFocused() const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return false;
     }
-    return ::GetForegroundWindow() == _hwnd;
+    return ::GetForegroundWindow() == Hwnd;
 }
 
 void Win32Window::SetSize(int width, int height) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
     if (width <= 0 || height <= 0) {
         RADRAY_ERR_LOG("invalid window size: {}x{}", width, height);
         return;
     }
-    if (_isFullscreen) {
+    if (IsFullscreen) {
         RADRAY_ERR_LOG("cannot set size when in fullscreen mode");
         return;
     }
@@ -1016,19 +1016,19 @@ void Win32Window::SetSize(int width, int height) noexcept {
     }
     EventBeforeSurfaceChange()();
     RECT rc{0, 0, width, height};
-    DWORD style = ::GetWindowLong(_hwnd, GWL_STYLE);
-    DWORD exStyle = ::GetWindowLong(_hwnd, GWL_EXSTYLE);
-    AdjustWindowRectForWindowDpi(_hwnd, &rc, style, exStyle);
+    DWORD style = ::GetWindowLong(Hwnd, GWL_STYLE);
+    DWORD exStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
+    AdjustWindowRectForWindowDpi(Hwnd, &rc, style, exStyle);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
-    ::SetWindowPos(_hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    ::SetWindowPos(Hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
 }
 
 void Win32Window::SetPosition(int x, int y) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
-    if (_isFullscreen) {
+    if (IsFullscreen) {
         RADRAY_ERR_LOG("cannot set position when in fullscreen mode");
         return;
     }
@@ -1038,14 +1038,14 @@ void Win32Window::SetPosition(int x, int y) noexcept {
     }
     EventBeforeSurfaceChange()();
     RECT rc{x, y, x, y};
-    DWORD style = ::GetWindowLong(_hwnd, GWL_STYLE);
-    DWORD exStyle = ::GetWindowLong(_hwnd, GWL_EXSTYLE);
-    AdjustWindowRectForWindowDpi(_hwnd, &rc, style, exStyle);
-    ::SetWindowPos(_hwnd, nullptr, rc.left, rc.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    DWORD style = ::GetWindowLong(Hwnd, GWL_STYLE);
+    DWORD exStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
+    AdjustWindowRectForWindowDpi(Hwnd, &rc, style, exStyle);
+    ::SetWindowPos(Hwnd, nullptr, rc.left, rc.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
 }
 
 void Win32Window::SetTitle(std::string_view title) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
     auto wideTitle = ToWideChar(title);
@@ -1053,137 +1053,137 @@ void Win32Window::SetTitle(std::string_view title) noexcept {
         RADRAY_ERR_LOG("failed to convert window title to UTF-16");
         return;
     }
-    ::DefWindowProcW(_hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(wideTitle->c_str()));
+    ::DefWindowProcW(Hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(wideTitle->c_str()));
 }
 
 void Win32Window::Show() noexcept {
-    this->Show(_activateOnShow ? NativeWindowShowMode::Default : NativeWindowShowMode::NoActivate);
+    this->Show(ActivateOnShow ? NativeWindowShowMode::Default : NativeWindowShowMode::NoActivate);
 }
 
 void Win32Window::Show(NativeWindowShowMode mode) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
-    if (::IsWindowVisible(_hwnd) != 0 && mode == NativeWindowShowMode::NoActivate) {
+    if (::IsWindowVisible(Hwnd) != 0 && mode == NativeWindowShowMode::NoActivate) {
         return;
     }
     EventBeforeSurfaceChange()();
-    ::ShowWindow(_hwnd, mode == NativeWindowShowMode::NoActivate ? SW_SHOWNA : SW_SHOW);
-    ::UpdateWindow(_hwnd);
+    ::ShowWindow(Hwnd, mode == NativeWindowShowMode::NoActivate ? SW_SHOWNA : SW_SHOW);
+    ::UpdateWindow(Hwnd);
 }
 
 void Win32Window::Focus() noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
-    ::BringWindowToTop(_hwnd);
-    ::SetForegroundWindow(_hwnd);
-    ::SetFocus(_hwnd);
+    ::BringWindowToTop(Hwnd);
+    ::SetForegroundWindow(Hwnd);
+    ::SetFocus(Hwnd);
 }
 
 void Win32Window::SetAlpha(float alpha) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
     alpha = Clamp(alpha, 0.0f, 1.0f);
-    const DWORD exStyle = static_cast<DWORD>(::GetWindowLongPtrW(_hwnd, GWL_EXSTYLE));
+    const DWORD exStyle = static_cast<DWORD>(::GetWindowLongPtrW(Hwnd, GWL_EXSTYLE));
     if (alpha >= 1.0f && (exStyle & WS_EX_LAYERED) == 0) {
         return;
     }
     EventBeforeSurfaceChange()();
     if (alpha < 1.0f) {
-        ::SetWindowLongPtrW(_hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle | WS_EX_LAYERED));
-        ::SetLayeredWindowAttributes(_hwnd, 0, static_cast<BYTE>(255.0f * alpha), LWA_ALPHA);
+        ::SetWindowLongPtrW(Hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle | WS_EX_LAYERED));
+        ::SetLayeredWindowAttributes(Hwnd, 0, static_cast<BYTE>(255.0f * alpha), LWA_ALPHA);
     } else {
-        ::SetWindowLongPtrW(_hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle & ~WS_EX_LAYERED));
+        ::SetWindowLongPtrW(Hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle & ~WS_EX_LAYERED));
     }
 }
 
 void Win32Window::SetOwner(Nullable<NativeWindow*> owner) noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return;
     }
 
     HWND ownerHwnd = ExtractOwnerHwnd(owner);
-    if (ownerHwnd == _hwnd) {
+    if (ownerHwnd == Hwnd) {
         RADRAY_ERR_LOG("Win32Window cannot own itself");
         return;
     }
-    if (ownerHwnd == _ownerHwnd) {
+    if (ownerHwnd == OwnerHwnd) {
         return;
     }
 
     EventBeforeSurfaceChange()();
-    _ownerHwnd = ownerHwnd;
-    ::SetWindowLongPtrW(_hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(_ownerHwnd));
+    OwnerHwnd = ownerHwnd;
+    ::SetWindowLongPtrW(Hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(OwnerHwnd));
 }
 
 void Win32Window::SetDecorated(bool value) noexcept {
-    if (_decorated == value) {
+    if (Decorated == value) {
         return;
     }
     EventBeforeSurfaceChange()();
-    _decorated = value;
+    Decorated = value;
     ApplyWindowStyles(this);
 }
 
 void Win32Window::SetShowInTaskbar(bool value) noexcept {
-    if (_showInTaskbar == value) {
+    if (ShowInTaskbar == value) {
         return;
     }
     EventBeforeSurfaceChange()();
-    _showInTaskbar = value;
+    ShowInTaskbar = value;
     ApplyWindowStyles(this);
 }
 
 void Win32Window::SetTopMost(bool value) noexcept {
-    if (_topMost == value) {
+    if (TopMost == value) {
         return;
     }
     EventBeforeSurfaceChange()();
-    _topMost = value;
+    TopMost = value;
     ApplyWindowStyles(this);
 }
 
 void Win32Window::SetFocusOnClick(bool value) noexcept {
-    _focusOnClick = value;
+    FocusOnClick = value;
 }
 
 void Win32Window::SetInputPassthrough(bool value) noexcept {
-    _inputPassthrough = value;
+    InputPassthrough = value;
 }
 
 float Win32Window::GetDpiScale() const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return 1.0f;
     }
-    const UINT windowDpi = _GetDpiForWindow(_hwnd);
+    const UINT windowDpi = _GetDpiForWindow(Hwnd);
     if (windowDpi > 0) {
         return static_cast<float>(windowDpi) / 96.0f;
     }
 
-    HDC dc = ::GetDC(_hwnd);
+    HDC dc = ::GetDC(Hwnd);
     if (dc == nullptr) return 1.0f;
     const int dpi = ::GetDeviceCaps(dc, LOGPIXELSX);
-    ::ReleaseDC(_hwnd, dc);
+    ::ReleaseDC(Hwnd, dc);
     return dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
 }
 
 Eigen::Vector2i Win32Window::ClientToScreen(Eigen::Vector2i pos) const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return pos;
     }
     POINT point{pos.x(), pos.y()};
-    ::ClientToScreen(_hwnd, &point);
+    ::ClientToScreen(Hwnd, &point);
     return Eigen::Vector2i{point.x, point.y};
 }
 
 Eigen::Vector2i Win32Window::ScreenToClient(Eigen::Vector2i pos) const noexcept {
-    if (_hwnd == nullptr) {
+    if (Hwnd == nullptr) {
         return pos;
     }
     POINT point{pos.x(), pos.y()};
-    ::ScreenToClient(_hwnd, &point);
+    ::ScreenToClient(Hwnd, &point);
     return Eigen::Vector2i{point.x, point.y};
 }
 
@@ -1224,40 +1224,40 @@ sigslot::signal<>& Win32Window::EventMouseLeave() noexcept {
 }
 
 bool Win32Window::EnterFullscreen() {
-    if (_isFullscreen) return false;
-    _monitor = ::MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
+    if (IsFullscreen) return false;
+    Monitor = ::MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!::GetMonitorInfo(_monitor, &mi)) return false;
+    if (!::GetMonitorInfo(Monitor, &mi)) return false;
 
     RECT rc{};
-    ::GetWindowRect(_hwnd, &rc);
-    _windowedRect = rc;
-    _windowedStyle = ::GetWindowLong(_hwnd, GWL_STYLE);
-    _windowedExStyle = ::GetWindowLong(_hwnd, GWL_EXSTYLE);
-    ::SetWindowLong(_hwnd, GWL_STYLE, _windowedStyle & ~(WS_OVERLAPPEDWINDOW));
+    ::GetWindowRect(Hwnd, &rc);
+    WindowedRect = rc;
+    WindowedStyle = ::GetWindowLong(Hwnd, GWL_STYLE);
+    WindowedExStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
+    ::SetWindowLong(Hwnd, GWL_STYLE, WindowedStyle & ~(WS_OVERLAPPEDWINDOW));
     ::SetWindowPos(
-        _hwnd, HWND_TOP,
+        Hwnd, HWND_TOP,
         mi.rcMonitor.left, mi.rcMonitor.top,
         mi.rcMonitor.right - mi.rcMonitor.left,
         mi.rcMonitor.bottom - mi.rcMonitor.top,
         SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
-    _isFullscreen = true;
+    IsFullscreen = true;
     return true;
 }
 
 bool Win32Window::ExitFullscreen() {
-    if (!_isFullscreen) return false;
-    ::SetWindowLong(_hwnd, GWL_STYLE, _windowedStyle);
-    ::SetWindowLong(_hwnd, GWL_EXSTYLE, _windowedExStyle);
-    RECT rc = _windowedRect.load();
+    if (!IsFullscreen) return false;
+    ::SetWindowLong(Hwnd, GWL_STYLE, WindowedStyle);
+    ::SetWindowLong(Hwnd, GWL_EXSTYLE, WindowedExStyle);
+    RECT rc = WindowedRect.load();
     ::SetWindowPos(
-        _hwnd, nullptr,
+        Hwnd, nullptr,
         rc.left, rc.top,
         rc.right - rc.left,
         rc.bottom - rc.top,
         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
-    _isFullscreen = false;
+    IsFullscreen = false;
     return true;
 }
 
@@ -1414,7 +1414,7 @@ MouseButton MapWin32MSGToMouseButton(UINT msg, WPARAM wParam) noexcept {
 }
 
 bool Win32Window::SetCursor(NativeCursor cursor) noexcept {
-    _cursor = cursor;
+    Cursor = cursor;
     LPCWSTR id = IDC_ARROW;
     switch (cursor) {
         case NativeCursor::Hidden: ::SetCursor(nullptr); return true;
@@ -1448,7 +1448,7 @@ Nullable<NativeWindow*> Win32Window::GetHoveredWindow() const noexcept {
     POINT point{};
     if (!::GetCursorPos(&point)) return nullptr;
     auto* window = static_cast<Win32Window*>(::GetPropW(::WindowFromPoint(point), RADRAY_WIN32_WINDOW_PROP));
-    return window && !window->_inputPassthrough ? window : nullptr;
+    return window && !window->InputPassthrough ? window : nullptr;
 }
 vector<NativeMonitor> Win32Window::GetMonitors() const {
     vector<NativeMonitor> result;
@@ -1475,7 +1475,7 @@ vector<NativeMonitor> Win32Window::GetMonitors() const {
     return result;
 }
 std::optional<string> Win32Window::GetClipboardText() {
-    if (!::OpenClipboard(_hwnd)) return {};
+    if (!::OpenClipboard(Hwnd)) return {};
     std::optional<string> result;
     if (HANDLE handle = ::GetClipboardData(CF_UNICODETEXT)) {
         if (auto* text = static_cast<const wchar_t*>(::GlobalLock(handle))) {
@@ -1500,7 +1500,7 @@ bool Win32Window::SetClipboardText(std::string_view text) {
     std::memcpy(destination, wide->c_str(), bytes);
     ::GlobalUnlock(allocation);
     bool success = false;
-    if (::OpenClipboard(_hwnd)) {
+    if (::OpenClipboard(Hwnd)) {
         if (::EmptyClipboard()) success = ::SetClipboardData(CF_UNICODETEXT, allocation) != nullptr;
         ::CloseClipboard();
     }
@@ -1508,7 +1508,7 @@ bool Win32Window::SetClipboardText(std::string_view text) {
     return success;
 }
 bool Win32Window::SetImePosition(Eigen::Vector2i position, int lineHeight, bool visible) noexcept {
-    HIMC context = ::ImmGetContext(_hwnd);
+    HIMC context = ::ImmGetContext(Hwnd);
     if (!context) return false;
     if (visible) {
         COMPOSITIONFORM composition{};
@@ -1521,7 +1521,7 @@ bool Win32Window::SetImePosition(Eigen::Vector2i position, int lineHeight, bool 
         candidate.rcArea = {position.x(), position.y(), position.x() + 1, position.y() + lineHeight};
         ::ImmSetCandidateWindow(context, &candidate);
     }
-    ::ImmReleaseContext(_hwnd, context);
+    ::ImmReleaseContext(Hwnd, context);
     return true;
 }
 

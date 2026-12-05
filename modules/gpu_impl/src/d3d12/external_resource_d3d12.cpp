@@ -12,12 +12,12 @@
 namespace radray::gpu::d3d12 {
 namespace {
 ExternalError Fail(std::string_view op, ExternalError e, std::string_view parameters = {}) noexcept {
-    return radray::gpu::detail::LogExternalError(op, GpuBackend::D3D12, e, parameters);
+    return radray::gpu::detail::LogExternalError(op, GpuBackend::D3D12, std::move(e), parameters);
 }
 ExternalError NativeError(HRESULT hr, std::string_view operation) noexcept { return {radray::format("{} failed: {} ({:#x})", operation, GetErrorName(hr), uint32_t(hr)), ExternalNativeApi::D3D12, hr}; }
 ExternalResult<OwnedExternalHandle> Share(DeviceD3D12* device, ID3D12DeviceChild* object) noexcept {
     HANDLE handle = nullptr;
-    const HRESULT hr = device->_device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
+    const HRESULT hr = device->Device->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &handle);
     if (FAILED(hr)) return NativeError(hr, "ID3D12Device::CreateSharedHandle");
     return OwnedExternalHandle{BorrowedExternalHandle::Win32(handle)};
 }
@@ -53,21 +53,21 @@ ExternalResult<Output> ExportObject(Input* input, std::string_view operation) no
         parameters = radray::format("size={} usage={}", object->GetDesc().Size, object->GetDesc().Usage);
     else if constexpr (std::is_same_v<Input, Texture>) {
         const auto d = object->GetDesc();
-        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->_externalInfo->AllowFormatReinterpretation);
+        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->ExternalInfo->AllowFormatReinterpretation);
     }
-    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->_externalInfo->HandleType));
-    auto handle = object->_externalHandle.Duplicate();
+    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->ExternalInfo->HandleType));
+    auto handle = object->ExternalHandle.Duplicate();
     if (auto* e = std::get_if<ExternalError>(&handle)) return Fail(operation, *e, parameters);
-    return Output{*object->_externalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
+    return Output{*object->ExternalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
 }
 }  // namespace
 
 ExternalResourceD3D12::ExternalResourceD3D12(DeviceD3D12* device) noexcept : _device(device) {}
 ExternalResult<ExternalDeviceIdentity> ExternalResourceD3D12::GetDeviceIdentity() const noexcept {
     ExternalDeviceIdentity result;
-    const auto nodes = _device->_device->GetNodeCount();
+    const auto nodes = _device->Device->GetNodeCount();
     if (nodes != 1) return ExternalError{radray::format("External resources require one D3D12 node; device has {} nodes", nodes)};
-    const auto luid = _device->_device->GetAdapterLuid();
+    const auto luid = _device->Device->GetAdapterLuid();
     std::memcpy(result.Luid.data(), &luid, result.Luid.size());
     result.NodeMask = 1;
     return result;
@@ -119,27 +119,27 @@ ExternalResult<unique_ptr<Buffer>> ExternalResourceD3D12::CreateExportableBuffer
     }
     auto d = BufferDesc(desc, nativeSize);
     UINT64 padded = 0;
-    _device->_device->GetCopyableFootprints(&d, 0, 1, 0, nullptr, nullptr, nullptr, &padded);
+    _device->Device->GetCopyableFootprints(&d, 0, 1, 0, nullptr, nullptr, nullptr, &padded);
     if (padded == std::numeric_limits<uint64_t>::max()) return Fail("CreateExportableBuffer", {"GetCopyableFootprints rejected the shared buffer descriptor"}, params);
     nativeSize = std::max(nativeSize, padded);
     d.Width = nativeSize;
-    const auto allocation = _device->_device->GetResourceAllocationInfo(0, 1, &d);
+    const auto allocation = _device->Device->GetResourceAllocationInfo(0, 1, &d);
     if (allocation.SizeInBytes == std::numeric_limits<uint64_t>::max()) return Fail("CreateExportableBuffer", {"GetResourceAllocationInfo rejected the shared resource descriptor"}, params);
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     ComPtr<ID3D12Resource> native;
-    const auto hr = _device->_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("CreateExportableBuffer", NativeError(hr, "ID3D12Device::CreateCommittedResource"), params);
     auto handle = Share(_device, native.Get());
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableBuffer", *error, params);
     auto result = make_unique<BufferD3D12>(_device, std::move(native), ComPtr<D3D12MA::Allocation>{});
-    result->_reqSize = desc.Size;
-    result->_memory = desc.Memory;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints | ResourceHint::Dedicated;
-    result->_externalInfo = ExternalBufferInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::D3D12, result->GetDesc(), nativeSize, uint32_t(d.Flags), 0, {allocation.SizeInBytes, 0, true}, std::nullopt};
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(handle));
+    result->ReqSize = desc.Size;
+    result->Memory = desc.Memory;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints | ResourceHint::Dedicated;
+    result->ExternalInfo = ExternalBufferInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::D3D12, result->GetDesc(), nativeSize, uint32_t(d.Flags), 0, {allocation.SizeInBytes, 0, true}, std::nullopt};
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Buffer>{std::move(result)};
 }
 ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::CreateExportableTexture(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) noexcept {
@@ -149,25 +149,25 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::CreateExportableTextu
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("CreateExportableTexture", *error, params);
     const auto d = MakeTextureResourceDesc(desc, external.AllowFormatReinterpretation);
-    const auto allocation = _device->_device->GetResourceAllocationInfo(0, 1, &d);
+    const auto allocation = _device->Device->GetResourceAllocationInfo(0, 1, &d);
     if (allocation.SizeInBytes == std::numeric_limits<uint64_t>::max()) return Fail("CreateExportableTexture", {"GetResourceAllocationInfo rejected the shared resource descriptor"}, params);
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     ComPtr<ID3D12Resource> native;
-    const auto hr = _device->_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("CreateExportableTexture", NativeError(hr, "ID3D12Device::CreateCommittedResource"), params);
     auto handle = Share(_device, native.Get());
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableTexture", *error, params);
     auto result = make_unique<TextureD3D12>(std::move(native), ComPtr<D3D12MA::Allocation>{});
-    result->_dimension = desc.Dim;
-    result->_format = desc.Format;
-    result->_memory = desc.Memory;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints | ResourceHint::Dedicated;
-    result->_externalInfo = ExternalTextureInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::D3D12, result->GetDesc(), uint32_t(d.Format), uint32_t(d.Flags), 0, uint32_t(d.Layout), {allocation.SizeInBytes, 0, true}, std::nullopt};
-    result->_externalInfo->AllowFormatReinterpretation = external.AllowFormatReinterpretation;
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(handle));
+    result->Dimension = desc.Dim;
+    result->Format = desc.Format;
+    result->Memory = desc.Memory;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints | ResourceHint::Dedicated;
+    result->ExternalInfo = ExternalTextureInfo{external.HandleType, std::get<ExternalDeviceIdentity>(identity), GpuBackend::D3D12, result->GetDesc(), uint32_t(d.Format), uint32_t(d.Flags), 0, uint32_t(d.Layout), {allocation.SizeInBytes, 0, true}, std::nullopt};
+    result->ExternalInfo->AllowFormatReinterpretation = external.AllowFormatReinterpretation;
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Texture>{std::move(result)};
 }
 ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::CreateExportableFence(const ExternalFenceDescriptor& desc) noexcept {
@@ -177,7 +177,7 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::CreateExportableFence(c
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("CreateExportableFence", *error, params);
     ComPtr<ID3D12Fence> native;
-    const auto hr = _device->_device->CreateFence(desc.InitialValue, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->CreateFence(desc.InitialValue, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("CreateExportableFence", NativeError(hr, "ID3D12Device::CreateFence"), params);
     auto handle = Share(_device, native.Get());
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableFence", *error, params);
@@ -187,8 +187,8 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::CreateExportableFence(c
         return Fail("CreateExportableFence", {"CreateEvent failed for the shared fence", ExternalNativeApi::Win32, error}, params);
     }
     auto result = make_unique<FenceD3D12>(_device, std::move(native), std::move(*event));
-    result->_externalInfo = ExternalFenceInfo{desc.HandleType, std::get<ExternalDeviceIdentity>(identity), std::nullopt};
-    result->_externalHandle = std::get<OwnedExternalHandle>(std::move(handle));
+    result->ExternalInfo = ExternalFenceInfo{desc.HandleType, std::get<ExternalDeviceIdentity>(identity), std::nullopt};
+    result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Fence>{std::move(result)};
 }
 ExternalResult<ExternalBufferExport> ExternalResourceD3D12::ExportBuffer(Buffer* b) noexcept { return ExportObject<BufferD3D12, ExternalBufferExport>(b, "ExportBuffer"); }
@@ -206,18 +206,18 @@ ExternalResult<unique_ptr<Buffer>> ExternalResourceD3D12::ImportBuffer(BorrowedE
     const auto support = QueryBufferSupport(info.Descriptor, {info.HandleType});
     if (!support.CanImport) return Fail("ImportBuffer", support.Reason, params);
     ComPtr<ID3D12Resource> native;
-    const auto hr = _device->_device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("ImportBuffer", NativeError(hr, "ID3D12Device::OpenSharedHandle"), params);
     const auto d = native->GetDesc();
     if (!Matches(d, BufferDesc(info.Descriptor, info.NativeSize)) || !SharedDefaultResource(native.Get())) return Fail("ImportBuffer", {"Exported buffer metadata or native resource parameters do not match"}, params);
-    if (info.SourceBackend == GpuBackend::D3D12 && (info.NativeFlags != uint32_t(d.Flags) || info.Allocation.Size != _device->_device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes))
+    if (info.SourceBackend == GpuBackend::D3D12 && (info.NativeFlags != uint32_t(d.Flags) || info.Allocation.Size != _device->Device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes))
         return Fail("ImportBuffer", {"Exported buffer metadata or native resource parameters do not match"}, params);
     auto result = make_unique<BufferD3D12>(_device, std::move(native), ComPtr<D3D12MA::Allocation>{});
-    result->_reqSize = info.Descriptor.Size;
-    result->_memory = MemoryType::DeviceLocal;
-    result->_usage = info.Descriptor.Usage;
-    result->_hints = info.Descriptor.Hints | ResourceHint::Dedicated;
-    result->_externalInfo = info;
+    result->ReqSize = info.Descriptor.Size;
+    result->Memory = MemoryType::DeviceLocal;
+    result->Usage = info.Descriptor.Usage;
+    result->Hints = info.Descriptor.Hints | ResourceHint::Dedicated;
+    result->ExternalInfo = info;
     return unique_ptr<Buffer>{std::move(result)};
 }
 ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::ImportTexture(BorrowedExternalHandle handle, const ExternalTextureInfo& info) noexcept {
@@ -232,19 +232,19 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::ImportTexture(Borrowe
     const auto support = QueryTextureSupport(desc, {info.HandleType, info.AllowFormatReinterpretation});
     if (!support.CanImport) return Fail("ImportTexture", support.Reason, params);
     ComPtr<ID3D12Resource> native;
-    const auto hr = _device->_device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("ImportTexture", NativeError(hr, "ID3D12Device::OpenSharedHandle"), params);
     const auto d = native->GetDesc();
     if (!Matches(d, MakeTextureResourceDesc(desc, info.AllowFormatReinterpretation), desc.Usage.HasFlag(TextureUse::Resource)) || !SharedDefaultResource(native.Get())) return Fail("ImportTexture", {"Exported texture metadata or native resource parameters do not match"}, params);
-    if (info.SourceBackend == GpuBackend::D3D12 && (info.NativeFormat != uint32_t(d.Format) || info.NativeFlags != uint32_t(d.Flags) || info.NativeTiling != uint32_t(d.Layout) || info.Allocation.Size != _device->_device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes))
+    if (info.SourceBackend == GpuBackend::D3D12 && (info.NativeFormat != uint32_t(d.Format) || info.NativeFlags != uint32_t(d.Flags) || info.NativeTiling != uint32_t(d.Layout) || info.Allocation.Size != _device->Device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes))
         return Fail("ImportTexture", {"Exported texture metadata or native resource parameters do not match"}, params);
     auto result = make_unique<TextureD3D12>(std::move(native), ComPtr<D3D12MA::Allocation>{});
-    result->_dimension = desc.Dim;
-    result->_format = desc.Format;
-    result->_memory = MemoryType::DeviceLocal;
-    result->_usage = desc.Usage;
-    result->_hints = desc.Hints | ResourceHint::Dedicated;
-    result->_externalInfo = info;
+    result->Dimension = desc.Dim;
+    result->Format = desc.Format;
+    result->Memory = MemoryType::DeviceLocal;
+    result->Usage = desc.Usage;
+    result->Hints = desc.Hints | ResourceHint::Dedicated;
+    result->ExternalInfo = info;
     return unique_ptr<Texture>{std::move(result)};
 }
 ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept {
@@ -256,7 +256,7 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::ImportFence(BorrowedExt
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportFence", *error, params);
     if (info.Device != std::get<ExternalDeviceIdentity>(identity)) return Fail("ImportFence", {"Exported device LUID or node mask does not match the importing device"}, params);
     ComPtr<ID3D12Fence> native;
-    const auto hr = _device->_device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
+    const auto hr = _device->Device->OpenSharedHandle(reinterpret_cast<HANDLE>(handle.Value), IID_PPV_ARGS(&native));
     if (FAILED(hr)) return Fail("ImportFence", NativeError(hr, "ID3D12Device::OpenSharedHandle"), params);
     auto event = Win32Event::Create(false);
     if (!event) {
@@ -264,7 +264,7 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::ImportFence(BorrowedExt
         return Fail("ImportFence", {"CreateEvent failed for the shared fence", ExternalNativeApi::Win32, error}, params);
     }
     auto result = make_unique<FenceD3D12>(_device, std::move(native), std::move(*event));
-    result->_externalInfo = info;
+    result->ExternalInfo = info;
     return unique_ptr<Fence>{std::move(result)};
 }
 }  // namespace radray::gpu::d3d12

@@ -211,7 +211,7 @@ GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, [[maybe_unused]]
     if (directQueueCount > 1) {
         auto* instance = static_cast<vulkan::InstanceVulkanImpl*>(_vulkanInstance.Get());
         vector<VkPhysicalDevice> devices;
-        if (vulkan::EnumerateVectorFromVkFunc(devices, vkEnumeratePhysicalDevices, instance->_instance) != VK_SUCCESS || *adapter >= devices.size()) {
+        if (vulkan::EnumerateVectorFromVkFunc(devices, vkEnumeratePhysicalDevices, instance->Instance) != VK_SUCCESS || *adapter >= devices.size()) {
             reason = "cannot enumerate physical devices for the queue topology";
             return OpenStatus::Failed;
         }

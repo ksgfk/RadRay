@@ -407,7 +407,7 @@ bool IsValidateExtensions(std::span<const char*> required, std::span<VkExtension
 
 bool IsValidateExtensions(std::string_view required, std::span<VkExtensionProperties> available) noexcept {
     for (const auto& availableExtension : available) {
-        if (std::strcmp(availableExtension.extensionName, required.data()) == 0) {
+        if (std::string_view{availableExtension.extensionName} == required) {
             return true;
         }
     }

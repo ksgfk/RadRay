@@ -388,7 +388,7 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
         ZeroAllocExtension()
             : Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(this)),
               Queue(&Native, reinterpret_cast<VkQueue>(this), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
-            auto& api = Native._ftb;
+            auto& api = Native.Ftb;
             api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
             api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
             api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
@@ -425,10 +425,10 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
         gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
             auto desc = requested;
             desc.PresentQueue = &Queue;
-            Native._presentWait = true;
-            Native._swapChainMaintenance = true;
+            Native.PresentWait = true;
+            Native.SwapChainMaintenance = true;
             auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
-            chain->_chain = reinterpret_cast<VkSwapchainKHR>(new FakeImages{desc.BackBufferCount});
+            chain->Chain = reinterpret_cast<VkSwapchainKHR>(new FakeImages{desc.BackBufferCount});
             EXPECT_EQ(chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), VK_SUCCESS);
             return {.Status = gpu::SwapChainResultCode::Ok, .Value = std::move(chain)};
         }

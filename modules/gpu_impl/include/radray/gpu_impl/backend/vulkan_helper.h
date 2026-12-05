@@ -228,27 +228,27 @@ struct VulkanObjectTrait<VkCommandPool> {
 };
 
 template <typename T, typename TAllocator, typename TFunc, typename... Args>
-requires std::invocable<TFunc, Args..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, Args..., uint32_t*, T*>, void>
-auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&&... args) noexcept {
+requires std::invocable<TFunc, const Args&..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, const Args&..., uint32_t*, T*>, void>
+auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, const Args&... args) noexcept {
     uint32_t count = 0;
-    f(std::forward<Args>(args)..., &count, nullptr);
+    f(args..., &count, nullptr);
     out.clear();
     if (count == 0) {
         return;
     }
     out.resize(count);
-    f(std::forward<Args>(args)..., &count, out.data());
+    f(args..., &count, out.data());
     out.resize(count);
     return;
 }
 
 template <typename T, typename TAllocator, typename TFunc, typename... Args>
-requires std::invocable<TFunc, Args..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, Args..., uint32_t*, T*>, VkResult>
-auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&&... args) noexcept -> VkResult {
+requires std::invocable<TFunc, const Args&..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, const Args&..., uint32_t*, T*>, VkResult>
+auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, const Args&... args) noexcept -> VkResult {
     uint32_t count = 0;
     VkResult err;
     do {
-        err = f(std::forward<Args>(args)..., &count, nullptr);
+        err = f(args..., &count, nullptr);
         if (err != VK_SUCCESS) {
             return err;
         }
@@ -257,7 +257,7 @@ auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&
             return VK_SUCCESS;
         }
         out.resize(count);
-        err = f(std::forward<Args>(args)..., &count, out.data());
+        err = f(args..., &count, out.data());
     } while (err == VK_INCOMPLETE);
     if (err == VK_SUCCESS) out.resize(count);
     return err;
@@ -306,9 +306,9 @@ VkCompareOp MapType(CompareFunction v) noexcept;
 VkStencilOpState MapType(StencilFaceState v, uint32_t readMask, uint32_t writeMask) noexcept;
 VkStencilOp MapType(StencilOperation v) noexcept;
 struct BlendComponentVulkan {
-    VkBlendOp op;
-    VkBlendFactor src;
-    VkBlendFactor dst;
+    VkBlendOp Op;
+    VkBlendFactor Src;
+    VkBlendFactor Dst;
 };
 BlendComponentVulkan MapType(BlendComponent v) noexcept;
 VkBlendOp MapType(BlendOperation v) noexcept;

@@ -1,13 +1,6 @@
-> - 适用: 按主题查找已保存的计划、设计快照、实验、验收与附件
-> - 权威: 本文是可更新的历史目录索引；各记录仅描述其注明的状态与基线，不作为当前契约
-> - 锚点: `docs/history/`, `AGENTS.md`, `tools/check_docs.py`
-
 # 开发历史目录
 
-记录与附件统一保存在 `docs/history/`。经用户明确要求或同意后新增；AI 可询问是否留档，日常改动不自动写入。[归档规则](../guide/documentation.md#开发历史)说明命名与日期选择。
-
-以下文件保留历史设计、实验结果、原始数据和验收覆盖；内容仅适用于记录中的基线。当前契约从[架构地图](../architecture/overview.md)进入所属页面。
-CSV/JSON/图片与报告一起保留；`build*/` 中未入库的日志和 trace 不保证随 checkout 存在。
+本目录保存已归档的计划、设计快照、实验数据与验收记录。
 
 | 历史资料 | 记录范围 |
 |---|---|
@@ -33,7 +26,7 @@ CSV/JSON/图片与报告一起保留；`build*/` 中未入库的日志和 trace 
 | [Runtime 与 RHI 第一阶段通用渲染底座补齐计划](2026-11-19-runtime-phase1-foundations-plan.md) | `4a8bf33` 基线下纵向贯通 RHI/RDG 全链路 BCn 块布局与 `Cube`/`Dim3D`（含非紧密 `RowsPerImage`）上传及全能力 `GpuTexture`/子视图缓存/`TextureAsset`、升级 D3D12 Tier 1 百万资源堆与 Sampler Table 去重并在 `FrameSlot` 内聚先于帧对象析构解绑的 `TransientParameterSetPool`、新增 D3D12 自持输入副本的 `PipelineCache` 与固定资产源联合退役 `PsoCache`、补齐三路所有权分流子视图/单 mip 整资源 Clear/`RDGBlackboard`/四态 `AsyncReadbackQueue`/内建 GPU 时间戳采样的已确认实施计划 |
 | [Runtime 资产仓库极简收敛、事务热替换与统一帧退役重构计划](2026-11-19-runtime-asset-hot-reload-plan.md) | `aea0dee6` 基线下剥离 `AssetManager` 内置异步协程调度器与 `ReplaceShader` 特化后门，收敛为生而有效的 8 字节稳定句柄仓库、正反向依赖追踪、`Revision` 内容版本、`AssetTransaction` 原子事务热替换（含 `ClassifyReload`、`StageMaterial` 与三色 DFS 验环）及零堆分配侵入式 `AssetGarbageBatch` 帧首退役机制的已确认重构计划 |
 | [Runtime MeshPassProcessor 无状态化、单步发布与移除软失败路径重构计划](2026-11-09-runtime-stateless-mesh-pass-processor-plan.md) | `75da7a9` 基线下移除 `MeshPassProcessor` 内部可变 `DrawListContext` 绑定与哑上下文占位、将 `MeshPassDrawListContext` 两阶段提交协议收敛为单步 `AddCommand`、取消命令构建软失败回滚与跨帧重试路径（全链路 `void` + 违约 `RADRAY_ABORT`）的已确认重构计划 |
-| [Runtime 帧槽准备阶段、RDG 只读组合状态、几何子分配池与分页批量上传演进计划](2026-11-09-runtime-geometry-pool-and-upload-plan.md) | 2026-11-09 的设计快照：BeginFrame、BufferStates、SpanAllocator、顶点/索引池与分页上传；当前已实现接口与约束见 [Rendering runtime](../architecture/runtime.md#几何子分配池与持久映射上传) |
+| [Runtime 帧槽准备阶段、RDG 只读组合状态、几何子分配池与分页批量上传演进计划](2026-11-09-runtime-geometry-pool-and-upload-plan.md) | 2026-11-09 的设计快照：BeginFrame、BufferStates、SpanAllocator、顶点/索引池与分页上传 |
 | [Runtime 架构边界收紧、状态驻留与数据导向重构计划](2026-11-08-runtime-dod-and-state-interning-plan.md) | 2026-11-08 基于架构审视，收紧 `Scene` 与缓存池封装边界（终结公开裸容器后门）、实现 `VertexBuffers`/`Payloads` 跨 Batch 引用计数驻留并将 `MeshDrawCommand` 收敛至 `64 B` 单缓存行、正交拆分 32 位 `StateSortKey` 与 `VisibilitySortKey` 支持 Pass 级 `StateFirst`/`DepthFirst` 排序、构建期预计算 `ContiguousMergeMask` 合并单实例连续子网格、引入 `16 B` Pass 热表与零分配稳定基数排序及修复 `SparseSet` 几何扩容的分阶段重构计划 |
 | [Runtime Batch 级命令收敛与热路径直达优化计划（A + B 通用方案）](2026-11-06-runtime-batch-command-and-fast-submit-plan.md) | `7e465fe` 基线下定位前两轮优化暴露的三大结构性缺陷（Element 过早拍扁导致缓存膨胀与 `InlineVector` 溢堆、`VisibleMeshDrawCommand` 7B 空洞膨胀至 `40 B`、`Submit` 内层动态构造/排序开销），排除单流内联特化，制定回归 Batch 级缓存 + `ElementMask` 连发 Draw（方向 A）与预排序连续顶点流 + 定长槽位直查 + `32 B` 可见项（方向 B）的通用重构计划 |
 | [Runtime MeshDrawCommand SoA 绑定池拆分优化计划](2026-11-06-runtime-mdc-soa-pools-plan.md) | 2026-11-06 针对命令快照移除后的绑定数据布局，将 `VertexBuffers`、`ParameterSets`、`PushConstants` 拆入独立 SoA 池、将 `MeshDrawCommand` 收敛为平凡热结构并支持同 Batch 句柄共享与提交短路去重的实施计划 |

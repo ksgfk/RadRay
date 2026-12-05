@@ -91,7 +91,7 @@ public:
     ~WndClassRAII() noexcept;
 
     ATOM GetClass() const noexcept;
-    std::wstring_view GetName() const noexcept;
+    const wstring& GetName() const noexcept;
     HINSTANCE GetHInstance() const noexcept;
 
 private:
@@ -165,36 +165,37 @@ public:
     void EmitEvent(Win32WindowEvent event) noexcept;
     void DeliverEvent(const Win32WindowEvent& event) noexcept;
 
-    HWND _hwnd{nullptr};
-    NativeCursor _cursor{NativeCursor::Arrow};
-    Win32EventPump* _eventPump{nullptr};
-    uint64_t _registration{0};
-    bool _deferEvents{false};
-    bool _closeDelivered{false};
-    HMONITOR _monitor{nullptr};
-    std::atomic<RECT> _windowedRect{};
-    POINT _lastClientPos{};
-    int _lastClientWidth{0};
-    int _lastClientHeight{0};
-    DWORD _windowedStyle{0};
-    DWORD _windowedExStyle{0};
-    uint64_t _nextExtraWndProcId{1};
-    HWND _ownerHwnd{nullptr};
-    wchar_t _highSurrogate{0};
-    int _inModalLoop{0};
-    bool _isFullscreen{false};
-    bool _sizeMoveResized{false};
-    bool _hasLastClientState{false};
-    bool _resizable{false};
-    bool _decorated{true};
-    bool _showInTaskbar{true};
-    bool _topMost{false};
-    bool _activateOnShow{true};
-    bool _focusOnClick{true};
-    bool _inputPassthrough{false};
-    bool _trackingMouseLeave{false};
-    std::atomic_bool _closeRequested{false};
+    HWND Hwnd{nullptr};
+    NativeCursor Cursor{NativeCursor::Arrow};
+    Win32EventPump* EventPump{nullptr};
+    uint64_t Registration{0};
+    bool DeferEvents{false};
+    bool CloseDelivered{false};
+    HMONITOR Monitor{nullptr};
+    std::atomic<RECT> WindowedRect{};
+    POINT LastClientPos{};
+    int LastClientWidth{0};
+    int LastClientHeight{0};
+    DWORD WindowedStyle{0};
+    DWORD WindowedExStyle{0};
+    uint64_t NextExtraWndProcId{1};
+    HWND OwnerHwnd{nullptr};
+    wchar_t HighSurrogate{0};
+    int InModalLoop{0};
+    bool IsFullscreen{false};
+    bool SizeMoveResized{false};
+    bool HasLastClientState{false};
+    bool Resizable{false};
+    bool Decorated{true};
+    bool ShowInTaskbar{true};
+    bool TopMost{false};
+    bool ActivateOnShow{true};
+    bool FocusOnClick{true};
+    bool InputPassthrough{false};
+    bool TrackingMouseLeave{false};
+    std::atomic_bool CloseRequested{false};
 
+private:
     sigslot::signal<int, int> _eventResized;
     sigslot::signal<int, int, MouseButton, Action> _eventTouch;
     sigslot::signal<KeyCode, Action> _eventKeyboard;

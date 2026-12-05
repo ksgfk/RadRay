@@ -11,8 +11,8 @@ namespace radray {
 
 class RenderGraphFramePipeline::SlotState {
 public:
-    SlotState(gpu::Device& device, uint64_t pageSize) noexcept : TransientPool(device), Staging(device, pageSize), Dynamic(device, pageSize) {}
-    RDGTransientResourcePool TransientPool;
+    SlotState(gpu::Device& device, uint64_t pageSize) noexcept : Staging(device, pageSize), Dynamic(device, pageSize) {}
+    std::optional<uint64_t> InFlight;
     StagingBufferPool Staging;
     DynamicBufferArena Dynamic;
     Nullable<gpu::CommandBuffer*> Command{nullptr};
@@ -147,10 +147,11 @@ void RenderGraphFramePipeline::OnSlotRetired(FrameSlot& slot, bool deviceLost) n
         state.Timing.Passes.clear();
     }
     state.QueryCount = 0;
+    state.InFlight.reset();
     OnFrameSlotRetired(slot, state.Timing);
 }
 
-RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize) : _constraints(device.GetRDGConstraints()) {
+RenderGraphFramePipeline::RenderGraphFramePipeline(DeviceContext& device, uint32_t slotCount, uint64_t uploadPageSize) : _constraints(device.GetRDGConstraints()), _transientPool(device.GetDevice()) {
     if (slotCount == 0 || uploadPageSize == 0) RADRAY_ABORT("RenderGraphFramePipeline: slot count and upload page size must be positive");
     _slotStates.reserve(slotCount);
     for (uint32_t index = 0; index < slotCount; ++index) {
@@ -187,18 +188,24 @@ void RenderGraphFramePipeline::ExtractMeshPass(MeshPassId pass, FrameSlot&, Mesh
     RADRAY_ABORT("RenderGraphFramePipeline: alive mesh pass {} requires an ExtractMeshPass implementation", pass.Value);
 }
 
+void RenderGraphFramePipeline::OnFramePrepared(FrameSlot&) noexcept {}
+
 void RenderGraphFramePipeline::Prepare(FrameSlot& slot) noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.FramePipeline.Prepare");
     auto& state = *_slotStates[slot.GetIndex()];
     if (state.AbandonIfLost(slot)) return;
     if (!state.CompiledGraph) RADRAY_ABORT("RenderGraphFramePipeline: no extracted graph");
     for (const auto pass : state.CompiledGraph->GetAliveMeshPasses()) slot.GetPassDrawList(pass).SortVisibleCommands();
-    state.TransientPool.BeginFrame();
+    auto oldest = slot.GetFrameId();
+    for (const auto& other : _slotStates)
+        if (other->InFlight) oldest = std::min(oldest, *other->InFlight);
+    _transientPool.BeginFrame(slot.GetFrameId(), oldest);
     state.Staging.BeginFrame();
     state.Dynamic.BeginFrame();
-    const bool prepared = state.CompiledGraph->Prepare(slot, state.TransientPool, state.Staging, state.Dynamic);
+    const bool prepared = state.CompiledGraph->Prepare(slot, _transientPool, state.Staging, state.Dynamic);
     if (state.AbandonIfLost(slot)) return;
     if (!prepared) RADRAY_ABORT("RenderGraphFramePipeline: RDG Prepare failed");
+    OnFramePrepared(slot);
     state.PrepareTiming(slot);
     if (state.AbandonIfLost(slot)) return;
     state.Command = slot.AcquireCommandBuffer();
@@ -243,6 +250,7 @@ bool RenderGraphFramePipeline::Submit(FrameSlot& slot) noexcept {
     const bool submitted = SubmitFrame(slot, plan);
     if (submitted) {
         if (state.QueryCount) state.ReadbackState = gpu::BufferState::HostRead;
+        state.InFlight = slot.GetFrameId();
         state.CompiledGraph->CommitSubmittedStates();
         state.Timing.UserSequence = state.PendingUserSequence;
         state.ClearPending();

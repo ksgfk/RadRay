@@ -98,7 +98,7 @@ std::string_view GetErrorName(HRESULT hr) noexcept {
 }
 
 void SetObjectName(std::string_view str, ID3D12Object* obj, D3D12MA::Allocation* alloc) noexcept {
-    if (str.length() == 0) {
+    if (str.empty()) {
         if (alloc) {
             alloc->SetName(nullptr);
         }

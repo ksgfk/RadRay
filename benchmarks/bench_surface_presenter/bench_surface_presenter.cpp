@@ -44,7 +44,7 @@ public:
         : Probe(probe),
           Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&probe)),
           Queue(&Native, reinterpret_cast<VkQueue>(&probe), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
-        auto& api = Native._ftb;
+        auto& api = Native.Ftb;
         api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
         api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
         api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
@@ -98,10 +98,10 @@ public:
     gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
         auto desc = requested;
         desc.PresentQueue = &Queue;
-        Native._presentWait = Probe.PresentWait;
-        Native._swapChainMaintenance = Probe.Maintenance1;
+        Native.PresentWait = Probe.PresentWait;
+        Native.SwapChainMaintenance = Probe.Maintenance1;
         auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
-        chain->_chain = reinterpret_cast<VkSwapchainKHR>(new FakeVkImages{desc.BackBufferCount});
+        chain->Chain = reinterpret_cast<VkSwapchainKHR>(new FakeVkImages{desc.BackBufferCount});
         if (chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != VK_SUCCESS)
             return {.Status = gpu::SwapChainResultCode::Error};
         return {.Status = gpu::SwapChainResultCode::Ok, .Value = std::move(chain)};

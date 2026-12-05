@@ -203,7 +203,8 @@ protected:
         if (source != Source::Pool) return;
         const auto actual = gpu::test::ReadBuffer(device, *vertex->GetBuffer(), BufferState::Common, vertex->GetBuffer()->GetDesc().Size);
         ASSERT_GE(actual.size(), vertex->GetByteOffset() + sizeof(positions));
-        EXPECT_EQ(std::memcmp(actual.data() + vertex->GetByteOffset(), positions.data(), sizeof(positions)), 0);
+        const auto uploaded = gpu::test::FromBytes<float>(std::span{actual}.subspan(vertex->GetByteOffset(), sizeof(positions)));
+        EXPECT_TRUE(std::ranges::equal(uploaded, positions));
     }
 };
 

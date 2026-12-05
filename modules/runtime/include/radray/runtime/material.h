@@ -1,7 +1,5 @@
 #pragma once
 
-// 材质所有权与 UE 对照见 docs/architecture/runtime.md。
-
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -140,7 +138,7 @@ private:
 class MaterialRenderProxy {
 public:
     // Explicit snapshots. Failure leaves the previous snapshot unchanged.
-    bool Update(const AssetManager& assets, AssetHandle<MaterialAsset> material);
+    bool Update(const AssetManager& assets, AssetHandle<MaterialAsset> handle);
     bool Update(const AssetManager& assets, const MaterialInstance& instance);
     AssetHandle<MaterialAsset> GetMaterial() const noexcept;
     Nullable<const MaterialParameterValue*> GetParameter(size_t index) const noexcept;

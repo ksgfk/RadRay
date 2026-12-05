@@ -123,17 +123,17 @@ protected:
     void SetUp() override {
         BackendTest::SetUp();
         if (HasFatalFailure() || IsSkipped()) return;
-        Window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay WSI test",
-                                 WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-        ASSERT_TRUE(Window);
-        ASSERT_TRUE(SetWindowPos(Window, HWND_BOTTOM, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+        _window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"RadRay WSI test",
+                                  WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ASSERT_TRUE(_window);
+        ASSERT_TRUE(SetWindowPos(_window, HWND_BOTTOM, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
         Pump();
-        Resources = make_unique<PresentationResources>(GetDevice());
-        Request = {.PresentQueue = &Resources->Queue, .Surface = {NativeSurfaceType::Win32, nullptr, Window}, .Width = 128, .Height = 96};
+        _resources = make_unique<PresentationResources>(GetDevice());
+        _request = {.PresentQueue = &_resources->Queue, .Surface = {NativeSurfaceType::Win32, nullptr, _window}, .Width = 128, .Height = 96};
     }
     void TearDown() override {
-        Resources.reset();
-        if (Window) DestroyWindow(Window);
+        _resources.reset();
+        if (_window) DestroyWindow(_window);
         BackendTest::TearDown();
     }
     static void Pump() {
@@ -143,25 +143,25 @@ protected:
             DispatchMessageW(&msg);
         }
     }
-    HWND Window{};
-    SwapChainDescriptor Request;
-    unique_ptr<PresentationResources> Resources;
+    HWND _window{};
+    SwapChainDescriptor _request;
+    unique_ptr<PresentationResources> _resources;
 };
 
 TEST_P(SwapChainBackBufferTest, PresentsAcrossRecreationWithPerImageSemaphores) {
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-    const auto count = Resources->Chain->GetBackBufferCount();
-    for (uint32_t i = 0; i < count + 2; ++i) ASSERT_NO_FATAL_FAILURE(Resources->Draw(i % 2 == 0));
-    ASSERT_TRUE(SetWindowPos(Window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+    const auto count = _resources->Chain->GetBackBufferCount();
+    for (uint32_t i = 0; i < count + 2; ++i) ASSERT_NO_FATAL_FAILURE(_resources->Draw(i % 2 == 0));
+    ASSERT_TRUE(SetWindowPos(_window, nullptr, 0, 0, 240, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
     Pump();
-    Request.Width = 220;
-    Request.Height = 140;
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-    ASSERT_NO_FATAL_FAILURE(Resources->Draw());
-    if (!Resources->SuccessfulPresents && (!test::IsBackendRequired(GetParam()) ||
-        (GetParam() == GpuBackend::D3D12 && Resources->LastPresent.NativeStatusCode == DXGI_STATUS_OCCLUDED && test::IsInactiveTestDesktop())))
-        GTEST_SKIP() << "Native presentation unavailable on this desktop, status " << Resources->LastPresent.NativeStatusCode;
-    EXPECT_GT(Resources->SuccessfulPresents, 0u) << "Native presentation unavailable on this desktop, status " << Resources->LastPresent.NativeStatusCode;
+    _request.Width = 220;
+    _request.Height = 140;
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+    ASSERT_NO_FATAL_FAILURE(_resources->Draw());
+    if (!_resources->SuccessfulPresents && (!test::IsBackendRequired(GetParam()) ||
+                                            (GetParam() == GpuBackend::D3D12 && _resources->LastPresent.NativeStatusCode == DXGI_STATUS_OCCLUDED && test::IsInactiveTestDesktop())))
+        GTEST_SKIP() << "Native presentation unavailable on this desktop, status " << _resources->LastPresent.NativeStatusCode;
+    EXPECT_GT(_resources->SuccessfulPresents, 0u) << "Native presentation unavailable on this desktop, status " << _resources->LastPresent.NativeStatusCode;
 }
 
 TEST_P(SwapChainBackBufferTest, RawExtensionRejectsAWrappedQueueBeforeNativeCalls) {
@@ -169,13 +169,13 @@ TEST_P(SwapChainBackBufferTest, RawExtensionRejectsAWrappedQueueBeforeNativeCall
     ASSERT_NE(&raw, &GetDevice());
     const auto ext = raw.GetExtension<SwapChainExtension>();
     ASSERT_TRUE(ext);
-    EXPECT_EQ(ext->QuerySurfaceSupport(Request.PresentQueue, Request.Surface).Status, SwapChainResultCode::InvalidArgument);
-    EXPECT_EQ(ext->CreateSwapChain(Request).Status, SwapChainResultCode::InvalidArgument);
+    EXPECT_EQ(ext->QuerySurfaceSupport(_request.PresentQueue, _request.Surface).Status, SwapChainResultCode::InvalidArgument);
+    EXPECT_EQ(ext->CreateSwapChain(_request).Status, SwapChainResultCode::InvalidArgument);
 }
 
 TEST_P(SwapChainBackBufferTest, OnlyTheLiveChainPreventsDeviceDestruction) {
-    ASSERT_TRUE(Resources->Extension);
-    auto created = Resources->Extension->CreateSwapChain(Request);
+    ASSERT_TRUE(_resources->Extension);
+    auto created = _resources->Extension->CreateSwapChain(_request);
     ASSERT_EQ(created.Status, SwapChainResultCode::Ok) << created.NativeStatusCode;
     auto chain = created.Value.Release();
     ASSERT_TRUE(chain);
@@ -184,8 +184,8 @@ TEST_P(SwapChainBackBufferTest, OnlyTheLiveChainPreventsDeviceDestruction) {
     device.Destroy();
     ASSERT_TRUE(device.IsValid());
     EXPECT_EQ(TakeRhiValidationErrors(), 1u);
-    EXPECT_EQ(device.GetExtension<SwapChainExtension>().Get(), Resources->Extension.Get());
-    EXPECT_TRUE(Resources->Extension->QuerySurfaceSupport(&Resources->Queue, Request.Surface).CanPresent);
+    EXPECT_EQ(device.GetExtension<SwapChainExtension>().Get(), _resources->Extension.Get());
+    EXPECT_TRUE(_resources->Extension->QuerySurfaceSupport(&_resources->Queue, _request.Surface).CanPresent);
     chain.reset();
     device.Destroy();
     EXPECT_FALSE(device.IsValid());
@@ -193,11 +193,11 @@ TEST_P(SwapChainBackBufferTest, OnlyTheLiveChainPreventsDeviceDestruction) {
 
 TEST_P(SwapChainBackBufferTest, CurrentBackBufferFollowsBackendAvailabilityAndSupportsViews) {
     if (GetParam() == GpuBackend::D3D12)
-        Request.D3D12 = D3D12SwapChainDescriptor{.AllowTearing = true};
+        _request.D3D12 = D3D12SwapChainDescriptor{.AllowTearing = true};
     else
-        Request.Vulkan.emplace();
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-    auto& chain = *Resources->Chain;
+        _request.Vulkan.emplace();
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+    auto& chain = *_resources->Chain;
     auto* rawChain = static_cast<SwapChain*>(detail::UnwrapValidationObject(&chain).Get());
     ASSERT_NE(rawChain, nullptr);
 
@@ -207,7 +207,7 @@ TEST_P(SwapChainBackBufferTest, CurrentBackBufferFollowsBackendAvailabilityAndSu
 #ifdef RADRAY_ENABLE_D3D12
         auto* native = static_cast<d3d12::SwapChainD3D12*>(rawChain);
         DXGI_SWAP_CHAIN_DESC1 desc{};
-        ASSERT_EQ(native->_swapchain->GetDesc1(&desc), S_OK);
+        ASSERT_EQ(native->Swapchain->GetDesc1(&desc), S_OK);
         EXPECT_EQ(beforeAcquire->GetDesc().Usage.HasFlag(TextureUse::Resource), (desc.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
 #endif
     } else {
@@ -216,7 +216,7 @@ TEST_P(SwapChainBackBufferTest, CurrentBackBufferFollowsBackendAvailabilityAndSu
     EXPECT_EQ(TakeRhiValidationErrors(), 0u);
 
     for (uint32_t i = 0; i < chain.GetBackBufferCount(); ++i) {
-        auto image = chain.Acquire({2000, Resources->Acquire.get()});
+        auto image = chain.Acquire({2000, _resources->Acquire.get()});
         ASSERT_TRUE(HasImage(image.Status)) << format_as(image.Status) << " " << image.NativeStatusCode;
         ASSERT_TRUE(image.BackBuffer);
         auto current = chain.GetCurrentBackBuffer();
@@ -232,7 +232,7 @@ TEST_P(SwapChainBackBufferTest, CurrentBackBufferFollowsBackendAvailabilityAndSu
                 EXPECT_TRUE(GetDevice().CreateTextureView(srv));
             }
         }
-        ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image));
+        ASSERT_NO_FATAL_FAILURE(_resources->SubmitImage(image));
         if (GetParam() == GpuBackend::D3D12)
             EXPECT_TRUE(chain.GetCurrentBackBuffer());
         else
@@ -243,41 +243,41 @@ TEST_P(SwapChainBackBufferTest, CurrentBackBufferFollowsBackendAvailabilityAndSu
 
 TEST_P(SwapChainBackBufferTest, AvailableHighPrecisionFormatsCreateTheirDefaultRenderTarget) {
     for (const auto format : {SwapChainFormat::BT709_G22_10BIT, SwapChainFormat::BT709_G10_16BIT, SwapChainFormat::BT2020_G2084_10BIT}) {
-        Request.Format = format;
-        auto created = Resources->Extension->CreateSwapChain(Request);
+        _request.Format = format;
+        auto created = _resources->Extension->CreateSwapChain(_request);
         if (created.Status == SwapChainResultCode::Unsupported) continue;
         ASSERT_TRUE(created.Value) << format_as(format) << " " << created.NativeStatusCode;
-        Resources->Chain = created.Value.Release();
+        _resources->Chain = created.Value.Release();
         if (GetParam() == GpuBackend::Vulkan) {
-            Resources->Acquire = GetDevice().CreateVulkanBinarySemaphore().Release();
-            for (uint32_t i = 0; i < Resources->Chain->GetBackBufferCount(); ++i)
-                Resources->Releases.push_back(GetDevice().CreateVulkanBinarySemaphore().Release());
+            _resources->Acquire = GetDevice().CreateVulkanBinarySemaphore().Release();
+            for (uint32_t i = 0; i < _resources->Chain->GetBackBufferCount(); ++i)
+                _resources->Releases.push_back(GetDevice().CreateVulkanBinarySemaphore().Release());
         }
-        auto image = Resources->Chain->Acquire({2000, Resources->Acquire.get()});
+        auto image = _resources->Chain->Acquire({2000, _resources->Acquire.get()});
         ASSERT_TRUE(HasImage(image.Status));
         const auto expected = format == SwapChainFormat::BT709_G10_16BIT ? TextureFormat::RGBA16_FLOAT : TextureFormat::RGB10A2_UNORM;
         EXPECT_EQ(image.BackBuffer->GetDesc().Format, expected);
-        ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image));
-        Resources->Chain.reset();
-        Resources->Releases.clear();
+        ASSERT_NO_FATAL_FAILURE(_resources->SubmitImage(image));
+        _resources->Chain.reset();
+        _resources->Releases.clear();
     }
 }
 
 TEST_P(SwapChainBackBufferTest, UnormAndSrgbViewsEncodeLinearGreenIntoDifferentBytes) {
     for (const auto format : {SwapChainFormat::BT709_G22_8BIT, SwapChainFormat::BT709_G22_8BIT_SRGB}) {
-        Request.Format = format;
-        ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-        auto image = Resources->Chain->Acquire({2000, Resources->Acquire.get()});
+        _request.Format = format;
+        ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+        auto image = _resources->Chain->Acquire({2000, _resources->Acquire.get()});
         ASSERT_TRUE(HasImage(image.Status));
         const auto desc = image.BackBuffer->GetDesc();
         if (!desc.Usage.HasFlag(TextureUse::CopySource)) {
-            ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image));
+            ASSERT_NO_FATAL_FAILURE(_resources->SubmitImage(image));
             GTEST_SKIP() << "Surface lacks transfer-source support";
         }
         const uint32_t pitch = test::CopyRowPitch(GetDevice(), desc.Width, 4);
         auto readback = test::CreateReadbackBuffer(GetDevice(), uint64_t{pitch} * desc.Height).Release();
         ASSERT_TRUE(readback);
-        ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image, false, readback.get()));
+        ASSERT_NO_FATAL_FAILURE(_resources->SubmitImage(image, false, readback.get()));
         const auto bytes = test::MapAndRead(*readback);
         ASSERT_GE(bytes.size(), 4u);
         EXPECT_NEAR(static_cast<uint8_t>(bytes[1]), format == SwapChainFormat::BT709_G22_8BIT ? 128 : 188, 1);
@@ -302,10 +302,10 @@ TEST_P(SwapChainBackBufferTest, DxgiInitializationReportsWindowAssociationFailur
     if (GetParam() != GpuBackend::D3D12) GTEST_SKIP() << "DXGI window association";
     class RejectAssociation final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDXGIFactory4> {
     public:
-        explicit RejectAssociation(IDXGIFactory4& real) : Real(real) {}
+        explicit RejectAssociation(IDXGIFactory4& real) : _real(real) {}
         HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
                                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** chain) override {
-            return Real.CreateSwapChainForHwnd(queue, window, desc, fullscreen, output, chain);
+            return _real.CreateSwapChainForHwnd(queue, window, desc, fullscreen, output, chain);
         }
         HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND, UINT) override { return E_OUTOFMEMORY; }
         HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
@@ -332,38 +332,38 @@ TEST_P(SwapChainBackBufferTest, DxgiInitializationReportsWindowAssociationFailur
         HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID, REFIID, void**) override { return E_NOTIMPL; }
         HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID, void**) override { return E_NOTIMPL; }
     private:
-        IDXGIFactory4& Real;
+        IDXGIFactory4& _real;
     };
     auto& device = *static_cast<d3d12::DeviceD3D12*>(detail::UnwrapValidationObject(&GetDevice()).Get());
     {
-        auto real = device._dxgiFactory;
-        auto restore = MakeScopeGuard([&] { device._dxgiFactory = real; });
-        device._dxgiFactory = Microsoft::WRL::Make<RejectAssociation>(*real.Get());
-        const auto rejected = Resources->Extension->CreateSwapChain(Request);
+        auto real = device.DxgiFactory;
+        auto restore = MakeScopeGuard([&] { device.DxgiFactory = real; });
+        device.DxgiFactory = Microsoft::WRL::Make<RejectAssociation>(*real.Get());
+        const auto rejected = _resources->Extension->CreateSwapChain(_request);
         EXPECT_EQ(rejected.Status, SwapChainResultCode::Error);
         EXPECT_EQ(rejected.NativeStatusCode, E_OUTOFMEMORY);
         EXPECT_FALSE(rejected.Value);
     }
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
 }
 
 #endif
 
 TEST_P(SwapChainBackBufferTest, MinimizesAndRestoresWithoutActivatingTheWindow) {
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-    auto image = Resources->Chain->Acquire({2000, Resources->Acquire.get()});
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+    auto image = _resources->Chain->Acquire({2000, _resources->Acquire.get()});
     ASSERT_TRUE(HasImage(image.Status));
-    ShowWindow(Window, SW_SHOWMINNOACTIVE);
+    ShowWindow(_window, SW_SHOWMINNOACTIVE);
     Pump();
-    EXPECT_TRUE(IsIconic(Window));
-    ASSERT_NO_FATAL_FAILURE(Resources->SubmitImage(image));
-    EXPECT_NE(Resources->LastPresent.Status, SwapChainResultCode::DeviceLost);
-    ShowWindow(Window, SW_SHOWNOACTIVATE);
+    EXPECT_TRUE(IsIconic(_window));
+    ASSERT_NO_FATAL_FAILURE(_resources->SubmitImage(image));
+    EXPECT_NE(_resources->LastPresent.Status, SwapChainResultCode::DeviceLost);
+    ShowWindow(_window, SW_SHOWNOACTIVATE);
     Pump();
-    EXPECT_FALSE(IsIconic(Window));
-    EXPECT_NE(GetForegroundWindow(), Window);
-    ASSERT_NO_FATAL_FAILURE(Resources->Create(Request));
-    ASSERT_NO_FATAL_FAILURE(Resources->Draw());
+    EXPECT_FALSE(IsIconic(_window));
+    EXPECT_NE(GetForegroundWindow(), _window);
+    ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+    ASSERT_NO_FATAL_FAILURE(_resources->Draw());
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, SwapChainBackBufferTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);

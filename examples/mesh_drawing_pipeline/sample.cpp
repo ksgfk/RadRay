@@ -15,7 +15,6 @@
 
 // 阅读入口：RunSample 准备场景并运行多槽帧循环；Processor 与 MeshDrawingFramePipeline 在 pipeline.cpp。
 // UE 对照基线：本地 UnrealEngine 5.8.4，以下源码位置均相对 Engine/Source/Runtime。
-// 构建和运行入口见 docs/guide/build-test.md 的 Mesh Drawing Pipeline 教学样例。
 
 namespace radray::examples::mesh_drawing {
 int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirectory,

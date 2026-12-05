@@ -1115,14 +1115,14 @@ public:
         unique_ptr<gpu::Texture> Resource;
         gpu::TextureState State{gpu::TextureState::Undefined};
         bool Used{true};
-        uint32_t UnusedFrames{0};
+        uint64_t UnusedFrames{}, LastSubmittedFrameId{};
     };
     struct BufferEntry {
         gpu::BufferDescriptor Desc;
         unique_ptr<gpu::Buffer> Resource;
         gpu::BufferStates State;
         bool Used{true};
-        uint32_t UnusedFrames{0};
+        uint64_t UnusedFrames{}, LastSubmittedFrameId{};
     };
     struct ViewEntry {
         gpu::TextureViewDescriptor Desc;
@@ -1130,6 +1130,7 @@ public:
     };
     explicit Impl(gpu::Device& device) noexcept : Device(device) {}
     gpu::Device& Device;
+    uint64_t FrameId{};
     vector<TextureEntry> Textures;
     vector<BufferEntry> Buffers;
     vector<ViewEntry> Views;
@@ -1138,7 +1139,8 @@ public:
 RDGTransientResourcePool::RDGTransientResourcePool(gpu::Device& device) noexcept : _impl(make_unique<Impl>(device)) {}
 RDGTransientResourcePool::~RDGTransientResourcePool() noexcept = default;
 
-void RDGTransientResourcePool::BeginFrame() noexcept {
+void RDGTransientResourcePool::BeginFrame(uint64_t frameId, uint64_t oldestInFlight) noexcept {
+    _impl->FrameId = frameId;
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.BeginFrame");
     RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", static_cast<int64_t>(_impl->Textures.size()));
     RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", static_cast<int64_t>(_impl->Buffers.size()));
@@ -1149,7 +1151,7 @@ void RDGTransientResourcePool::BeginFrame() noexcept {
             entry.Used = false;
             entry.UnusedFrames = 0;
             ++i;
-        } else if (++entry.UnusedFrames >= 8) {
+        } else if (++entry.UnusedFrames >= 8 && entry.LastSubmittedFrameId < oldestInFlight) {
             gpu::Texture* target = entry.Resource.get();
             std::erase_if(_impl->Views, [target](const Impl::ViewEntry& view) {
                 return view.Desc.Target == target;
@@ -1165,7 +1167,7 @@ void RDGTransientResourcePool::BeginFrame() noexcept {
             entry.Used = false;
             entry.UnusedFrames = 0;
             ++i;
-        } else if (++entry.UnusedFrames >= 8) {
+        } else if (++entry.UnusedFrames >= 8 && entry.LastSubmittedFrameId < oldestInFlight) {
             _impl->Buffers.erase(_impl->Buffers.begin() + static_cast<ptrdiff_t>(i));
         } else {
             ++i;
@@ -1244,6 +1246,7 @@ RDGTransientBufferAllocation RDGTransientResourcePool::AcquireBuffer(const gpu::
 void RDGTransientResourcePool::CommitTextureState(gpu::Texture* texture, gpu::TextureState state) noexcept {
     for (auto& entry : _impl->Textures) {
         if (entry.Resource.get() == texture && entry.Used) {
+            entry.LastSubmittedFrameId = _impl->FrameId;
             entry.State = state;
             return;
         }
@@ -1254,6 +1257,7 @@ void RDGTransientResourcePool::CommitTextureState(gpu::Texture* texture, gpu::Te
 void RDGTransientResourcePool::CommitBufferState(gpu::Buffer* buffer, gpu::BufferStates state) noexcept {
     for (auto& entry : _impl->Buffers) {
         if (entry.Resource.get() == buffer && entry.Used) {
+            entry.LastSubmittedFrameId = _impl->FrameId;
             entry.State = state;
             return;
         }
@@ -1876,7 +1880,7 @@ void PrepareSubmitSync(RDGExecution& execution) {
             MergeWait(data.Waits, sync.Wait->Target, sync.Wait->Value, stages);
         }
         if (sync.Signal) MergeSignal(data.Signals, sync.Signal->Target, sync.Signal->Value);
-        if (sync.Acquire) execution.AcquireWaits.push_back({sync.Acquire.Get(), sync.FirstStages ? sync.FirstStages : gpu::PipelineStages{gpu::PipelineStage::BottomOfPipe}});
+        if (sync.Acquire) execution.AcquireWaits.push_back({sync.Acquire.Get(), sync.FirstStages ? sync.FirstStages : gpu::PipelineStages{gpu::PipelineStage::AllCommands}});
         if (sync.Present) execution.PresentSignals.push_back(sync.Present.Get());
     }
 }
@@ -1940,7 +1944,7 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
                 if (!access.Texture && _data.Buffers[access.Index].Desc.Usage.HasFlag(gpu::BufferUse::MapWrite)) {
                     if (pass.Kind == RDGPassKind::HostWrite) {
                         if (gpuAccessed[access.Index]) Fail(_data, "direct upload must precede GPU access");
-                        hostRanges[access.Index].push_back({Upload(_data, pass).UploadOffset, Upload(_data, pass).UploadOffset + Upload(_data, pass).Source.GetMaxSize()});
+                        hostRanges[access.Index].emplace_back(Upload(_data, pass).UploadOffset, Upload(_data, pass).UploadOffset + Upload(_data, pass).Source.GetMaxSize());
                     } else {
                         gpuAccessed[access.Index] = true;
                     }

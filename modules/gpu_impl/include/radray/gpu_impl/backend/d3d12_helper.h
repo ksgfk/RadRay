@@ -56,8 +56,8 @@ D3D12_HEAP_TYPE MapType(MemoryType v) noexcept;
 D3D12_RESOURCE_DIMENSION MapType(TextureDimension v) noexcept;
 D3D12_SHADER_VISIBILITY MapShaderStages(ShaderStages v) noexcept;
 struct MapPrimitiveTopologyResult {
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE type;
-    D3D12_PRIMITIVE_TOPOLOGY topology;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE Type;
+    D3D12_PRIMITIVE_TOPOLOGY Topology;
 };
 MapPrimitiveTopologyResult MapType(PrimitiveTopology v) noexcept;
 D3D12_INPUT_CLASSIFICATION MapType(VertexStepMode v) noexcept;

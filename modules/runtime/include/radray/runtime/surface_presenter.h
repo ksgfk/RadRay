@@ -40,6 +40,32 @@ enum class SurfacePresentStatus {
     DeviceLost
 };
 
+struct SurfacePacingRequest {
+    uint32_t MaxFrameLatency{2};
+    uint64_t WaitTimeoutMs{100};
+    bool Vsync{true};
+    bool AllowTearing{};
+    SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
+};
+
+class SurfacePacer final {
+public:
+    SurfacePacer() noexcept = default;
+    ~SurfacePacer() noexcept;
+    SurfacePacer(const SurfacePacer&) noexcept;
+    SurfacePacer& operator=(const SurfacePacer&) noexcept;
+    SurfacePacer(SurfacePacer&&) noexcept;
+    SurfacePacer& operator=(SurfacePacer&&) noexcept;
+    explicit operator bool() const noexcept;
+    SurfacePacingStatus Wait(const SurfacePacingRequest& request) const noexcept;
+
+private:
+    friend class SurfacePresenter;
+    struct SharedState;
+    explicit SurfacePacer(shared_ptr<SharedState> state) noexcept;
+    shared_ptr<SharedState> _state;
+};
+
 struct SurfaceFrameRequest {
     uint32_t Width{}, Height{};
     gpu::SwapChainFormat Format{gpu::SwapChainFormat::BT709_G22_8BIT};
@@ -48,7 +74,7 @@ struct SurfaceFrameRequest {
     gpu::SwapChainGravity GravityY{gpu::SwapChainGravity::Centered};
     uint32_t BackBufferCount{3};
     uint32_t MaxFrameLatency{2};
-    uint32_t ResizeSettleFrames{3};
+    uint32_t ResizeSettleFrames{};
     uint64_t WaitTimeoutMs{100};
     bool Vsync{true};
     bool AllowTearing{};
@@ -92,6 +118,8 @@ public:
     ~SurfacePresenter() noexcept;
     SurfacePresenter(const SurfacePresenter&) = delete;
     SurfacePresenter& operator=(const SurfacePresenter&) = delete;
+    // 在宿主线程取得副本。副本可在其他线程等待，并可安全地跨越 Shutdown。
+    SurfacePacer GetPacer() const noexcept;
     // 可选：在每帧采样输入前提前等待呈现准入，不锁定交换链图像。
     // 同帧随后调用 AcquireFrame 时复用本次准入，不重复等待。
     SurfacePacingStatus WaitForPacing(const SurfaceFrameRequest& request) noexcept;

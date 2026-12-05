@@ -9,7 +9,7 @@
 namespace radray::gpu {
 
 std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDescriptor& desc, Device& device) noexcept {
-    if ((!desc.Colors.size() && !desc.DepthStencil) || !desc.Width || !desc.Height || !desc.Layers ||
+    if ((desc.Colors.empty() && !desc.DepthStencil) || !desc.Width || !desc.Height || !desc.Layers ||
         desc.Colors.size() > device.GetCapabilities().Limits.MaxColorAttachments) return std::nullopt;
     const auto area = desc.RenderArea.value_or(Rect{0, 0, desc.Width, desc.Height});
     if (area.X < 0 || area.Y < 0 || !area.Width || !area.Height || uint64_t(area.X) + area.Width > desc.Width || uint64_t(area.Y) + area.Height > desc.Height) return std::nullopt;

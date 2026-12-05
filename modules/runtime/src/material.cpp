@@ -124,7 +124,7 @@ bool MaterialInstance::SetParameter(const AssetManager& assets, size_t index, Ma
     const auto declared = material ? material->GetDefaultParameter(index) : nullptr;
     if (!declared || declared->index() != value.index()) return false;
     if (_overrides.size() < material->GetParameters().size()) _overrides.resize(material->GetParameters().size());
-    _overrides[index] = std::move(value);
+    _overrides[index] = value;
     return true;
 }
 bool MaterialInstance::ResetParameter(const AssetManager& assets, size_t index) noexcept {

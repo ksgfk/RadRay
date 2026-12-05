@@ -12,6 +12,7 @@ MappedBufferPages::MappedBufferPages(gpu::Device& device, uint64_t pageSize, gpu
     : _device(device), _pageSize(pageSize), _usage(usage), _idlePagePolicy(idlePagePolicy) {}
 
 void MappedBufferPages::BeginFrame() noexcept {
+    _deviceUploadExhausted = false;
     for (auto& page : _pages) {
         page.IdleFrames = (page.Cursor || page.IsBasePage) ? 0 : static_cast<uint8_t>(page.IdleFrames + 1);
         page.Cursor = page.DirtyBegin = page.DirtyEnd = 0;
@@ -53,7 +54,10 @@ std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryT
     const auto standardCapacity = maximum ? std::min(_pageSize, maximum) : _pageSize;
     const auto capacity = std::max(standardCapacity, reservedSize);
     if (!capacity || capacity > std::numeric_limits<size_t>::max()) return std::nullopt;
-    if (memory == gpu::MemoryType::DeviceUpload && !CanAllocateDeviceUpload(_device, capacity)) return std::nullopt;
+    if (memory == gpu::MemoryType::DeviceUpload && (_deviceUploadExhausted || !CanAllocateDeviceUpload(_device, capacity))) {
+        _deviceUploadExhausted = true;
+        return std::nullopt;
+    }
     auto buffer = _device.CreateBuffer({.Size = capacity, .Memory = memory, .Usage = _usage});
     if (!buffer) return std::nullopt;
     auto* data = static_cast<byte*>(buffer->GetMappedData().Get());

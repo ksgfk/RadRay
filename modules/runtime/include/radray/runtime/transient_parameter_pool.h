@@ -40,10 +40,19 @@ private:
         size_t Hash{0};
         size_t Bucket{0};
         gpu::ShaderParameterSet* Set{nullptr};
+        size_t Index{};
+    };
+    struct SetSlot {
+        unique_ptr<gpu::ShaderParameterSet> Set;
+        vector<uint64_t> Identities;
+        std::optional<size_t> Previous;
     };
     struct Group {
         shared_ptr<gpu::BindingGroupLayout> Layout;
-        vector<unique_ptr<gpu::ShaderParameterSet>> Sets;
+        vector<SetSlot> Sets;
+        vector<FilledEntry> PreviousEntries;
+        vector<TransientParameterBinding> PreviousKeys;
+        vector<uint32_t> PreviousBuckets;
         vector<TransientParameterBinding> KeyBindings;
         vector<FilledEntry> Entries;
         vector<uint32_t> Buckets;
@@ -53,6 +62,7 @@ private:
     Nullable<gpu::ShaderParameterSet*> AcquireUninitialized(Group& group);
 
     gpu::Device& _device;
+    bool _retain{};
     unordered_map<gpu::BindingGroupLayout*, Group> _groups;
     vector<TransientParameterBinding> _scratch;
     size_t _windowIndex{0};

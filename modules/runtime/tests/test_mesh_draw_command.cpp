@@ -17,54 +17,54 @@ using test::RecordingEncoder;
 class VertexInputTest : public testing::Test {
 protected:
     VertexInputTest() {
-        Input.Layouts.push_back({0, 12, gpu::VertexStepMode::Vertex});
-        Input.Attributes.push_back({0, 0, "POSITION", 0, gpu::VertexFormat::FLOAT32X3});
-        Input.Streams.push_back({&Vertices, 0, 48, 0});
+        _input.Layouts.push_back({0, 12, gpu::VertexStepMode::Vertex});
+        _input.Attributes.push_back({0, 0, "POSITION", 0, gpu::VertexFormat::FLOAT32X3});
+        _input.Streams.push_back({&_vertices, 0, 48, 0});
     }
     void AddInstanceLayout(uint32_t binding, uint32_t location) {
-        Input.Layouts.push_back({binding, 16, gpu::VertexStepMode::Instance});
-        Input.Attributes.push_back({binding, 0, "INSTANCE", location, gpu::VertexFormat::FLOAT32X4});
+        _input.Layouts.push_back({binding, 16, gpu::VertexStepMode::Instance});
+        _input.Attributes.push_back({binding, 0, "INSTANCE", location, gpu::VertexFormat::FLOAT32X4});
     }
 
-    FakeBuffer Vertices{128, gpu::BufferUse::Vertex};
-    VertexInput Input;
+    FakeBuffer _vertices{128, gpu::BufferUse::Vertex};
+    VertexInput _input;
 };
 
 TEST_F(VertexInputTest, AcceptsLayoutsWithBoundStreams) {
-    EXPECT_TRUE(ValidateVertexInput(Input));
+    EXPECT_TRUE(ValidateVertexInput(_input));
 }
 
 TEST_F(VertexInputTest, RejectsLayoutWithoutStream) {
-    Input.Streams.clear();
-    EXPECT_FALSE(ValidateVertexInput(Input));
-    EXPECT_FALSE(ValidateVertexInput(Input, true));
+    _input.Streams.clear();
+    EXPECT_FALSE(ValidateVertexInput(_input));
+    EXPECT_FALSE(ValidateVertexInput(_input, true));
 }
 
 TEST_F(VertexInputTest, RejectsDuplicateStreamBinding) {
-    Input.Streams.push_back({&Vertices, 48, 48, 0});
-    EXPECT_FALSE(ValidateVertexInput(Input));
+    _input.Streams.push_back({&_vertices, 48, 48, 0});
+    EXPECT_FALSE(ValidateVertexInput(_input));
 }
 
 TEST_F(VertexInputTest, DeferredModeAllowsOneMissingInstanceStream) {
     AddInstanceLayout(1, 1);
-    EXPECT_FALSE(ValidateVertexInput(Input));
-    EXPECT_TRUE(ValidateVertexInput(Input, true));
+    EXPECT_FALSE(ValidateVertexInput(_input));
+    EXPECT_TRUE(ValidateVertexInput(_input, true));
 }
 
 TEST_F(VertexInputTest, DeferredModeRejectsMissingStreamWithSeveralInstanceLayouts) {
     AddInstanceLayout(1, 1);
     AddInstanceLayout(2, 2);
-    Input.Streams.push_back({&Vertices, 0, 64, 1});
-    EXPECT_FALSE(ValidateVertexInput(Input, true));
+    _input.Streams.push_back({&_vertices, 0, 64, 1});
+    EXPECT_FALSE(ValidateVertexInput(_input, true));
 }
 
 TEST_F(VertexInputTest, AcceptsSeveralInstanceLayoutsWhenAllStreamsBound) {
     AddInstanceLayout(1, 1);
     AddInstanceLayout(2, 2);
-    Input.Streams.push_back({&Vertices, 0, 64, 1});
-    Input.Streams.push_back({&Vertices, 64, 64, 2});
-    EXPECT_TRUE(ValidateVertexInput(Input));
-    EXPECT_TRUE(ValidateVertexInput(Input, true));
+    _input.Streams.push_back({&_vertices, 0, 64, 1});
+    _input.Streams.push_back({&_vertices, 64, 64, 2});
+    EXPECT_TRUE(ValidateVertexInput(_input));
+    EXPECT_TRUE(ValidateVertexInput(_input, true));
 }
 
 class MeshDrawCommandTest : public testing::Test {
@@ -77,25 +77,25 @@ protected:
     }
     TestCommand MakeCommand() {
         TestCommand command;
-        command.Pipeline = &Pipeline;
-        command.Bindings.VertexBuffers.push_back({0, {&Vertices, 0, 48}});
-        command.IndexBuffer = {&Indices, 0, 4};
+        command.Pipeline = &_pipeline;
+        command.Bindings.VertexBuffers.push_back({0, {&_vertices, 0, 48}});
+        command.IndexBuffer = {&_indices, 0, 4};
         command.IndexCount = 3;
         return command;
     }
     // 在绑定槽 1 添加默认逐实例流，提交参数可以替换它。
     TestCommand MakeInstancedCommand() {
         auto command = MakeCommand();
-        command.Bindings.VertexBuffers.push_back({1, {&Instances, 0, 64}});
+        command.Bindings.VertexBuffers.push_back({1, {&_instances, 0, 64}});
         command.Bindings.InstanceStreamBinding = 1;
         return command;
     }
 
-    FakePipeline Pipeline;
-    FakeBuffer Vertices{128, gpu::BufferUse::Vertex};
-    FakeBuffer Instances{128, gpu::BufferUse::Vertex};
-    FakeBuffer Indices{128, gpu::BufferUse::Index};
-    FakeParameterSet Parameters;
+    FakePipeline _pipeline;
+    FakeBuffer _vertices{128, gpu::BufferUse::Vertex};
+    FakeBuffer _instances{128, gpu::BufferUse::Vertex};
+    FakeBuffer _indices{128, gpu::BufferUse::Index};
+    FakeParameterSet _parameters;
 };
 
 TEST_F(MeshDrawCommandTest, AcceptsCompleteCommand) {
@@ -129,21 +129,21 @@ TEST_F(MeshDrawCommandTest, RejectsInstanceRangePastUint32) {
 
 TEST_F(MeshDrawCommandTest, RejectsDuplicateVertexBinding) {
     auto command = MakeCommand();
-    command.Bindings.VertexBuffers.push_back({0, {&Vertices, 48, 48}});
+    command.Bindings.VertexBuffers.push_back({0, {&_vertices, 48, 48}});
     EXPECT_FALSE(Validate(command));
 }
 
 TEST_F(MeshDrawCommandTest, RejectsDuplicateParameterGroup) {
     auto command = MakeCommand();
-    command.Bindings.ParameterSets.push_back({1, &Parameters, {}});
-    command.Bindings.ParameterSets.push_back({1, &Parameters, {}});
+    command.Bindings.ParameterSets.push_back({1, &_parameters, {}});
+    command.Bindings.ParameterSets.push_back({1, &_parameters, {}});
     EXPECT_FALSE(Validate(command));
 }
 
 TEST_F(MeshDrawCommandTest, RejectsCommandGroupAlsoUsedByPass) {
     auto command = MakeCommand();
-    command.Bindings.ParameterSets.push_back({1, &Parameters, {}});
-    const MeshShaderParameterBinding pass{1, &Parameters, {}};
+    command.Bindings.ParameterSets.push_back({1, &_parameters, {}});
+    const MeshShaderParameterBinding pass{1, &_parameters, {}};
     EXPECT_FALSE(Validate(command, {}, {.ParameterSets = std::span{&pass, 1}}));
 }
 
@@ -159,13 +159,13 @@ TEST_F(MeshDrawCommandTest, RejectsPushConstantsNotFourByteAligned) {
 TEST_F(MeshDrawCommandTest, DeclaredInstanceStreamMustBeSuppliedWhenMissing) {
     auto command = MakeCommand();
     command.Bindings.InstanceStreamBinding = 1;
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 64}}};
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 64}}};
     EXPECT_FALSE(Validate(command));
     EXPECT_TRUE(Validate(command, {}, args));
 }
 
 TEST_F(MeshDrawCommandTest, RejectsInstanceStreamForUndeclaredSlot) {
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{0, {&Instances, 0, 64}}};
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{0, {&_instances, 0, 64}}};
     EXPECT_FALSE(Validate(MakeCommand(), {}, args));
     EXPECT_FALSE(Validate(MakeInstancedCommand(), {}, args));
 }
@@ -174,7 +174,7 @@ TEST_F(MeshDrawCommandTest, BindingStorageOwnsOverflowPayloads) {
     auto source = MakeCommand();
     source.Bindings.PushConstants = MeshPushConstantCommandBinding{3, 4, {}};
     for (uint32_t index = 0; index < 80; ++index) source.Bindings.PushConstants->Data.push_back(byte{0x37});
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {}});
     for (uint32_t index = 0; index < 6; ++index) source.Bindings.ParameterSets[0].DynamicOffsets.push_back({index, 0, index * 16});
     MeshDrawCommandBindingStorage storage;
     MeshDrawCommand command = source;
@@ -193,7 +193,7 @@ TEST_F(MeshDrawCommandTest, BindingStorageOwnsOverflowPayloads) {
 
 TEST_F(MeshDrawCommandTest, InternedBindingsRemainAliveUntilLastOwnerIsDestroyed) {
     auto source = MakeCommand();
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {}});
     MeshDrawCommandBindingStorage storage;
     MeshDrawCommand first = source;
     MeshDrawCommand second = source;
@@ -223,14 +223,14 @@ TEST_F(MeshDrawCommandTest, EmptyBindingsAllocateNoPoolEntries) {
 class SubmitMeshDrawCommandsTest : public MeshDrawCommandTest {
 protected:
     VisibleMeshDrawCommand Dynamic(const TestCommand& command) {
-        auto& stored = Commands.emplace_back(static_cast<const MeshDrawCommand&>(command));
-        Storage.Store(stored, command.Bindings);
+        auto& stored = _commands.emplace_back(static_cast<const MeshDrawCommand&>(command));
+        _storage.Store(stored, command.Bindings);
         return {.CachedCommand = &stored};
     }
 
-    MeshDrawCommandBindingStorage Storage;
-    deque<MeshDrawCommand> Commands;
-    RecordingEncoder Encoder;
+    MeshDrawCommandBindingStorage _storage;
+    deque<MeshDrawCommand> _commands;
+    RecordingEncoder _encoder;
 };
 
 TEST_F(SubmitMeshDrawCommandsTest, DrawsWithCommandGeometryAndVisibleInstances) {
@@ -241,9 +241,9 @@ TEST_F(SubmitMeshDrawCommandsTest, DrawsWithCommandGeometryAndVisibleInstances) 
     auto visible = Dynamic(commands[0]);
     visible.FirstInstance = 5;
     visible.InstanceCount = 3;
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}));
-    ASSERT_EQ(Encoder.Draws.size(), 1u);
-    const auto& draw = Encoder.Draws[0];
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}));
+    ASSERT_EQ(_encoder.Draws.size(), 1u);
+    const auto& draw = _encoder.Draws[0];
     EXPECT_EQ(draw.IndexCount, 3u);
     EXPECT_EQ(draw.InstanceCount, 3u);
     EXPECT_EQ(draw.FirstIndex, 6u);
@@ -253,34 +253,34 @@ TEST_F(SubmitMeshDrawCommandsTest, DrawsWithCommandGeometryAndVisibleInstances) 
 
 TEST_F(SubmitMeshDrawCommandsTest, BindsStateInDocumentedOrder) {
     auto command = MakeCommand();
-    command.Bindings.ParameterSets.push_back({1, &Parameters, {}});
+    command.Bindings.ParameterSets.push_back({1, &_parameters, {}});
     command.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{}, byte{}, byte{}, byte{}}};
     const array commands{command};
     const auto visible = Dynamic(commands[0]);
     FakeParameterSet passParameters;
     const MeshShaderParameterBinding pass{0, &passParameters, {}};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}, {.ParameterSets = std::span{&pass, 1}}));
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}, {.ParameterSets = std::span{&pass, 1}}));
     const vector<std::string_view> expected{"pipeline", "parameters", "vertex", "stencil", "parameters", "push", "index", "draw"};
-    EXPECT_EQ(Encoder.Order, expected);
-    ASSERT_EQ(Encoder.ParameterBinds.size(), 2u);
-    EXPECT_EQ(Encoder.ParameterBinds[0].Set, &passParameters);
-    EXPECT_EQ(Encoder.ParameterBinds[1].Set, &Parameters);
+    EXPECT_EQ(_encoder.Order, expected);
+    ASSERT_EQ(_encoder.ParameterBinds.size(), 2u);
+    EXPECT_EQ(_encoder.ParameterBinds[0].Set, &passParameters);
+    EXPECT_EQ(_encoder.ParameterBinds[1].Set, &_parameters);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, BindsUnchangedStateOncePerCall) {
     auto command = MakeCommand();
-    command.Bindings.ParameterSets.push_back({1, &Parameters, {}});
+    command.Bindings.ParameterSets.push_back({1, &_parameters, {}});
     command.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{}, byte{}, byte{}, byte{}}};
     const array commands{command, command};
     const array visible{Dynamic(commands[0]), Dynamic(commands[1])};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    EXPECT_EQ(Encoder.Pipelines.size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls.size(), 1u);
-    EXPECT_EQ(Encoder.IndexBuffers.size(), 1u);
-    EXPECT_EQ(Encoder.Stencils.size(), 1u);
-    EXPECT_EQ(Encoder.ParameterBinds.size(), 1u);
-    EXPECT_EQ(Encoder.Pushes.size(), 1u);
-    EXPECT_EQ(Encoder.Draws.size(), 2u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    EXPECT_EQ(_encoder.Pipelines.size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls.size(), 1u);
+    EXPECT_EQ(_encoder.IndexBuffers.size(), 1u);
+    EXPECT_EQ(_encoder.Stencils.size(), 1u);
+    EXPECT_EQ(_encoder.ParameterBinds.size(), 1u);
+    EXPECT_EQ(_encoder.Pushes.size(), 1u);
+    EXPECT_EQ(_encoder.Draws.size(), 2u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, PipelineChangeRebindsPassParametersAndVertexBuffers) {
@@ -291,40 +291,40 @@ TEST_F(SubmitMeshDrawCommandsTest, PipelineChangeRebindsPassParametersAndVertexB
     const array visible{Dynamic(commands[0]), Dynamic(commands[1])};
     FakeParameterSet passParameters;
     const MeshShaderParameterBinding pass{0, &passParameters, {}};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible, {.ParameterSets = std::span{&pass, 1}}));
-    EXPECT_EQ(Encoder.Pipelines, (vector<gpu::GraphicsPipelineState*>{&Pipeline, &other}));
-    EXPECT_EQ(Encoder.ParameterBinds.size(), 2u);
-    EXPECT_EQ(Encoder.VertexCalls.size(), 2u);
-    EXPECT_EQ(Encoder.IndexBuffers.size(), 1u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible, {.ParameterSets = std::span{&pass, 1}}));
+    EXPECT_EQ(_encoder.Pipelines, (vector<gpu::GraphicsPipelineState*>{&_pipeline, &other}));
+    EXPECT_EQ(_encoder.ParameterBinds.size(), 2u);
+    EXPECT_EQ(_encoder.VertexCalls.size(), 2u);
+    EXPECT_EQ(_encoder.IndexBuffers.size(), 1u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, VertexSlotsBindWithoutOverwritingUnchangedSlots) {
     auto first = MakeCommand();
-    first.Bindings.VertexBuffers = {{2, {&Vertices, 0, 32}}, {0, {&Vertices, 32, 32}}, {1, {&Vertices, 64, 32}}};
+    first.Bindings.VertexBuffers = {{2, {&_vertices, 0, 32}}, {0, {&_vertices, 32, 32}}, {1, {&_vertices, 64, 32}}};
     auto second = first;
     second.Bindings.VertexBuffers[0].View.Offset = 16;
     second.Bindings.VertexBuffers[1].View.Offset = 48;
     const array commands{first, second};
     const array visible{Dynamic(commands[0]), Dynamic(commands[1])};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    ASSERT_EQ(Encoder.VertexCalls[0].size(), 3u);
-    for (uint32_t slot = 0; slot < 3; ++slot) EXPECT_EQ(Encoder.VertexCalls[0][slot].Binding, slot);
-    ASSERT_EQ(Encoder.VertexCalls[1].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].Binding, 0u);
-    ASSERT_EQ(Encoder.VertexCalls[2].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[2][0].Binding, 2u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    ASSERT_EQ(_encoder.VertexCalls[0].size(), 3u);
+    for (uint32_t slot = 0; slot < 3; ++slot) EXPECT_EQ(_encoder.VertexCalls[0][slot].Binding, slot);
+    ASSERT_EQ(_encoder.VertexCalls[1].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].Binding, 0u);
+    ASSERT_EQ(_encoder.VertexCalls[2].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[2][0].Binding, 2u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, SubmitInstanceStreamReplacesDeclaredSlot) {
     const array commands{MakeInstancedCommand()};
     const auto visible = Dynamic(commands[0]);
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 16, 48}}};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}, args));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 2u);
-    ASSERT_EQ(Encoder.VertexCalls[0].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].Binding, 1u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].View.Offset, 16u);
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 16, 48}}};
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}, args));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 2u);
+    ASSERT_EQ(_encoder.VertexCalls[0].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].Binding, 1u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].View.Offset, 16u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, SkipsZeroInstanceCommands) {
@@ -334,15 +334,15 @@ TEST_F(SubmitMeshDrawCommandsTest, SkipsZeroInstanceCommands) {
     const array commands{MakeCommand(), skipped, MakeCommand()};
     array visible{Dynamic(commands[0]), Dynamic(commands[1]), Dynamic(commands[2])};
     visible[1].InstanceCount = 0;
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    EXPECT_EQ(Encoder.Draws.size(), 2u);
-    EXPECT_EQ(Encoder.Pipelines.size(), 1u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    EXPECT_EQ(_encoder.Draws.size(), 2u);
+    EXPECT_EQ(_encoder.Pipelines.size(), 1u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, ReturnsFalseForNullCommandPointer) {
     const array commands{MakeCommand()};
     const array visible{Dynamic(commands[0]), VisibleMeshDrawCommand{}};
-    EXPECT_FALSE(SubmitMeshDrawCommands(Encoder, visible));
+    EXPECT_FALSE(SubmitMeshDrawCommands(_encoder, visible));
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, ReturnsFalseWhenPushConstantsFail) {
@@ -350,9 +350,9 @@ TEST_F(SubmitMeshDrawCommandsTest, ReturnsFalseWhenPushConstantsFail) {
     command.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{}, byte{}, byte{}, byte{}}};
     const array commands{command};
     const auto visible = Dynamic(commands[0]);
-    Encoder.FailPushConstants = true;
-    EXPECT_FALSE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}));
-    EXPECT_TRUE(Encoder.Draws.empty());
+    _encoder.FailPushConstants = true;
+    EXPECT_FALSE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}));
+    EXPECT_TRUE(_encoder.Draws.empty());
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, DebugPreflightRejectsInvalidListBeforeRecording) {
@@ -361,8 +361,8 @@ TEST_F(SubmitMeshDrawCommandsTest, DebugPreflightRejectsInvalidListBeforeRecordi
     invalid.IndexBuffer.Stride = 3;
     const array commands{MakeCommand(), invalid};
     const array visible{Dynamic(commands[0]), Dynamic(commands[1])};
-    EXPECT_FALSE(SubmitMeshDrawCommands(Encoder, visible));
-    EXPECT_TRUE(Encoder.Order.empty());
+    EXPECT_FALSE(SubmitMeshDrawCommands(_encoder, visible));
+    EXPECT_TRUE(_encoder.Order.empty());
 #else
     GTEST_SKIP() << "Release submission trusts validated commands";
 #endif
@@ -370,7 +370,7 @@ TEST_F(SubmitMeshDrawCommandsTest, DebugPreflightRejectsInvalidListBeforeRecordi
 
 TEST_F(SubmitMeshDrawCommandsTest, EqualHandlesFromDifferentPoolsDoNotSkipBindings) {
     auto source = MakeCommand();
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {{0, 0, 16}}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {{0, 0, 16}}});
     const auto first = Dynamic(source);
     source.Bindings.VertexBuffers[0].View.Offset = 16;
     source.Bindings.ParameterSets[0].DynamicOffsets[0].Offset = 32;
@@ -379,70 +379,70 @@ TEST_F(SubmitMeshDrawCommandsTest, EqualHandlesFromDifferentPoolsDoNotSkipBindin
     otherStorage.Store(other, source.Bindings);
     ASSERT_EQ(first.CachedCommand->PayloadIndex, other.PayloadIndex);
     const array visible{first, VisibleMeshDrawCommand{.CachedCommand = &other}, first};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].View.Offset, 0u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].View.Offset, 16u);
-    EXPECT_EQ(Encoder.VertexCalls[2][0].View.Offset, 0u);
-    ASSERT_EQ(Encoder.ParameterBinds.size(), 3u);
-    EXPECT_EQ(Encoder.ParameterBinds[0].DynamicOffsets[0].Offset, 16u);
-    EXPECT_EQ(Encoder.ParameterBinds[1].DynamicOffsets[0].Offset, 32u);
-    EXPECT_EQ(Encoder.ParameterBinds[2].DynamicOffsets[0].Offset, 16u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].View.Offset, 0u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].View.Offset, 16u);
+    EXPECT_EQ(_encoder.VertexCalls[2][0].View.Offset, 0u);
+    ASSERT_EQ(_encoder.ParameterBinds.size(), 3u);
+    EXPECT_EQ(_encoder.ParameterBinds[0].DynamicOffsets[0].Offset, 16u);
+    EXPECT_EQ(_encoder.ParameterBinds[1].DynamicOffsets[0].Offset, 32u);
+    EXPECT_EQ(_encoder.ParameterBinds[2].DynamicOffsets[0].Offset, 16u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, SharedHandlesRebindAfterPipelineChangeAndAcrossCalls) {
     auto source = MakeInstancedCommand();
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {{0, 0, 16}}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {{0, 0, 16}}});
     const auto first = Dynamic(source);
     FakePipeline otherPipeline;
     auto other = *first.CachedCommand;
     other.Pipeline = &otherPipeline;
     const array visible{first, first, VisibleMeshDrawCommand{.CachedCommand = &other}, first};
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 16, 48}}};
-    for (uint32_t call = 0; call < 2; ++call) ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible, args));
-    EXPECT_EQ(Encoder.Draws.size(), 8u);
-    EXPECT_EQ(Encoder.Pipelines.size(), 6u);
-    EXPECT_EQ(Encoder.ParameterBinds.size(), 6u);
-    ASSERT_EQ(Encoder.VertexCalls.size(), 12u);
-    for (size_t index = 0; index < Encoder.VertexCalls.size(); index += 2) {
-        EXPECT_EQ(Encoder.VertexCalls[index][0].Binding, 1u);
-        EXPECT_EQ(Encoder.VertexCalls[index][0].View.Offset, 16u);
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 16, 48}}};
+    for (uint32_t call = 0; call < 2; ++call) ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible, args));
+    EXPECT_EQ(_encoder.Draws.size(), 8u);
+    EXPECT_EQ(_encoder.Pipelines.size(), 6u);
+    EXPECT_EQ(_encoder.ParameterBinds.size(), 6u);
+    ASSERT_EQ(_encoder.VertexCalls.size(), 12u);
+    for (size_t index = 0; index < _encoder.VertexCalls.size(); index += 2) {
+        EXPECT_EQ(_encoder.VertexCalls[index][0].Binding, 1u);
+        EXPECT_EQ(_encoder.VertexCalls[index][0].View.Offset, 16u);
     }
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, WideVertexOffsetsAndHighSlotsRemainExact) {
-    Vertices.Desc.Size = (uint64_t{1} << 32) + 128;
+    _vertices.Desc.Size = (uint64_t{1} << 32) + 128;
     auto source = MakeCommand();
-    source.Bindings.VertexBuffers = {{31, {&Vertices, (uint64_t{1} << 32) + 16, 48}}};
+    source.Bindings.VertexBuffers = {{31, {&_vertices, (uint64_t{1} << 32) + 16, 48}}};
     const auto first = Dynamic(source);
     source.Bindings.VertexBuffers[0].View.Offset += 16;
     const auto second = Dynamic(source);
     const array visible{first, first, second, first};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].Binding, 31u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].View.Offset, (uint64_t{1} << 32) + 16);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].View.Offset, (uint64_t{1} << 32) + 32);
-    EXPECT_EQ(Encoder.VertexCalls[2][0].View.Offset, (uint64_t{1} << 32) + 16);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].Binding, 31u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].View.Offset, (uint64_t{1} << 32) + 16);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].View.Offset, (uint64_t{1} << 32) + 32);
+    EXPECT_EQ(_encoder.VertexCalls[2][0].View.Offset, (uint64_t{1} << 32) + 16);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, ExtendedInstanceBindingDoesNotTruncate) {
     auto source = MakeCommand();
     source.Bindings.InstanceStreamBinding = 255;
     const auto visible = Dynamic(source);
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{255, {&Instances, 16, 48}}};
-    EXPECT_TRUE(ValidateMeshDrawCommand(*visible.CachedCommand, Storage, visible, args));
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}, args));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 2u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].Binding, 255u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].Binding, 0u);
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{255, {&_instances, 16, 48}}};
+    EXPECT_TRUE(ValidateMeshDrawCommand(*visible.CachedCommand, _storage, visible, args));
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}, args));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 2u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].Binding, 255u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].Binding, 0u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, EmptyElementMaskDoesNotBindOrDraw) {
     auto visible = Dynamic(MakeCommand());
     visible.ElementMask = 0;
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}));
-    EXPECT_TRUE(Encoder.Order.empty());
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}));
+    EXPECT_TRUE(_encoder.Order.empty());
 }
 
 TEST_F(MeshDrawCommandTest, CachedListMoveRebindsPayloadIdentityAndCanBeReused) {
@@ -451,7 +451,7 @@ TEST_F(MeshDrawCommandTest, CachedListMoveRebindsPayloadIdentityAndCanBeReused) 
     vector<CachedPassMeshDrawList> lists(1);
     PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.push_back({.IndexBuffer = &Indices, .IndexCount = 3});
+    batch.Elements.push_back({.IndexBuffer = &_indices, .IndexCount = 3});
     const auto add = [&](CachedPassMeshDrawList& list, uint32_t index) {
         CachedPassMeshDrawListContext context{list, index};
         MeshDrawCommand initializer = source;
@@ -479,7 +479,7 @@ TEST_F(MeshDrawCommandTest, RejectsMismatchedElementMaskAndPayload) {
     auto source = MakeCommand();
     source.ValidElementMask = 5;
     EXPECT_FALSE(Validate(source));
-    source.Bindings.ExtraElements.push_back({{&Indices, 0, 4}, 3, 3, 0, 1});
+    source.Bindings.ExtraElements.push_back({{&_indices, 0, 4}, 3, 3, 0, 1});
     EXPECT_FALSE(Validate(source));
     source.Bindings.ExtraElements[0].ElementIndex = 2;
     EXPECT_TRUE(Validate(source));
@@ -489,43 +489,43 @@ TEST_F(MeshDrawCommandTest, RejectsMismatchedElementMaskAndPayload) {
 
 TEST_F(SubmitMeshDrawCommandsTest, VertexBindingGapsSplitOnlyAtMissingSlots) {
     auto source = MakeCommand();
-    source.Bindings.VertexBuffers = {{3, {&Vertices, 64, 32}}, {0, {&Vertices, 0, 32}}, {2, {&Vertices, 32, 32}}};
+    source.Bindings.VertexBuffers = {{3, {&_vertices, 64, 32}}, {0, {&_vertices, 0, 32}}, {2, {&_vertices, 32, 32}}};
     const auto visible = Dynamic(source);
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 2u);
-    ASSERT_EQ(Encoder.VertexCalls[0].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].Binding, 0u);
-    ASSERT_EQ(Encoder.VertexCalls[1].size(), 2u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].Binding, 2u);
-    EXPECT_EQ(Encoder.VertexCalls[1][1].Binding, 3u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 2u);
+    ASSERT_EQ(_encoder.VertexCalls[0].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].Binding, 0u);
+    ASSERT_EQ(_encoder.VertexCalls[1].size(), 2u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].Binding, 2u);
+    EXPECT_EQ(_encoder.VertexCalls[1][1].Binding, 3u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, InstanceOverrideSplitsAContiguousGroupWithoutRebindingIt) {
     auto source = MakeCommand();
-    source.Bindings.VertexBuffers = {{0, {&Vertices, 0, 32}}, {1, {&Instances, 0, 32}}, {2, {&Vertices, 32, 32}}, {3, {&Vertices, 64, 32}}};
+    source.Bindings.VertexBuffers = {{0, {&_vertices, 0, 32}}, {1, {&_instances, 0, 32}}, {2, {&_vertices, 32, 32}}, {3, {&_vertices, 64, 32}}};
     source.Bindings.InstanceStreamBinding = 1;
     const auto first = Dynamic(source);
     auto second = *first.CachedCommand;
     second.FirstIndex = 3;
     const array visible{first, VisibleMeshDrawCommand{.CachedCommand = &second}};
-    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 16, 48}}};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible, args));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    ASSERT_EQ(Encoder.VertexCalls[0].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].Binding, 1u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].View.Offset, 16u);
-    ASSERT_EQ(Encoder.VertexCalls[1].size(), 1u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].Binding, 0u);
-    ASSERT_EQ(Encoder.VertexCalls[2].size(), 2u);
-    EXPECT_EQ(Encoder.VertexCalls[2][0].Binding, 2u);
-    EXPECT_EQ(Encoder.VertexCalls[2][1].Binding, 3u);
-    ASSERT_EQ(Encoder.Draws.size(), 2u);
-    EXPECT_EQ(Encoder.Draws[1].FirstIndex, 3u);
+    const MeshPassSubmitArgs args{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 16, 48}}};
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible, args));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    ASSERT_EQ(_encoder.VertexCalls[0].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].Binding, 1u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].View.Offset, 16u);
+    ASSERT_EQ(_encoder.VertexCalls[1].size(), 1u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].Binding, 0u);
+    ASSERT_EQ(_encoder.VertexCalls[2].size(), 2u);
+    EXPECT_EQ(_encoder.VertexCalls[2][0].Binding, 2u);
+    EXPECT_EQ(_encoder.VertexCalls[2][1].Binding, 3u);
+    ASSERT_EQ(_encoder.Draws.size(), 2u);
+    EXPECT_EQ(_encoder.Draws[1].FirstIndex, 3u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, WholeVertexGroupsFromDifferentPoolsDoNotAlias) {
     auto source = MakeCommand();
-    source.Bindings.VertexBuffers = {{0, {&Vertices, 0, 32}}, {1, {&Vertices, 32, 32}}, {2, {&Vertices, 64, 32}}};
+    source.Bindings.VertexBuffers = {{0, {&_vertices, 0, 32}}, {1, {&_vertices, 32, 32}}, {2, {&_vertices, 64, 32}}};
     const auto first = Dynamic(source);
     for (auto& binding : source.Bindings.VertexBuffers) binding.View.Offset += 16;
     MeshDrawCommandBindingStorage otherStorage;
@@ -533,40 +533,40 @@ TEST_F(SubmitMeshDrawCommandsTest, WholeVertexGroupsFromDifferentPoolsDoNotAlias
     otherStorage.Store(other, source.Bindings);
     ASSERT_EQ(first.CachedCommand->VertexBuffersIndex, other.VertexBuffersIndex);
     const array visible{first, VisibleMeshDrawCommand{.CachedCommand = &other}, first};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    for (const auto& call : Encoder.VertexCalls) ASSERT_EQ(call.size(), 3u);
-    EXPECT_EQ(Encoder.VertexCalls[0][0].View.Offset, 0u);
-    EXPECT_EQ(Encoder.VertexCalls[1][0].View.Offset, 16u);
-    EXPECT_EQ(Encoder.VertexCalls[2][0].View.Offset, 0u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    for (const auto& call : _encoder.VertexCalls) ASSERT_EQ(call.size(), 3u);
+    EXPECT_EQ(_encoder.VertexCalls[0][0].View.Offset, 0u);
+    EXPECT_EQ(_encoder.VertexCalls[1][0].View.Offset, 16u);
+    EXPECT_EQ(_encoder.VertexCalls[2][0].View.Offset, 0u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, PipelineChangeRebindsWholeContiguousVertexGroup) {
     auto source = MakeCommand();
-    source.Bindings.VertexBuffers = {{0, {&Vertices, 0, 32}}, {1, {&Vertices, 32, 32}}, {2, {&Vertices, 64, 32}}};
+    source.Bindings.VertexBuffers = {{0, {&_vertices, 0, 32}}, {1, {&_vertices, 32, 32}}, {2, {&_vertices, 64, 32}}};
     const auto first = Dynamic(source);
     FakePipeline secondPipeline;
     auto second = *first.CachedCommand;
     second.Pipeline = &secondPipeline;
     const array visible{first, first, VisibleMeshDrawCommand{.CachedCommand = &second}, first};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.VertexCalls.size(), 3u);
-    for (const auto& call : Encoder.VertexCalls) ASSERT_EQ(call.size(), 3u);
-    EXPECT_EQ(Encoder.Draws.size(), 4u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.VertexCalls.size(), 3u);
+    for (const auto& call : _encoder.VertexCalls) ASSERT_EQ(call.size(), 3u);
+    EXPECT_EQ(_encoder.Draws.size(), 4u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, VisibleInstanceCountKeepsAll32Bits) {
     auto visible = Dynamic(MakeCommand());
     visible.InstanceCount = (uint32_t{1} << 24) + 3;
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}));
-    ASSERT_EQ(Encoder.Draws.size(), 1u);
-    EXPECT_EQ(Encoder.Draws[0].InstanceCount, visible.InstanceCount);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}));
+    ASSERT_EQ(_encoder.Draws.size(), 1u);
+    EXPECT_EQ(_encoder.Draws[0].InstanceCount, visible.InstanceCount);
 }
 
 TEST_F(MeshDrawCommandTest, InterningDistinguishesFullViewsOffsetsAndPushConstantBytes) {
     MeshDrawCommandBindingStorage storage;
     auto source = MakeCommand();
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {{0, 0, 16}}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {{0, 0, 16}}});
     source.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{1}, byte{2}, byte{3}, byte{4}}};
     MeshDrawCommand original = source;
     storage.Store(original, source.Bindings);
@@ -611,7 +611,7 @@ TEST_F(MeshDrawCommandTest, PipelineAndPayloadBucketOverflowDoesNotContaminateAd
         MeshDrawCommand command;
         command.Pipeline = &pipelines[0];
         MeshDrawCommandBindings bindings;
-        bindings.ParameterSets.push_back({i, &Parameters, {}});
+        bindings.ParameterSets.push_back({i, &_parameters, {}});
         storage.Store(command, bindings);
         const auto key = storage.GetStateSortKey(command);
         EXPECT_EQ(key & 0xfff80000u, basePipelineBits);
@@ -621,7 +621,7 @@ TEST_F(MeshDrawCommandTest, PipelineAndPayloadBucketOverflowDoesNotContaminateAd
     for (uint32_t i = 0; i < 300; ++i) {
         MeshDrawCommand command;
         command.Pipeline = &pipelines[0];
-        command.IndexBuffer = {&Indices, i * 4u, 4u};
+        command.IndexBuffer = {&_indices, i * 4u, 4u};
         command.StencilReference = static_cast<uint8_t>(i & 0xffu);
         const auto key = storage.GetStateSortKey(command);
         EXPECT_EQ(key & 0xfffffc00u, basePipelineBits);
@@ -645,7 +645,7 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
     // 在两个池里先插入不同数量的干扰项，使相同内容的局部索引不同。
     {
         auto noise = MakeCommand();
-        noise.Bindings.ParameterSets.push_back({3, &Parameters, {}});
+        noise.Bindings.ParameterSets.push_back({3, &_parameters, {}});
         MeshDrawCommand noiseCmd = noise;
         dynamicStorage.Store(noiseCmd, noise.Bindings);
     }
@@ -655,13 +655,13 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
         cmd.Pipeline = pso;
         cmd.IndexBuffer = ib;
         cmd.StencilReference = stencil;
-        cmd.Bindings.ParameterSets.push_back({1, &Parameters, {{0, 0, 16}}});
+        cmd.Bindings.ParameterSets.push_back({1, &_parameters, {{0, 0, 16}}});
         cmd.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{1}, byte{2}, byte{3}, byte{4}}};
         return cmd;
     };
 
-    auto srcCached = makeShared(&psoA1, {&Indices, 0, 4}, 2);
-    auto srcDynamic = makeShared(&psoA1, {&Indices, 0, 4}, 2);
+    auto srcCached = makeShared(&psoA1, {&_indices, 0, 4}, 2);
+    auto srcDynamic = makeShared(&psoA1, {&_indices, 0, 4}, 2);
     MeshDrawCommand cachedCmd = srcCached;
     MeshDrawCommand dynamicCmd = srcDynamic;
     cachedStorage.Store(cachedCmd, srcCached.Bindings);
@@ -670,7 +670,7 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
     EXPECT_EQ(cachedStorage.GetStateSortKey(cachedCmd), dynamicStorage.GetStateSortKey(dynamicCmd));
 
     // 同 Layout 的不同 PSO 共享高 4 位 Layout 桶。
-    auto srcA2 = makeShared(&psoA2, {&Indices, 0, 4}, 2);
+    auto srcA2 = makeShared(&psoA2, {&_indices, 0, 4}, 2);
     MeshDrawCommand cmdA2 = srcA2;
     cachedStorage.Store(cmdA2, srcA2.Bindings);
     const auto keyA1 = cachedStorage.GetStateSortKey(cachedCmd);
@@ -693,7 +693,7 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
 
     // 仅 StencilReference 变化（0..3）精确落在低 2 位且不污染高位。
     for (uint8_t s = 0; s < 4; ++s) {
-        auto srcS = makeShared(&psoA1, {&Indices, 0, 4}, s);
+        auto srcS = makeShared(&psoA1, {&_indices, 0, 4}, s);
         MeshDrawCommand cmdS = srcS;
         cachedStorage.Store(cmdS, srcS.Bindings);
         const auto keyS = cachedStorage.GetStateSortKey(cmdS);
@@ -705,10 +705,10 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
 TEST_F(MeshDrawCommandTest, NonIndexedSharedBufferWithDifferentStridesInternsSeparatelyAndValidatesInstanceBounds) {
     MeshDrawCommandBindingStorage storage;
     TestCommand source16;
-    source16.Pipeline = &Pipeline;
+    source16.Pipeline = &_pipeline;
     source16.IndexBuffer = {nullptr, 0, 0};
     source16.IndexCount = 3;
-    source16.Bindings.VertexBuffers = {{0, {&Vertices, 0, 48}}, {1, {&Instances, 0, 64}}};
+    source16.Bindings.VertexBuffers = {{0, {&_vertices, 0, 48}}, {1, {&_instances, 0, 64}}};
     source16.Bindings.VertexStreamLayouts = {
         {0, 12, gpu::VertexStepMode::Vertex},
         {1, 16, gpu::VertexStepMode::Instance}};
@@ -752,10 +752,10 @@ TEST_F(MeshDrawCommandTest, NonIndexedSharedBufferWithDifferentStridesInternsSep
 
 TEST_F(SubmitMeshDrawCommandsTest, NonIndexedInstanceStreamOobRejectedBeforeRecording) {
     TestCommand source;
-    source.Pipeline = &Pipeline;
+    source.Pipeline = &_pipeline;
     source.IndexBuffer = {nullptr, 0, 0};
     source.IndexCount = 3;
-    source.Bindings.VertexBuffers = {{0, {&Vertices, 0, 48}}};
+    source.Bindings.VertexBuffers = {{0, {&_vertices, 0, 48}}};
     source.Bindings.VertexStreamLayouts = {
         {0, 12, gpu::VertexStepMode::Vertex},
         {1, 16, gpu::VertexStepMode::Instance}};
@@ -765,47 +765,47 @@ TEST_F(SubmitMeshDrawCommandsTest, NonIndexedInstanceStreamOobRejectedBeforeReco
     visible.FirstInstance = 1;
     visible.InstanceCount = 1;
     // 实例流仅容纳 1 条 16 B 记录，FirstInstance=1, InstanceCount=1 越界。
-    const MeshPassSubmitArgs smallInstanceArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 16}}};
-    EXPECT_FALSE(ValidateMeshDrawCommand(*visible.CachedCommand, Storage, visible, smallInstanceArgs));
+    const MeshPassSubmitArgs smallInstanceArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 16}}};
+    EXPECT_FALSE(ValidateMeshDrawCommand(*visible.CachedCommand, _storage, visible, smallInstanceArgs));
 #if RADRAY_IS_DEBUG
-    EXPECT_FALSE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}, smallInstanceArgs));
-    EXPECT_TRUE(Encoder.Order.empty());
+    EXPECT_FALSE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}, smallInstanceArgs));
+    EXPECT_TRUE(_encoder.Order.empty());
 #endif
-    const MeshPassSubmitArgs sufficientInstanceArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 32}}};
-    EXPECT_TRUE(ValidateMeshDrawCommand(*visible.CachedCommand, Storage, visible, sufficientInstanceArgs));
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, std::span{&visible, 1}, sufficientInstanceArgs));
-    ASSERT_EQ(Encoder.NonIndexedDraws.size(), 1u);
-    EXPECT_EQ(Encoder.NonIndexedDraws[0].FirstInstance, 1u);
+    const MeshPassSubmitArgs sufficientInstanceArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 32}}};
+    EXPECT_TRUE(ValidateMeshDrawCommand(*visible.CachedCommand, _storage, visible, sufficientInstanceArgs));
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, std::span{&visible, 1}, sufficientInstanceArgs));
+    ASSERT_EQ(_encoder.NonIndexedDraws.size(), 1u);
+    EXPECT_EQ(_encoder.NonIndexedDraws[0].FirstInstance, 1u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, NonIndexedDrawLeavesIndexBufferStateCacheIntact) {
     auto indexed = MakeCommand();
     TestCommand nonIndexed;
-    nonIndexed.Pipeline = &Pipeline;
+    nonIndexed.Pipeline = &_pipeline;
     nonIndexed.IndexBuffer = {nullptr, 0, 0};
     nonIndexed.IndexCount = 3;
     nonIndexed.FirstIndex = 1;
-    nonIndexed.Bindings.VertexBuffers = {{0, {&Vertices, 0, 48}}};
+    nonIndexed.Bindings.VertexBuffers = {{0, {&_vertices, 0, 48}}};
     nonIndexed.Bindings.VertexStreamLayouts = {{0, 12, gpu::VertexStepMode::Vertex}};
 
     const auto v0 = Dynamic(indexed);
     const auto v1 = Dynamic(nonIndexed);
     const auto v2 = Dynamic(indexed);
     const array visible{v0, v1, v2};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    EXPECT_EQ(Encoder.IndexBuffers.size(), 1u);
-    EXPECT_EQ(Encoder.Draws.size(), 2u);
-    ASSERT_EQ(Encoder.NonIndexedDraws.size(), 1u);
-    EXPECT_EQ(Encoder.NonIndexedDraws[0].VertexCount, 3u);
-    EXPECT_EQ(Encoder.NonIndexedDraws[0].FirstVertex, 1u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    EXPECT_EQ(_encoder.IndexBuffers.size(), 1u);
+    EXPECT_EQ(_encoder.Draws.size(), 2u);
+    ASSERT_EQ(_encoder.NonIndexedDraws.size(), 1u);
+    EXPECT_EQ(_encoder.NonIndexedDraws[0].VertexCount, 3u);
+    EXPECT_EQ(_encoder.NonIndexedDraws[0].FirstVertex, 1u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, IndirectCountAndBuildMatchContiguousMergeAndInstanceCountOverride) {
     TestCommand source = MakeCommand();
     source.ValidElementMask = 7;
     source.Bindings.ExtraElements = {
-        {{&Indices, 0, 4}, 3, 3, 0, 1},
-        {{&Indices, 0, 4}, 3, 6, 0, 2}};
+        {{&_indices, 0, 4}, 3, 3, 0, 1},
+        {{&_indices, 0, 4}, 3, 6, 0, 2}};
     source.Bindings.ContiguousMergeMask = 3;
     source.Bindings.AllElementsSharePrimaryIndexBuffer = true;
 
@@ -889,7 +889,7 @@ TEST_F(SubmitMeshDrawCommandsTest, IndirectBuildMergesExtraElementsAcrossUnbound
 
 TEST_F(SubmitMeshDrawCommandsTest, IndirectBuildIsolatesCrossPoolCommandsInOrder) {
     auto source = MakeCommand();
-    source.Bindings.ParameterSets.push_back({1, &Parameters, {{0, 0, 16}}});
+    source.Bindings.ParameterSets.push_back({1, &_parameters, {{0, 0, 16}}});
     const auto poolA = Dynamic(source);
 
     source.Bindings.VertexBuffers[0].View.Offset = 16;
@@ -916,10 +916,10 @@ TEST_F(SubmitMeshDrawCommandsTest, IndirectSubmitPreflightRejectsBeforeRecording
     indexed.Bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{1}, byte{2}, byte{3}, byte{4}}};
 
     TestCommand nonIndexed;
-    nonIndexed.Pipeline = &Pipeline;
+    nonIndexed.Pipeline = &_pipeline;
     nonIndexed.IndexBuffer = {nullptr, 0, 0};
     nonIndexed.IndexCount = 3;
-    nonIndexed.Bindings.VertexBuffers = {{0, {&Vertices, 0, 48}}};
+    nonIndexed.Bindings.VertexBuffers = {{0, {&_vertices, 0, 48}}};
     nonIndexed.Bindings.VertexStreamLayouts = {
         {0, 12, gpu::VertexStepMode::Vertex},
         {1, 16, gpu::VertexStepMode::Instance}};
@@ -937,7 +937,7 @@ TEST_F(SubmitMeshDrawCommandsTest, IndirectSubmitPreflightRejectsBeforeRecording
     FakeBuffer wrongUsageBuf{256, gpu::BufferUse::Vertex};
     const RDGBufferSlice validIndexed{&indirectBuf, 0, sizeof(gpu::DrawIndexedIndirectArguments)};
     const RDGBufferSlice validNonIndexed{&indirectBuf, 64, sizeof(gpu::DrawIndirectArguments)};
-    const MeshPassSubmitArgs validArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 32}}};
+    const MeshPassSubmitArgs validArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 32}}};
 
     gpu::GpuDeviceCapabilities caps{};
     caps.Features.IndirectDraw = true;
@@ -980,7 +980,7 @@ TEST_F(SubmitMeshDrawCommandsTest, IndirectSubmitPreflightRejectsBeforeRecording
         oobVisible[1].InstanceCount = 1;
         PreparedMeshPassIndirectDraws oobPrepared;
         ASSERT_TRUE(BuildMeshPassIndirectDraws(oobVisible, oobPrepared));
-        const MeshPassSubmitArgs smallInstArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 16}}};
+        const MeshPassSubmitArgs smallInstArgs{.InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 16}}};
         RecordingEncoder encOob;
         EXPECT_FALSE(SubmitMeshPassIndirectDraws(encOob, oobVisible, oobPrepared, validIndexed, validNonIndexed, caps, smallInstArgs));
         EXPECT_TRUE(encOob.Order.empty());
@@ -1025,12 +1025,12 @@ TEST_F(SubmitMeshDrawCommandsTest, PushConstantsDeduplicateAcrossIdenticalInterl
 
     // 序列：A -> A（跳过）-> None（保留 A）-> A（跳过）-> 跨池同字节 A（跳过）-> B（写入）-> A（写入）。
     const array visible{vA, vA, vNone, vA, vCrossPoolA, vB, vA};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    EXPECT_EQ(Encoder.Draws.size(), 7u);
-    ASSERT_EQ(Encoder.Pushes.size(), 3u);
-    EXPECT_EQ(Encoder.Pushes[0][0], byte{1});
-    EXPECT_EQ(Encoder.Pushes[1][0], byte{9});
-    EXPECT_EQ(Encoder.Pushes[2][0], byte{1});
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    EXPECT_EQ(_encoder.Draws.size(), 7u);
+    ASSERT_EQ(_encoder.Pushes.size(), 3u);
+    EXPECT_EQ(_encoder.Pushes[0][0], byte{1});
+    EXPECT_EQ(_encoder.Pushes[1][0], byte{9});
+    EXPECT_EQ(_encoder.Pushes[2][0], byte{1});
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, SameLayoutPipelineChangePreservesParametersAndPushConstants) {
@@ -1059,26 +1059,26 @@ TEST_F(SubmitMeshDrawCommandsTest, SameLayoutPipelineChangePreservesParametersAn
     const MeshShaderParameterBinding passBinding{0, &passSet, {}};
     const MeshPassSubmitArgs args{
         .ParameterSets = std::span{&passBinding, 1},
-        .InstanceStream = gpu::VertexBufferBinding{1, {&Instances, 0, 64}}};
+        .InstanceStream = gpu::VertexBufferBinding{1, {&_instances, 0, 64}}};
 
     const array visible{v0, v1, v2, v3};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible, args));
-    EXPECT_EQ(Encoder.Pipelines, (vector<gpu::GraphicsPipelineState*>{&psoA1, &psoA2, &psoB}));
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible, args));
+    EXPECT_EQ(_encoder.Pipelines, (vector<gpu::GraphicsPipelineState*>{&psoA1, &psoA2, &psoB}));
     // 3 次 PSO 切换，每次都重绑实例流 + 主顶点流 = 6 次 BindVertexBuffers。
-    EXPECT_EQ(Encoder.VertexCalls.size(), 6u);
+    EXPECT_EQ(_encoder.VertexCalls.size(), 6u);
     // ParameterBinds：v0(Pass+matSet1) + v1(0) + v2(matSet2) + v3(Pass+matSet2) = 5。
-    ASSERT_EQ(Encoder.ParameterBinds.size(), 5u);
-    EXPECT_EQ(Encoder.ParameterBinds[0].Set, &passSet);
-    EXPECT_EQ(Encoder.ParameterBinds[1].Set, &matSet1);
-    EXPECT_EQ(Encoder.ParameterBinds[2].Set, &matSet2);
-    EXPECT_EQ(Encoder.ParameterBinds[3].Set, &passSet);
-    EXPECT_EQ(Encoder.ParameterBinds[4].Set, &matSet2);
+    ASSERT_EQ(_encoder.ParameterBinds.size(), 5u);
+    EXPECT_EQ(_encoder.ParameterBinds[0].Set, &passSet);
+    EXPECT_EQ(_encoder.ParameterBinds[1].Set, &matSet1);
+    EXPECT_EQ(_encoder.ParameterBinds[2].Set, &matSet2);
+    EXPECT_EQ(_encoder.ParameterBinds[3].Set, &passSet);
+    EXPECT_EQ(_encoder.ParameterBinds[4].Set, &matSet2);
     // Pushes：v0(1) + v1(跳过) + v2(2) + v3(换 Layout 重写 2) = 3。
-    ASSERT_EQ(Encoder.Pushes.size(), 3u);
-    EXPECT_EQ(Encoder.Pushes[0][0], byte{1});
-    EXPECT_EQ(Encoder.Pushes[1][0], byte{2});
-    EXPECT_EQ(Encoder.Pushes[2][0], byte{2});
-    EXPECT_EQ(Encoder.Draws.size(), 4u);
+    ASSERT_EQ(_encoder.Pushes.size(), 3u);
+    EXPECT_EQ(_encoder.Pushes[0][0], byte{1});
+    EXPECT_EQ(_encoder.Pushes[1][0], byte{2});
+    EXPECT_EQ(_encoder.Pushes[2][0], byte{2});
+    EXPECT_EQ(_encoder.Draws.size(), 4u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, SingleElementFastPathBindsAndDeduplicatesIndexBuffers) {
@@ -1103,14 +1103,14 @@ TEST_F(SubmitMeshDrawCommandsTest, SingleElementFastPathBindsAndDeduplicatesInde
     ASSERT_EQ(v2.CachedCommand->ExtraElementsIndex, kInvalidBindingIndex);
 
     const array visible{v0, v1, v2};
-    ASSERT_TRUE(SubmitMeshDrawCommands(Encoder, visible));
-    ASSERT_EQ(Encoder.IndexBuffers.size(), 2u);
-    EXPECT_EQ(Encoder.IndexBuffers[0].Target, &ibA);
-    EXPECT_EQ(Encoder.IndexBuffers[1].Target, &ibB);
-    ASSERT_EQ(Encoder.Draws.size(), 3u);
-    EXPECT_EQ(Encoder.Draws[0].FirstIndex, 0u);
-    EXPECT_EQ(Encoder.Draws[1].FirstIndex, 3u);
-    EXPECT_EQ(Encoder.Draws[2].FirstIndex, 6u);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, visible));
+    ASSERT_EQ(_encoder.IndexBuffers.size(), 2u);
+    EXPECT_EQ(_encoder.IndexBuffers[0].Target, &ibA);
+    EXPECT_EQ(_encoder.IndexBuffers[1].Target, &ibB);
+    ASSERT_EQ(_encoder.Draws.size(), 3u);
+    EXPECT_EQ(_encoder.Draws[0].FirstIndex, 0u);
+    EXPECT_EQ(_encoder.Draws[1].FirstIndex, 3u);
+    EXPECT_EQ(_encoder.Draws[2].FirstIndex, 6u);
 }
 
 TEST_F(SubmitMeshDrawCommandsTest, ValidatedExtraMaskAndFastPathsCoverAllElementShapes) {

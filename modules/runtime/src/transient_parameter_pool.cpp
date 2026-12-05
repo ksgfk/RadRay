@@ -9,15 +9,40 @@
 #include <variant>
 
 #include <radray/hash.h>
+#ifdef RADRAY_ENABLE_D3D12
+#include <radray/gpu_impl/backend/d3d12_impl.h>
+#endif
 
 namespace radray {
 namespace {
 
 constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
 
+uint64_t Identity(const TransientParameterBinding& binding) noexcept {
+#ifdef RADRAY_ENABLE_D3D12
+    return std::visit([](const auto& value) -> uint64_t {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, gpu::Sampler*>)
+            return static_cast<gpu::d3d12::SamplerD3D12*>(value)->SamplerId;
+        else if constexpr (std::is_same_v<T, gpu::TextureView*>)
+            return static_cast<gpu::d3d12::TextureViewD3D12*>(value)->BindingIdentity;
+        else
+            return static_cast<gpu::d3d12::BufferD3D12*>(value.Target)->BindingIdentity;
+    },
+                      binding.Value);
+#else
+    (void)binding;
+    return 0;
+#endif
+}
 }  // namespace
 
-TransientParameterSetPool::TransientParameterSetPool(gpu::Device& device) noexcept : _device(device) {}
+TransientParameterSetPool::TransientParameterSetPool(gpu::Device& device) noexcept : _device(device) {
+#ifdef RADRAY_ENABLE_D3D12
+    // Validation wrappers retain resource references and must reset on retirement.
+    _retain = dynamic_cast<gpu::d3d12::DeviceD3D12*>(&device) != nullptr;
+#endif
+}
 
 Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
     if (!layout) return nullptr;
@@ -30,9 +55,14 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializ
     if (group.Used == group.Sets.size()) {
         auto set = _device.CreateShaderParameterSet({group.Layout.get()});
         if (!set) return nullptr;
-        group.Sets.push_back(set.Release());
+        group.Sets.push_back({set.Release(), {}, {}});
     }
-    return group.Sets[group.Used++].get();
+    auto& slot = group.Sets[group.Used++];
+    if (slot.Previous) {
+        slot.Previous.reset();
+        slot.Set->ResetBindingsForReuse();
+    }
+    return slot.Set.get();
 }
 
 Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout,
@@ -87,13 +117,41 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
         }
     }
 
-    auto set = AcquireUninitialized(group);
-    if (!set) return nullptr;
-    const bool written = std::all_of(activeBindings.begin(), activeBindings.end(), [&](const auto& b) { return set->Set(b.BindingId, b.ArrayElement, b.Value); });
-    if (!written || !set->FlushWrites()) {
-        set->ResetBindingsForReuse();
-        --group.Used;
-        return nullptr;
+    Nullable<gpu::ShaderParameterSet*> set{nullptr};
+    if (!group.PreviousBuckets.empty()) {
+        const size_t mask = group.PreviousBuckets.size() - 1;
+        for (size_t i = hash & mask; group.PreviousBuckets[i] != kEmptyBucket; i = (i + 1) & mask) {
+            const auto index = group.PreviousBuckets[i];
+            const auto& entry = group.PreviousEntries[index];
+            if (entry.Hash != hash || entry.Count != activeBindings.size() || entry.Index < group.Used) continue;
+            auto& previous = group.Sets[entry.Index];
+            if (previous.Previous != index || !std::equal(activeBindings.begin(), activeBindings.end(), group.PreviousKeys.begin() + entry.Offset) ||
+                !std::equal(activeBindings.begin(), activeBindings.end(), previous.Identities.begin(), [](const auto& b, uint64_t id) { return Identity(b) == id; })) continue;
+            previous.Previous.reset();
+            set = previous.Set.get();
+            auto& next = group.Sets[group.Used++];
+            if (&previous != &next) {
+                if (next.Previous) group.PreviousEntries[*next.Previous].Index = entry.Index;
+                std::swap(next, previous);
+            }
+            break;
+        }
+    }
+    if (!set) {
+        set = AcquireUninitialized(group);
+        if (!set) return nullptr;
+        const bool written = std::all_of(activeBindings.begin(), activeBindings.end(), [&](const auto& b) { return set->Set(b.BindingId, b.ArrayElement, b.Value); });
+        if (!written || !set->FlushWrites()) {
+            set->ResetBindingsForReuse();
+            --group.Used;
+            return nullptr;
+        }
+
+        if (_retain) {
+            auto& ids = group.Sets[group.Used - 1].Identities;
+            ids.clear();
+            for (const auto& b : activeBindings) ids.push_back(Identity(b));
+        }
     }
 
     const size_t nextEntries = group.Entries.size() + 1;
@@ -116,7 +174,7 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
     size_t slot = hash & mask;
     while (group.Buckets[slot] != kEmptyBucket) slot = (slot + 1) & mask;
     const uint32_t entryIdx = static_cast<uint32_t>(group.Entries.size());
-    group.Entries.push_back({offset, count, hash, slot, set.Get()});
+    group.Entries.push_back({offset, count, hash, slot, set.Get(), group.Used - 1});
     group.Buckets[slot] = entryIdx;
     return set;
 }
@@ -125,12 +183,23 @@ void TransientParameterSetPool::BeginFrame() noexcept {
     _scratch.clear();
     for (auto it = _groups.begin(); it != _groups.end();) {
         auto& group = it->second;
+        if (_retain) {
+            for (auto& slot : group.Sets) {
+                if (slot.Previous) slot.Set->ResetBindingsForReuse();
+                slot.Previous.reset();
+            }
+            group.PreviousBuckets.swap(group.Buckets);
+            group.PreviousKeys.swap(group.KeyBindings);
+            group.PreviousEntries.swap(group.Entries);
+            for (size_t i = 0; i < group.PreviousEntries.size(); ++i) group.Sets[group.PreviousEntries[i].Index].Previous = i;
+        }
         for (const auto& entry : group.Entries) {
             group.Buckets[entry.Bucket] = kEmptyBucket;
         }
         group.Entries.clear();
         group.KeyBindings.clear();
-        for (size_t i = 0; i < group.Used; ++i) group.Sets[i]->ResetBindingsForReuse();
+        for (size_t i = 0; i < group.Used; ++i)
+            if (!group.Sets[i].Previous) group.Sets[i].Set->ResetBindingsForReuse();
         group.Peaks[_windowIndex % group.Peaks.size()] = group.Used;
         group.Used = 0;
         const auto peak = *std::max_element(group.Peaks.begin(), group.Peaks.end());

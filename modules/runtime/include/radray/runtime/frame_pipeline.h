@@ -1,7 +1,5 @@
 #pragma once
 
-// 帧循环与所有权契约见 docs/architecture/runtime.md。
-
 #include <span>
 
 namespace radray {

@@ -17,7 +17,7 @@
 namespace radray::gpu::vulkan {
 
 SwapChainResultCode GetPresentStatus(VkResult result) noexcept;
-uint64_t GetFiniteTimeoutNs(uint64_t milliseconds) noexcept;
+uint64_t GetFiniteTimeoutNs(uint64_t ms) noexcept;
 
 struct PresentationFeaturesVulkan {
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT Maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT, nullptr, VK_FALSE};
@@ -44,7 +44,7 @@ public:
 class SwapChainExtensionVulkan final : public SwapChainExtension {
 public:
     explicit SwapChainExtensionVulkan(DeviceVulkan* device) noexcept;
-    SwapChainSurfaceSupport QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& surface) const noexcept override;
+    SwapChainSurfaceSupport QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& handle) const noexcept override;
     SwapChainCreateResult CreateSwapChain(const SwapChainDescriptor& desc) noexcept override;
 
 private:
@@ -87,13 +87,13 @@ public:
     VkResult CreateImages(VkFormat format, TextureFormat logicalFormat, VkImageUsageFlags usage) noexcept;
     SwapChainPresentResult PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept;
     bool ReleaseAcquiredImage() noexcept;
-    DeviceVulkan* _device;
-    SwapChainDescriptor _desc;
-    VkSwapchainKHR _chain{VK_NULL_HANDLE};
-    SwapChainConfigVulkan _config{};
-    uint32_t _minImageCount{};
-    VkPresentModeKHR _mode{};
-    vector<VkPresentModeKHR> _modes;
+    DeviceVulkan* Device;
+    SwapChainDescriptor Desc;
+    VkSwapchainKHR Chain{VK_NULL_HANDLE};
+    SwapChainConfigVulkan Config{};
+    uint32_t MinImageCount{};
+    VkPresentModeKHR Mode{};
+    vector<VkPresentModeKHR> Modes;
 
 private:
     friend class SwapChainExtensionVulkan;
@@ -108,8 +108,8 @@ private:
 
 std::optional<TextureFormat> SelectSwapChainFormat(SwapChainFormat format, std::span<const VkSurfaceFormatKHR> supported) noexcept;
 
-std::optional<uint32_t> FindPresentFamilyVulkan(const InstanceVulkan& instance, uint32_t physicalDeviceIndex,
-                                                const NativeSurfaceHandle& surface, std::optional<QueueType> type,
+std::optional<uint32_t> FindPresentFamilyVulkan(const InstanceVulkan& instance, uint32_t physicalIndex,
+                                                const NativeSurfaceHandle& handle, std::optional<QueueType> type,
                                                 std::optional<uint32_t> requiredFamily) noexcept;
 
 }  // namespace radray::gpu::vulkan

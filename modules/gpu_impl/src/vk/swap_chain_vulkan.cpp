@@ -59,14 +59,14 @@ VkPresentModeKHR SelectMode(const SwapChainDescriptor& desc, std::span<const VkP
 
 VkResult MakeSurface(DeviceVulkan& device, const NativeSurfaceHandle& handle, shared_ptr<SurfaceVulkan>& surface) noexcept {
     VkSurfaceKHR native{};
-    const auto result = CreateVulkanSurface(device._instance->_instance, device._instance->_exts, handle, device.GetAllocationCallbacks(), &native);
+    const auto result = CreateVulkanSurface(device.Instance->Instance, device.Instance->Exts, handle, device.GetAllocationCallbacks(), &native);
     if (result == VK_SUCCESS) surface = make_shared<SurfaceVulkan>(&device, native);
     return result;
 }
 
 VkResult QueueSupportsSurface(DeviceVulkan& device, QueueVulkan& queue, VkSurfaceKHR surface) noexcept {
     VkBool32 supported{};
-    const auto result = vkGetPhysicalDeviceSurfaceSupportKHR(device._physicalDevice, queue._family.Family, surface, &supported);
+    const auto result = vkGetPhysicalDeviceSurfaceSupportKHR(device.PhysicalDevice, queue.Family.Family, surface, &supported);
     return result == VK_SUCCESS && !supported ? VK_ERROR_FEATURE_NOT_PRESENT : result;
 }
 
@@ -155,8 +155,8 @@ std::optional<uint32_t> FindPresentFamilyVulkan(const InstanceVulkan& instance, 
     if (!physical || EnumerateVectorFromVkFunc(extensions, vkEnumerateDeviceExtensionProperties, physical, nullptr) != VK_SUCCESS ||
         !IsValidateExtensions(VK_KHR_SWAPCHAIN_EXTENSION_NAME, extensions)) return std::nullopt;
     VkSurfaceKHR surface{};
-    if (CreateVulkanSurface(native._instance, native._exts, handle, native.GetAllocationCallbacks(), &surface) != VK_SUCCESS) return std::nullopt;
-    auto cleanup = MakeScopeGuard([&] { vkDestroySurfaceKHR(native._instance, surface, native.GetAllocationCallbacks()); });
+    if (CreateVulkanSurface(native.Instance, native.Exts, handle, native.GetAllocationCallbacks(), &surface) != VK_SUCCESS) return std::nullopt;
+    auto cleanup = MakeScopeGuard([&] { vkDestroySurfaceKHR(native.Instance, surface, native.GetAllocationCallbacks()); });
     vector<VkQueueFamilyProperties> families;
     EnumerateVectorFromVkFunc(families, vkGetPhysicalDeviceQueueFamilyProperties, physical);
     const auto required = type ? MapType(*type) : VkQueueFlags{};
@@ -177,16 +177,16 @@ Nullable<VulkanBinarySemaphoreVulkan*> VulkanBinarySemaphoreVulkan::From(VulkanB
 VulkanBinarySemaphoreVulkan::VulkanBinarySemaphoreVulkan(unique_ptr<LegacySemaphoreVulkan> native) noexcept : Native(std::move(native)) {}
 bool VulkanBinarySemaphoreVulkan::IsValid() const noexcept { return Native && Native->IsValid(); }
 void VulkanBinarySemaphoreVulkan::Destroy() noexcept { Native.reset(); }
-void VulkanBinarySemaphoreVulkan::SetDebugName(std::string_view name) noexcept { Native->_device->SetObjectName(name, Native->_semaphore); }
+void VulkanBinarySemaphoreVulkan::SetDebugName(std::string_view name) noexcept { Native->Device->SetObjectName(name, Native->Semaphore); }
 
 SwapChainExtensionVulkan::SwapChainExtensionVulkan(DeviceVulkan* device) noexcept : _device(device) {}
 SwapChainSurfaceSupport SwapChainExtensionVulkan::QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& handle) const noexcept {
     if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
     auto* nativeQueue = dynamic_cast<QueueVulkan*>(queue);
-    if (!nativeQueue || !nativeQueue->IsValid() || nativeQueue->_device != _device || !handle.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (!nativeQueue || !nativeQueue->IsValid() || nativeQueue->Device != _device || !handle.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
     shared_ptr<SurfaceVulkan> surface;
     auto vr = MakeSurface(*_device, handle, surface);
-    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *nativeQueue, surface->_surface);
+    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *nativeQueue, surface->Surface);
     _device->MarkDeviceLost(vr, "QuerySurfaceSupport");
     return {.Status = GetPresentStatus(vr), .NativeStatusCode = vr, .CanPresent = vr == VK_SUCCESS};
 }
@@ -195,18 +195,18 @@ SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainD
     if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
     if (desc.D3D12 || !gpu::detail::IsSwapChainDescriptorValid(desc)) return {.Status = SwapChainResultCode::InvalidArgument};
     auto* queue = dynamic_cast<QueueVulkan*>(desc.PresentQueue);
-    if (!queue || !queue->IsValid() || queue->_device != _device) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (!queue || !queue->IsValid() || queue->Device != _device) return {.Status = SwapChainResultCode::InvalidArgument};
     shared_ptr<SurfaceVulkan> surface;
     VkResult vr = VK_SUCCESS;
     if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
         auto* old = dynamic_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
-        if (!old || !old->IsValid() || old->_retired || old->_device != _device || old->_desc.Surface != desc.Surface)
+        if (!old || !old->IsValid() || old->_retired || old->Device != _device || old->Desc.Surface != desc.Surface)
             return {.Status = SwapChainResultCode::InvalidArgument};
         surface = old->_surface;
     } else {
         vr = MakeSurface(*_device, desc.Surface, surface);
     }
-    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *queue, surface->_surface);
+    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *queue, surface->Surface);
     if (vr == VK_SUCCESS) {
         auto result = make_unique<SwapChainVulkan>(_device, std::move(surface), desc);
         vr = result->Initialize();
@@ -219,14 +219,14 @@ SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainD
 }
 
 SwapChainVulkan::SwapChainVulkan(DeviceVulkan* device, shared_ptr<SurfaceVulkan> surface, const SwapChainDescriptor& desc) noexcept
-    : _device(device), _desc(desc), _surface(std::move(surface)) {
-    if (!_desc.Vulkan) _desc.Vulkan.emplace();
+    : Device(device), Desc(desc), _surface(std::move(surface)) {
+    if (!Desc.Vulkan) Desc.Vulkan.emplace();
 }
 
 VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConfigVulkan& config, VkPresentModeKHR& presentMode, SwapChainImageCountRangeVulkan& counts,
                                   Nullable<vector<VkPresentModeKHR>*> compatible) const noexcept {
-    const auto physical = _device->_physicalDevice;
-    const auto surface = _surface->_surface;
+    const auto physical = Device->PhysicalDevice;
+    const auto surface = _surface->Surface;
     vector<VkPresentModeKHR> modes;
     auto vr = EnumerateVectorFromVkFunc(modes, vkGetPhysicalDeviceSurfacePresentModesKHR, physical, surface);
     if (vr != VK_SUCCESS) return vr;
@@ -241,9 +241,9 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
 
     VkSurfaceCapabilities2KHR caps{};
     caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
-    const bool canQuery2 = std::ranges::find(_device->_instance->_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) != _device->_instance->_exts.end();
-    const bool queryScaling = canQuery2 && _device->_swapChainMaintenance;
-    const bool queryWait2 = canQuery2 && _device->_presentWait2;
+    const bool canQuery2 = std::ranges::find(Device->Instance->Exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) != Device->Instance->Exts.end();
+    const bool queryScaling = canQuery2 && Device->SwapChainMaintenance;
+    const bool queryWait2 = canQuery2 && Device->PresentWait2;
     VkSurfacePresentScalingCapabilitiesEXT scaling{};
     scaling.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT;
     VkSurfaceCapabilitiesPresentWait2KHR wait{};
@@ -317,13 +317,13 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
 VkResult SwapChainVulkan::Initialize() noexcept {
     vector<VkPresentModeKHR> compatible;
     SwapChainImageCountRangeVulkan counts{};
-    auto vr = Resolve(_desc, _config, _mode, counts, &compatible);
+    auto vr = Resolve(Desc, Config, Mode, counts, &compatible);
     if (vr != VK_SUCCESS) return vr;
-    _modes.push_back(_mode);
+    Modes.push_back(Mode);
     // A mode must be declared at creation and its capabilities must admit the same buffers.
     if (compatible.size() > 1) {
         for (auto [vsync, tearing] : {std::pair{true, false}, std::pair{false, true}, std::pair{false, false}}) {
-            auto alternate = _desc;
+            auto alternate = Desc;
             alternate.Vsync = vsync;
             alternate.Vulkan->AllowTearing = tearing;
             VkPresentModeKHR mode{};
@@ -332,73 +332,73 @@ VkResult SwapChainVulkan::Initialize() noexcept {
             vr = Resolve(alternate, config, mode, candidate, nullptr);
             if (vr == VK_ERROR_DEVICE_LOST || vr == VK_ERROR_SURFACE_LOST_KHR) return vr;
             if (vr != VK_SUCCESS || std::ranges::find(compatible, mode) == compatible.end() ||
-                std::ranges::find(_modes, mode) != _modes.end()) continue;
+                std::ranges::find(Modes, mode) != Modes.end()) continue;
             const SwapChainImageCountRangeVulkan common{std::max(counts.Min, candidate.Min), std::min(counts.Max, candidate.Max)};
-            if (config != _config || common.Min > common.Max) continue;
+            if (config != Config || common.Min > common.Max) continue;
             counts = common;
-            _modes.push_back(mode);
+            Modes.push_back(mode);
         }
     }
     VkSwapchainCreateInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    info.surface = _surface->_surface;
-    info.presentMode = _mode;
-    info.imageFormat = MapType(_config.Format);
-    info.imageColorSpace = _config.ColorSpace;
-    info.imageExtent = {_config.Width, _config.Height};
-    _minImageCount = counts.Min;
-    info.minImageCount = _minImageCount;
+    info.surface = _surface->Surface;
+    info.presentMode = Mode;
+    info.imageFormat = MapType(Config.Format);
+    info.imageColorSpace = Config.ColorSpace;
+    info.imageExtent = {Config.Width, Config.Height};
+    MinImageCount = counts.Min;
+    info.minImageCount = MinImageCount;
     info.imageArrayLayers = 1;
-    info.imageUsage = _config.Usage;
+    info.imageUsage = Config.Usage;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    info.preTransform = _config.Transform;
-    info.compositeAlpha = _config.Alpha;
-    info.clipped = (_config.Usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? VK_FALSE : VK_TRUE;
-    if (_config.Wait2) info.flags = VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    info.preTransform = Config.Transform;
+    info.compositeAlpha = Config.Alpha;
+    info.clipped = (Config.Usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? VK_FALSE : VK_TRUE;
+    if (Config.Wait2) info.flags = VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
     VkSwapchainPresentScalingCreateInfoEXT scaling{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT, nullptr,
-                                                   _config.Scaling, _config.GravityX, _config.GravityY};
-    if (_config.Scaling) info.pNext = &scaling;
+                                                   Config.Scaling, Config.GravityX, Config.GravityY};
+    if (Config.Scaling) info.pNext = &scaling;
     VkSwapchainPresentModesCreateInfoEXT modes{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT, info.pNext,
-                                               static_cast<uint32_t>(_modes.size()), _modes.data()};
-    if (_modes.size() > 1) info.pNext = &modes;
-    if (auto* old = static_cast<SwapChainVulkan*>(_desc.Vulkan->OldSwapChain.Get())) {
+                                               static_cast<uint32_t>(Modes.size()), Modes.data()};
+    if (Modes.size() > 1) info.pNext = &modes;
+    if (auto* old = static_cast<SwapChainVulkan*>(Desc.Vulkan->OldSwapChain.Get())) {
         // The create call retires oldSwapchain even if allocation of its replacement fails.
         old->Retire();
-        info.oldSwapchain = old->_chain;
-        _desc.Vulkan->OldSwapChain = nullptr;
+        info.oldSwapchain = old->Chain;
+        Desc.Vulkan->OldSwapChain = nullptr;
     }
     VkSwapchainKHR chain{};
-    vr = _device->_ftb.vkCreateSwapchainKHR(_device->_device, &info, _device->GetAllocationCallbacks(), &chain);
+    vr = Device->Ftb.vkCreateSwapchainKHR(Device->Device, &info, Device->GetAllocationCallbacks(), &chain);
     if (vr != VK_SUCCESS) return vr;
-    _chain = chain;
-    if (_desc.HdrMetadata && _device->_hdrMetadata) ApplyHdrMetadata(*_desc.HdrMetadata);
-    _desc.Width = info.imageExtent.width;
-    _desc.Height = info.imageExtent.height;
-    return CreateImages(info.imageFormat, _config.Format, info.imageUsage);
+    Chain = chain;
+    if (Desc.HdrMetadata && Device->HdrMetadata) ApplyHdrMetadata(*Desc.HdrMetadata);
+    Desc.Width = info.imageExtent.width;
+    Desc.Height = info.imageExtent.height;
+    return CreateImages(info.imageFormat, Config.Format, info.imageUsage);
 }
 
 VkResult SwapChainVulkan::CreateImages(VkFormat format, TextureFormat logicalFormat, VkImageUsageFlags usage) noexcept {
     vector<VkImage> images;
-    const auto vr = EnumerateVectorFromVkFunc(images, _device->_ftb.vkGetSwapchainImagesKHR, _device->_device, _chain);
+    const auto vr = EnumerateVectorFromVkFunc(images, Device->Ftb.vkGetSwapchainImagesKHR, Device->Device, Chain);
     if (vr != VK_SUCCESS) return vr;
     _images.reserve(images.size());
     for (auto handle : images) {
-        auto image = make_unique<ImageVulkan>(_device, handle, VK_NULL_HANDLE, VmaAllocationInfo{});
-        image->_hints = ResourceHint::External;
-        image->_isSwapchainImage = true;
-        image->_dim = TextureDimension::Dim2D;
-        image->_width = _desc.Width;
-        image->_height = _desc.Height;
-        image->_depthOrArraySize = 1;
-        image->_mipLevels = 1;
-        image->_sampleCount = 1;
-        image->_rawFormat = format;
-        image->_format = logicalFormat;
-        image->_memory = MemoryType::DeviceLocal;
-        image->_usage = TextureUse::RenderTarget;
-        if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) image->_usage |= TextureUse::CopySource;
-        if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) image->_usage |= TextureUse::CopyDestination;
-        image->_nativeUsage = usage;
+        auto image = make_unique<ImageVulkan>(Device, handle, VK_NULL_HANDLE, VmaAllocationInfo{});
+        image->Hints = ResourceHint::External;
+        image->IsSwapchainImage = true;
+        image->Dim = TextureDimension::Dim2D;
+        image->Width = Desc.Width;
+        image->Height = Desc.Height;
+        image->DepthOrArraySize = 1;
+        image->MipLevels = 1;
+        image->SampleCount = 1;
+        image->RawFormat = format;
+        image->Format = logicalFormat;
+        image->Memory = MemoryType::DeviceLocal;
+        image->Usage = TextureUse::RenderTarget;
+        if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) image->Usage |= TextureUse::CopySource;
+        if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) image->Usage |= TextureUse::CopyDestination;
+        image->NativeUsage = usage;
         image->SetDebugName(radray::format("SwapChain_BackBuffer_{}", _images.size()));
         _images.emplace_back(std::move(image));
     }
@@ -406,9 +406,9 @@ VkResult SwapChainVulkan::CreateImages(VkFormat format, TextureFormat logicalFor
 }
 
 SwapChainVulkan::~SwapChainVulkan() noexcept { Destroy(); }
-bool SwapChainVulkan::IsValid() const noexcept { return _chain != VK_NULL_HANDLE; }
+bool SwapChainVulkan::IsValid() const noexcept { return Chain != VK_NULL_HANDLE; }
 uint32_t SwapChainVulkan::GetBackBufferCount() const noexcept { return static_cast<uint32_t>(_images.size()); }
-void SwapChainVulkan::SetDebugName(std::string_view name) noexcept { _device->SetObjectName(name, VK_OBJECT_TYPE_SWAPCHAIN_KHR, _chain); }
+void SwapChainVulkan::SetDebugName(std::string_view name) noexcept { Device->SetObjectName(name, VK_OBJECT_TYPE_SWAPCHAIN_KHR, Chain); }
 
 void SwapChainVulkan::ApplyHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept {
     VkHdrMetadataEXT hdr{};
@@ -421,7 +421,7 @@ void SwapChainVulkan::ApplyHdrMetadata(const HdrMetadataDescriptor& metadata) no
     hdr.maxLuminance = metadata.MaxMasteringLuminance;
     hdr.maxContentLightLevel = metadata.MaxContentLightLevel;
     hdr.maxFrameAverageLightLevel = metadata.MaxFrameAverageLightLevel;
-    _device->_ftb.vkSetHdrMetadataEXT(_device->_device, 1, &_chain, &hdr);
+    Device->Ftb.vkSetHdrMetadataEXT(Device->Device, 1, &Chain, &hdr);
 }
 
 Nullable<Texture*> SwapChainVulkan::GetCurrentBackBuffer() const noexcept {
@@ -442,28 +442,28 @@ void SwapChainVulkan::ClearAcquiredImage() noexcept {
 }
 
 bool SwapChainVulkan::ReleaseAcquiredImage() noexcept {
-    if (!_acquired || !_device->_swapChainMaintenance || _device->IsDeviceLost()) return false;
-    const VkReleaseSwapchainImagesInfoEXT info{VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT, nullptr, _chain, 1, &*_acquired};
-    const auto vr = _device->_ftb.vkReleaseSwapchainImagesEXT(_device->_device, &info);
-    _device->MarkDeviceLost(vr, "ReleaseSwapchainImages");
+    if (!_acquired || !Device->SwapChainMaintenance || Device->IsDeviceLost()) return false;
+    const VkReleaseSwapchainImagesInfoEXT info{VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT, nullptr, Chain, 1, &*_acquired};
+    const auto vr = Device->Ftb.vkReleaseSwapchainImagesEXT(Device->Device, &info);
+    Device->MarkDeviceLost(vr, "ReleaseSwapchainImages");
     if (vr != VK_SUCCESS) return false;
     ClearAcquiredImage();
     return true;
 }
 
 SwapChainAcquireResult SwapChainVulkan::Acquire(const SwapChainAcquireDescriptor& desc) noexcept {
-    if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+    if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
     if (_retired) return {.Status = SwapChainResultCode::OutOfDate};
     if (!desc.VulkanAcquireSemaphore || _acquired) return {.Status = SwapChainResultCode::InvalidArgument};
     auto wrapper = VulkanBinarySemaphoreVulkan::From(*desc.VulkanAcquireSemaphore);
     if (!IsValid() || !wrapper || !wrapper->IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
     auto& semaphore = *wrapper->Native;
-    if (semaphore._device != _device) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (semaphore.Device != Device) return {.Status = SwapChainResultCode::InvalidArgument};
     uint32_t index{};
     // Forward progress is surface-dependent, so saturate to a finite timeout (VUID-07783).
     const auto timeoutNs = desc.TimeoutNs ? std::min(*desc.TimeoutNs, std::numeric_limits<uint64_t>::max() - 1) : GetFiniteTimeoutNs(desc.TimeoutMs);
-    const auto vr = _device->_ftb.vkAcquireNextImageKHR(_device->_device, _chain, timeoutNs, semaphore._semaphore, VK_NULL_HANDLE, &index);
-    _device->MarkDeviceLost(vr, "vkAcquireNextImageKHR");
+    const auto vr = Device->Ftb.vkAcquireNextImageKHR(Device->Device, Chain, timeoutNs, semaphore.Semaphore, VK_NULL_HANDLE, &index);
+    Device->MarkDeviceLost(vr, "vkAcquireNextImageKHR");
     if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) return {.Status = GetPresentStatus(vr), .NativeStatusCode = vr};
     if (index >= _images.size()) return {.Status = SwapChainResultCode::Error, .NativeStatusCode = vr};
     _acquired = index;
@@ -476,41 +476,41 @@ SwapChainPresentResult SwapChainVulkan::Present(const SwapChainPresentDescriptor
     Nullable<VulkanBinarySemaphoreVulkan*> wait{nullptr};
     if (options.WaitSemaphore) {
         wait = VulkanBinarySemaphoreVulkan::From(*options.WaitSemaphore);
-        if (!wait) return {.Status = _device->IsDeviceLost() ? SwapChainResultCode::DeviceLost : SwapChainResultCode::InvalidArgument};
+        if (!wait) return {.Status = Device->IsDeviceLost() ? SwapChainResultCode::DeviceLost : SwapChainResultCode::InvalidArgument};
     }
     return PresentNative(wait, options.PresentId, VK_NULL_HANDLE);
 }
 
 SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept {
-    if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+    if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
     if (!IsValid() || !_acquired) return {.Status = SwapChainResultCode::InvalidArgument};
     if (presentId && presentId <= _lastPresentId) return {.Status = SwapChainResultCode::InvalidArgument};
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     if (waitSemaphore) {
-        if (!waitSemaphore->IsValid() || waitSemaphore->Native->_device != _device) return {.Status = SwapChainResultCode::InvalidArgument};
+        if (!waitSemaphore->IsValid() || waitSemaphore->Native->Device != Device) return {.Status = SwapChainResultCode::InvalidArgument};
         present.waitSemaphoreCount = 1;
-        present.pWaitSemaphores = &waitSemaphore->Native->_semaphore;
+        present.pWaitSemaphores = &waitSemaphore->Native->Semaphore;
     }
     present.swapchainCount = 1;
-    present.pSwapchains = &_chain;
+    present.pSwapchains = &Chain;
     present.pImageIndices = &*_acquired;
     VkPresentIdKHR id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
     VkPresentId2KHR id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
-    if (presentId && !_config.Wait2 && !_device->_presentWait) return {.Status = SwapChainResultCode::Unsupported};
+    if (presentId && !Config.Wait2 && !Device->PresentWait) return {.Status = SwapChainResultCode::Unsupported};
     if (presentId)
-        present.pNext = _config.Wait2 ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
-    VkSwapchainPresentModeInfoEXT mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, present.pNext, 1, &_mode};
-    if (_modes.size() > 1) present.pNext = &mode;
+        present.pNext = Config.Wait2 ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
+    VkSwapchainPresentModeInfoEXT mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, present.pNext, 1, &Mode};
+    if (Modes.size() > 1) present.pNext = &mode;
     VkSwapchainPresentFenceInfoEXT proof{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, present.pNext, 1, &fence};
     if (fence) present.pNext = &proof;
-    auto& queue = *CastVkObject(_desc.PresentQueue);
+    auto& queue = *CastVkObject(Desc.PresentQueue);
     VkResult vr;
     {
-        std::lock_guard lock{queue._mutex};
-        vr = _device->_ftb.vkQueuePresentKHR(queue._queue, &present);
+        std::lock_guard lock{queue.Mutex};
+        vr = Device->Ftb.vkQueuePresentKHR(queue.Queue, &present);
     }
-    _device->MarkDeviceLost(vr, "vkQueuePresentKHR");
+    Device->MarkDeviceLost(vr, "vkQueuePresentKHR");
     if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR || vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_SURFACE_LOST_KHR) {
         if (presentId) _lastPresentId = presentId;
         ClearAcquiredImage();
@@ -521,7 +521,7 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
 void SwapChainVulkan::Destroy() noexcept {
     _acquired.reset();
     _images.clear();
-    if (_chain) _device->DestroyNative(std::exchange(_chain, VK_NULL_HANDLE), _device->_ftb.vkDestroySwapchainKHR);
+    if (Chain) Device->DestroyNative(std::exchange(Chain, VK_NULL_HANDLE), Device->Ftb.vkDestroySwapchainKHR);
     _surface.reset();
 }
 

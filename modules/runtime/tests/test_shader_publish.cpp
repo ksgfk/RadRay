@@ -44,150 +44,150 @@ ShaderAssetDesc CubeFixture() {
 class ShaderPublish : public testing::Test {
 protected:
     void SetUp() override {
-        Resources.Device = make_unique<DeviceContext>(Device, &Device->Queue);
-        Resources.LayoutRegistry = make_unique<PipelineLayoutRegistry>(*Device);
-        Resources.Assets = make_unique<AssetManager>();
-        Resources.Shader = test::CreateTestShader(*Resources.Assets, *Device, CubeFixture());
-        ASSERT_TRUE(Resources.Shader);
-        Resources.OpaqueTag = {*Resources.MaterialTags.Intern("Surface"), *Resources.MaterialTags.Intern("Opaque")};
-        Desc = test::MakeMaterialDesc(Resources.Shader, {{"Color", array<float, 4>{1, 0, 0, 1}}});
-        Desc.Properties.Tags = MaterialTagSet{Resources.MaterialTags};
-        ASSERT_TRUE(Desc.Properties.Tags.Set(Resources.OpaqueTag.Key, Resources.OpaqueTag.Value));
-        Material = CreateMaterial(*Resources.Assets, Desc);
-        ASSERT_TRUE(Material);
-        ASSERT_TRUE(Resources.CreatePipelines(Input, Material));
+        _resources.Device = make_unique<DeviceContext>(_device, &_device->Queue);
+        _resources.LayoutRegistry = make_unique<PipelineLayoutRegistry>(*_device);
+        _resources.Assets = make_unique<AssetManager>();
+        _resources.Shader = test::CreateTestShader(*_resources.Assets, *_device, CubeFixture());
+        ASSERT_TRUE(_resources.Shader);
+        _resources.OpaqueTag = {*_resources.MaterialTags.Intern("Surface"), *_resources.MaterialTags.Intern("Opaque")};
+        _desc = test::MakeMaterialDesc(_resources.Shader, {{"Color", array<float, 4>{1, 0, 0, 1}}});
+        _desc.Properties.Tags = MaterialTagSet{_resources.MaterialTags};
+        ASSERT_TRUE(_desc.Properties.Tags.Set(_resources.OpaqueTag.Key, _resources.OpaqueTag.Value));
+        _material = CreateMaterial(*_resources.Assets, _desc);
+        ASSERT_TRUE(_material);
+        ASSERT_TRUE(_resources.CreatePipelines(_input, _material));
         MaterialRenderProxy proxy;
-        ASSERT_TRUE(proxy.Update(*Resources.Assets, Material.GetHandle()));
-        Proxies[0] = World.AddMaterial(std::move(proxy));
-        auto primitive = World.AddPrimitive();
+        ASSERT_TRUE(proxy.Update(*_resources.Assets, _material.GetHandle()));
+        _proxies[0] = _world.AddMaterial(std::move(proxy));
+        auto primitive = _world.AddPrimitive();
         MeshBatch batch;
-        batch.Material = Proxies[0];
-        batch.VertexInput = &Input;
-        batch.Elements.push_back({.IndexBuffer = &Indices, .IndexCount = 3});
-        Policies[0] = {World.AddMeshBatch(primitive, std::move(batch)), PassParticipation::DepthAndColor, "fixture"};
-        Processor = make_unique<DepthPassProcessor>(World, *Resources.Assets, Resources.Pipelines, Policies,
-                                                    MaterialTagFilter{&Resources.MaterialTags, Resources.OpaqueTag, "opaque"});
-        Scheduler = test::CreateScheduler(*Resources.Device, Callbacks, 2);
-        ASSERT_TRUE(Scheduler);
-        Callbacks->Passes = {{{0}, Processor.get()}};
-        Callbacks->OnRecord = [&](FrameSlot& slot) {
+        batch.Material = _proxies[0];
+        batch.VertexInput = &_input;
+        batch.Elements.push_back({.IndexBuffer = &_indices, .IndexCount = 3});
+        _policies[0] = {_world.AddMeshBatch(primitive, std::move(batch)), PassParticipation::DepthAndColor, "fixture"};
+        _processor = make_unique<DepthPassProcessor>(_world, *_resources.Assets, _resources.Pipelines, _policies,
+                                                    MaterialTagFilter{&_resources.MaterialTags, _resources.OpaqueTag, "opaque"});
+        _scheduler = test::CreateScheduler(*_resources.Device, _callbacks, 2);
+        ASSERT_TRUE(_scheduler);
+        _callbacks->Passes = {{{0}, _processor.get()}};
+        _callbacks->OnRecord = [&](FrameSlot& slot) {
             test::RecordingEncoder encoder;
             MeshPassFrameDrawList list;
-            EXPECT_TRUE(World.GatherVisibleMeshDrawCommands({0}, array{VisibleMeshBatch{.Batch = Policies[0].Batch}}, list));
+            EXPECT_TRUE(_world.GatherVisibleMeshDrawCommands({0}, array{VisibleMeshBatch{.Batch = _policies[0].Batch}}, list));
             EXPECT_TRUE(list.Submit(encoder));
-            Draws = encoder.Draws.size();
-            Bound = encoder.Pipelines.empty() ? nullptr : encoder.Pipelines.front();
+            _draws = encoder.Draws.size();
+            _bound = encoder.Pipelines.empty() ? nullptr : encoder.Pipelines.front();
             EXPECT_TRUE(slot.AcquireCommandBuffer());
         };
     }
-    AssetCommitResult ReplaceShader(ShaderAssetDesc desc, bool rebuildMaterial = false) {
-        auto shader = ShaderAsset::Create(*Device, desc);
+    AssetCommitResult ReplaceShader(const ShaderAssetDesc& desc, bool rebuildMaterial = false) {
+        auto shader = ShaderAsset::Create(*_device, desc);
         if (!shader) return {};
-        AssetTransaction tx(*Resources.Assets);
-        tx.StageReplace(Resources.Shader, std::move(*shader));
-        if (rebuildMaterial) StageMaterial(tx, Material, Desc);
-        return Resources.Assets->Commit(std::move(tx), *Scheduler->BeginFrame().Emplace<AssetGarbageBatch>());
+        AssetTransaction tx(*_resources.Assets);
+        tx.StageReplace(_resources.Shader, std::move(*shader));
+        if (rebuildMaterial) StageMaterial(tx, _material, _desc);
+        return _resources.Assets->Commit(std::move(tx), *_scheduler->BeginFrame().Emplace<AssetGarbageBatch>());
     }
     AssetCommitResult ReplaceMaterial() {
-        AssetTransaction tx(*Resources.Assets);
-        StageMaterial(tx, Material, Desc);
-        return Resources.Assets->Commit(std::move(tx), *Scheduler->BeginFrame().Emplace<AssetGarbageBatch>());
+        AssetTransaction tx(*_resources.Assets);
+        StageMaterial(tx, _material, _desc);
+        return _resources.Assets->Commit(std::move(tx), *_scheduler->BeginFrame().Emplace<AssetGarbageBatch>());
     }
     void Frame(std::span<const AssetReloadEvent> events = {}) {
-        Resources.SyncPipelines(Input, events, World, Proxies, Scheduler->BeginFrame());
-        World.SyncCachedMeshDrawCommands(Callbacks->Passes);
-        Scheduler->RunFrame();
+        _resources.SyncPipelines(_input, events, _world, _proxies, _scheduler->BeginFrame());
+        _world.SyncCachedMeshDrawCommands(_callbacks->Passes);
+        _scheduler->RunFrame();
     }
-    shared_ptr<PublishDevice> Device{make_shared<PublishDevice>()};
-    GpuResources Resources;
-    MaterialAssetDesc Desc;
-    AssetRef<MaterialAsset> Material;
-    VertexInput Input;
-    test::FakeBuffer Indices{64, gpu::BufferUse::Index};
-    Scene World;
-    array<MaterialProxyHandle, 1> Proxies{};
-    array<BatchPassPolicy, 1> Policies{};
-    unique_ptr<DepthPassProcessor> Processor;
-    Nullable<gpu::GraphicsPipelineState*> Bound{nullptr};
-    size_t Draws{};
-    test::CallbackPipeline* Callbacks{};
-    unique_ptr<FrameScheduler> Scheduler;
+    shared_ptr<PublishDevice> _device{make_shared<PublishDevice>()};
+    GpuResources _resources;
+    MaterialAssetDesc _desc;
+    AssetRef<MaterialAsset> _material;
+    VertexInput _input;
+    test::FakeBuffer _indices{64, gpu::BufferUse::Index};
+    Scene _world;
+    array<MaterialProxyHandle, 1> _proxies{};
+    array<BatchPassPolicy, 1> _policies{};
+    unique_ptr<DepthPassProcessor> _processor;
+    Nullable<gpu::GraphicsPipelineState*> _bound{nullptr};
+    size_t _draws{};
+    test::CallbackPipeline* _callbacks{};
+    unique_ptr<FrameScheduler> _scheduler;
 };
 
 TEST_F(ShaderPublish, CompatibleRetryRefreshesResidentCommandsWithoutAnotherEvent) {
     Frame();
-    ASSERT_EQ(Draws, 1u);
-    const auto old = Bound;
+    ASSERT_EQ(_draws, 1u);
+    const auto old = _bound;
     const auto result = ReplaceShader(CubeFixture());
     ASSERT_TRUE(result.Succeeded);
-    Device->Fail = true;
+    _device->Fail = true;
     Frame(result.Events);
-    EXPECT_EQ(Bound, old);
-    Device->Fail = false;
+    EXPECT_EQ(_bound, old);
+    _device->Fail = false;
     Frame();
-    const auto current = Resources.Pipelines[0].Depth.Get();
+    const auto current = _resources.Pipelines[0].Depth.Get();
     EXPECT_NE(current, old.Get());
-    EXPECT_EQ(Bound.Get(), current);
+    EXPECT_EQ(_bound.Get(), current);
     Frame();
     Frame();
-    EXPECT_EQ(Draws, 1u);
-    EXPECT_EQ(Bound.Get(), current);
+    EXPECT_EQ(_draws, 1u);
+    EXPECT_EQ(_bound.Get(), current);
 }
 
 TEST_F(ShaderPublish, BreakingFailureStaysPausedAcrossCompatibleEventUntilSuccess) {
     Frame();
-    Desc.Properties.RenderState.Cull = gpu::CullMode::Front;
+    _desc.Properties.RenderState.Cull = gpu::CullMode::Front;
     const auto breaking = ReplaceMaterial();
     ASSERT_TRUE(breaking.Succeeded);
-    Device->Fail = true;
+    _device->Fail = true;
     Frame(breaking.Events);
-    EXPECT_EQ(Draws, 0u);
+    EXPECT_EQ(_draws, 0u);
     const auto compatible = ReplaceMaterial();
     ASSERT_TRUE(compatible.Succeeded);
     Frame(compatible.Events);
-    EXPECT_EQ(Draws, 0u);
-    Device->Fail = false;
+    EXPECT_EQ(_draws, 0u);
+    _device->Fail = false;
     Frame();
-    EXPECT_EQ(Draws, 1u);
-    EXPECT_EQ(Resources.Pipelines[0].AppliedMaterialRevision, 3u);
+    EXPECT_EQ(_draws, 1u);
+    EXPECT_EQ(_resources.Pipelines[0].AppliedMaterialRevision, 3u);
 }
 
 TEST_F(ShaderPublish, TagReloadChangesDepthParticipation) {
     Frame();
-    ASSERT_EQ(Draws, 1u);
+    ASSERT_EQ(_draws, 1u);
     const auto setTag = [&](MaterialTagId value) {
-        ASSERT_TRUE(Desc.Properties.Tags.Set(Resources.OpaqueTag.Key, value));
+        ASSERT_TRUE(_desc.Properties.Tags.Set(_resources.OpaqueTag.Key, value));
         const auto result = ReplaceMaterial();
         ASSERT_TRUE(result.Succeeded);
         ASSERT_EQ(result.Events.size(), 1u);
         EXPECT_EQ(result.Events.front().Kind, AssetReloadKind::Breaking);
         Frame(result.Events);
     };
-    setTag(*Resources.MaterialTags.Intern("Transparent"));
-    EXPECT_EQ(Draws, 0u);
-    setTag(Resources.OpaqueTag.Value);
-    EXPECT_EQ(Draws, 1u);
+    setTag(*_resources.MaterialTags.Intern("Transparent"));
+    EXPECT_EQ(_draws, 0u);
+    setTag(_resources.OpaqueTag.Value);
+    EXPECT_EQ(_draws, 1u);
 }
 
 TEST_F(ShaderPublish, MissingEventPausesAndFixedPassAbiMustMatchToResume) {
     Frame();
     ASSERT_TRUE(ReplaceShader(CubeFixture()).Succeeded);
-    Device->Fail = true;
+    _device->Fail = true;
     Frame();
-    EXPECT_EQ(Draws, 0u);
-    Device->Fail = false;
+    EXPECT_EQ(_draws, 0u);
+    _device->Fail = false;
     auto changed = CubeFixture();
     changed.Family.SharedLayout.Types[2].Offset = 76;
     changed.Family.SharedLayout.Types[3].Offset = 64;
-    auto result = ReplaceShader(std::move(changed), true);
+    auto result = ReplaceShader(changed, true);
     ASSERT_TRUE(result.Succeeded);
     Frame(result.Events);
-    EXPECT_EQ(Draws, 0u);
-    EXPECT_EQ(Resources.Pipelines[0].AppliedShaderRevision, 1u);
+    EXPECT_EQ(_draws, 0u);
+    EXPECT_EQ(_resources.Pipelines[0].AppliedShaderRevision, 1u);
     result = ReplaceShader(CubeFixture(), true);
     ASSERT_TRUE(result.Succeeded);
     Frame(result.Events);
-    EXPECT_EQ(Draws, 1u);
+    EXPECT_EQ(_draws, 1u);
 }
 
 TEST_F(ShaderPublish, ExtraActiveResourcePausesDrawsUntilPassCanSupplyItsBindings) {
@@ -199,32 +199,32 @@ TEST_F(ShaderPublish, ExtraActiveResourcePausesDrawsUntilPassCanSupplyItsBinding
     group.Bindings[0].Binding.Vulkan.reset();
     changed.Family.SharedLayout.Groups.push_back(std::move(group));
     changed.Family.Variants[0].DXIL->ActiveBindings.push_back({1, 0});
-    const auto result = ReplaceShader(std::move(changed), true);
+    const auto result = ReplaceShader(changed, true);
     ASSERT_TRUE(result.Succeeded);
     Frame(result.Events);
-    EXPECT_EQ(Draws, 0u);
-    EXPECT_EQ(Resources.Pipelines[0].AppliedShaderRevision, 1u);
+    EXPECT_EQ(_draws, 0u);
+    EXPECT_EQ(_resources.Pipelines[0].AppliedShaderRevision, 1u);
 }
 
 TEST_F(ShaderPublish, ProxyRevisionRefreshesInheritedValuesAndPreservesOverrides) {
-    array instances{MaterialInstance{Material.GetHandle()}, MaterialInstance{Material.GetHandle()}};
+    array instances{MaterialInstance{_material.GetHandle()}, MaterialInstance{_material.GetHandle()}};
     const array<float, 4> overrideColor{0, 1, 0, 1};
-    ASSERT_TRUE(instances[1].SetParameter(*Resources.Assets, 0, overrideColor));
-    array proxies{Proxies[0], World.AddMaterial({})};
+    ASSERT_TRUE(instances[1].SetParameter(*_resources.Assets, 0, overrideColor));
+    array proxies{_proxies[0], _world.AddMaterial({})};
     array<uint32_t, 2> applied{};
-    ASSERT_TRUE(SyncMaterialProxies(*Resources.Assets, World, instances, proxies, applied));
+    ASSERT_TRUE(SyncMaterialProxies(*_resources.Assets, _world, instances, proxies, applied));
     for (float value : {2.0f, 3.0f}) {
         const array<float, 4> defaultColor{0, 0, value, 1};
-        Desc.Parameters[0].DefaultValue = defaultColor;
+        _desc.Parameters[0].DefaultValue = defaultColor;
         const auto result = ReplaceMaterial();
         ASSERT_TRUE(result.Succeeded);
         if (value == 2.0f)
             Frame(result.Events);
         else
             Frame();
-        ASSERT_TRUE(SyncMaterialProxies(*Resources.Assets, World, instances, proxies, applied));
-        EXPECT_EQ((std::get<array<float, 4>>(*World.GetMaterial(proxies[0])->GetParameter(0))), defaultColor);
-        EXPECT_EQ((std::get<array<float, 4>>(*World.GetMaterial(proxies[1])->GetParameter(0))), overrideColor);
+        ASSERT_TRUE(SyncMaterialProxies(*_resources.Assets, _world, instances, proxies, applied));
+        EXPECT_EQ((std::get<array<float, 4>>(*_world.GetMaterial(proxies[0])->GetParameter(0))), defaultColor);
+        EXPECT_EQ((std::get<array<float, 4>>(*_world.GetMaterial(proxies[1])->GetParameter(0))), overrideColor);
     }
 }
 }  // namespace

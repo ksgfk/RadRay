@@ -54,7 +54,7 @@ vector<QueueIndexInFamily> AllocateQueueIndicesVulkan(QueueType type, uint32_t c
 struct ExtPropertiesVulkan {
     VkPhysicalDeviceVulkan11Properties Vulkan11{};
     VkPhysicalDeviceVulkan12Properties Vulkan12{};
-    std::optional<VkPhysicalDeviceConservativeRasterizationPropertiesEXT> conservativeRasterization;
+    std::optional<VkPhysicalDeviceConservativeRasterizationPropertiesEXT> ConservativeRasterization;
 };
 
 class InstanceVulkanImpl final : public InstanceVulkan {
@@ -83,19 +83,19 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    VkInstance _instance;
-    std::optional<VkAllocationCallbacks> _allocCb;
-    vector<string> _exts;
-    vector<string> _layers;
+    VkInstance Instance;
+    std::optional<VkAllocationCallbacks> AllocCb;
+    vector<string> Exts;
+    vector<string> Layers;
 
-    GpuLogCallback _logCallback{nullptr};
-    void* _logUserData{nullptr};
-    VkDebugUtilsMessengerEXT _debugMessenger{VK_NULL_HANDLE};
+    GpuLogCallback LogCallback{nullptr};
+    void* LogUserData{nullptr};
+    VkDebugUtilsMessengerEXT DebugMessenger{VK_NULL_HANDLE};
 };
 
 class VMA final : public GpuObject {
 public:
-    explicit VMA(VmaAllocator alloc) noexcept;
+    explicit VMA(VmaAllocator vma) noexcept;
 
     ~VMA() noexcept override;
 
@@ -108,7 +108,7 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    VmaAllocator _vma;
+    VmaAllocator Vma;
 };
 
 class DescriptorSetAllocatorVulkan final {
@@ -183,7 +183,7 @@ struct RenderPassDepthStencilAttachmentDescriptor {
 };
 
 struct RenderPassExecutionKeyVulkan {
-    vector<RenderPassColorAttachmentDescriptor> ColorAttachments;
+    InlineVector<RenderPassColorAttachmentDescriptor, 8> ColorAttachments;
     std::optional<RenderPassDepthStencilAttachmentDescriptor> DepthStencilAttachment;
     static RenderPassExecutionKeyVulkan Build(const RenderPassBeginDescriptor& scope, const AttachmentSignature& signature);
     static RenderPassExecutionKeyVulkan Representative(const AttachmentSignature& signature);
@@ -204,10 +204,10 @@ struct FramebufferAttachmentVulkan {
 
 struct FramebufferKeyVulkan {
     AttachmentSignature Signature;
-    vector<uint64_t> Views;
+    InlineVector<uint64_t, 8> Views;
     uint32_t Width, Height, Layers;
-    vector<FramebufferAttachmentVulkan> Attachments;
-    vector<TextureFormat> Formats;
+    InlineVector<FramebufferAttachmentVulkan, 8> Attachments;
+    InlineVector<TextureFormat, 8> Formats;
     friend bool operator==(const FramebufferKeyVulkan&, const FramebufferKeyVulkan&) noexcept = default;
 };
 
@@ -254,6 +254,9 @@ public:
     ~VulkanRenderPassCache() noexcept;
     IntrusivePtr<NativeRenderPassVulkan> Acquire(const RenderPassExecutionKeyVulkan& key, std::string_view name = {});
     IntrusivePtr<NativeFramebufferVulkan> Acquire(const FramebufferKeyVulkan& key, VkRenderPass pass, std::span<const VkImageView> views, std::string_view name = {});
+    std::pair<IntrusivePtr<NativeRenderPassVulkan>, IntrusivePtr<NativeFramebufferVulkan>> AcquireScope(
+        const RenderPassExecutionKeyVulkan& pass, const FramebufferKeyVulkan& framebuffer,
+        std::span<const VkImageView> views, std::span<const uint64_t> pins, std::string_view name);
     uint64_t AllocateViewId();
     bool IsImageless() const noexcept;
     void PinViews(std::span<const uint64_t> views);
@@ -269,7 +272,9 @@ public:
     void Release(NativeFramebufferVulkan* entry) noexcept;
 
 private:
-    VkRenderPass CreatePass(const RenderPassExecutionKeyVulkan& key);
+    IntrusivePtr<NativeRenderPassVulkan> AcquireLocked(const RenderPassExecutionKeyVulkan& key, std::string_view name = {});
+    IntrusivePtr<NativeFramebufferVulkan> AcquireLocked(const FramebufferKeyVulkan& key, VkRenderPass pass, std::span<const VkImageView> views, std::string_view name = {});
+    VkRenderPass CreatePass(const RenderPassExecutionKeyVulkan& desc);
     void ErasePass(NativeRenderPassVulkan* entry);
     void EraseFramebuffer(NativeFramebufferVulkan* entry);
     void TrimLocked();
@@ -304,7 +309,7 @@ public:
     template <class Handle, class DestroyFn>
     void DestroyNative(Handle handle, DestroyFn destroy) noexcept {
         EnsureLostDeviceDrained();
-        destroy(_device, handle, GetAllocationCallbacks());
+        destroy(Device, handle, GetAllocationCallbacks());
     }
     void DestroyBuffer(VkBuffer buffer, VmaAllocation allocation) noexcept;
     void DestroyImage(VkImage image, VmaAllocation allocation) noexcept;
@@ -317,9 +322,9 @@ public:
 #endif
     VkResult WaitPresentationIdle(QueueVulkan& queue) noexcept;
     VkResult WaitDeviceIdleSerialized() noexcept;
-    std::mutex _lostDrainMutex;
-    std::atomic<bool> _lostDrained{false};
-    std::atomic<bool> _deviceLost{false};
+    std::mutex LostDrainMutex;
+    std::atomic<bool> LostDrained{false};
+    std::atomic<bool> DeviceLost{false};
     GpuBackend GetBackend() noexcept override;
 
     Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override;
@@ -378,7 +383,7 @@ public:
 
     Nullable<unique_ptr<SamplerVulkan>> CreateSamplerInternal(const SamplerDescriptor& desc) noexcept;
 
-    Nullable<SamplerVulkan*> GetOrCreateSamplerInternal(const SamplerDescriptor& desc) noexcept;
+    Nullable<SamplerVulkan*> GetOrCreateSamplerInternal(const SamplerDescriptor& state) noexcept;
 
     const VkAllocationCallbacks* GetAllocationCallbacks() const noexcept;
 
@@ -390,31 +395,31 @@ public:
 
     void DestroyImpl() noexcept;
 
-    InstanceVulkanImpl* _instance;
-    VkPhysicalDevice _physicalDevice;
-    VkDevice _device;
-    std::unique_ptr<VMA> _vma;
-    uint32_t _hostOnlyMemoryTypeBits{0};
-    uint32_t _uploadHeapBits{0};
-    uint32_t _localHeapBits{0};
-    std::array<vector<unique_ptr<QueueVulkan>>, (size_t)QueueType::MAX_COUNT> _queues;
-    DeviceFuncTable _ftb;
-    unique_ptr<VulkanRenderPassCache> _renderPassCache;
-    DescriptorSetAllocatorVulkan _descriptorSetAllocator;
-    std::mutex _samplerMutex;
-    unordered_map<SamplerDescriptor, unique_ptr<SamplerVulkan>> _samplerCache;
-    DeviceFeaturesVulkan _supportedFeatures;
-    DeviceFeaturesVulkan _enabledFeatures;
-    VkPhysicalDeviceProperties _properties;
-    ExtPropertiesVulkan _extProperties;
-    GpuDeviceCapabilities _capabilities;
-    bool _externalMemory{false};
-    bool _externalSemaphore{false};
-    bool _hasSwapChain{false};
-    bool _swapChainMaintenance{false};
-    bool _presentWait{false};
-    bool _presentWait2{false};
-    bool _hdrMetadata{false};
+    InstanceVulkanImpl* Instance;
+    VkPhysicalDevice PhysicalDevice;
+    VkDevice Device;
+    std::unique_ptr<VMA> Vma;
+    uint32_t HostOnlyMemoryTypeBits{0};
+    uint32_t UploadHeapBits{0};
+    uint32_t LocalHeapBits{0};
+    std::array<vector<unique_ptr<QueueVulkan>>, (size_t)QueueType::MAX_COUNT> Queues;
+    DeviceFuncTable Ftb;
+    unique_ptr<VulkanRenderPassCache> RenderPassCache;
+    DescriptorSetAllocatorVulkan DescriptorSetAllocator;
+    std::mutex SamplerMutex;
+    unordered_map<SamplerDescriptor, unique_ptr<SamplerVulkan>> SamplerCache;
+    DeviceFeaturesVulkan SupportedFeatures;
+    DeviceFeaturesVulkan EnabledFeatures;
+    VkPhysicalDeviceProperties Properties;
+    ExtPropertiesVulkan ExtProperties;
+    GpuDeviceCapabilities Capabilities;
+    bool ExternalMemory{false};
+    bool ExternalSemaphore{false};
+    bool HasSwapChain{false};
+    bool SwapChainMaintenance{false};
+    bool PresentWait{false};
+    bool PresentWait2{false};
+    bool HdrMetadata{false};
 
     void EnsureLostDeviceDrained() noexcept;
 
@@ -453,17 +458,17 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    std::mutex _mutex;
-    VkQueue _queue;
-    QueueIndexInFamily _family;
-    QueueType _type;
-    VkQueueFlags _queueFlags{0};
-    VkExtent3D _minImageTransferGranularity{};
-    uint32_t _timestampValidBits{0};
+    DeviceVulkan* Device;
+    std::mutex Mutex;
+    VkQueue Queue;
+    QueueIndexInFamily Family;
+    QueueType Type;
+    VkQueueFlags QueueFlags{0};
+    VkExtent3D MinImageTransferGranularity{};
+    uint32_t TimestampValidBits{0};
 #ifdef RADRAY_ENABLE_PROFILER
     // Profiler GPU timestamp context for this queue; null when unavailable.
-    void* _profilerContext{nullptr};
+    void* ProfilerContext{nullptr};
 #endif
 };
 
@@ -487,12 +492,12 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    QueueVulkan* _queue;
-    VkCommandPool _cmdPool;
-    vector<CommandBufferVulkan*> _children;
-    bool _used{false};
-    bool _hasRenderScopes{false};
+    DeviceVulkan* Device;
+    QueueVulkan* Queue;
+    VkCommandPool CmdPool;
+    vector<CommandBufferVulkan*> Children;
+    bool Used{false};
+    bool HasRenderScopes{false};
 };
 
 class CommandBufferVulkan final : public CommandBuffer {
@@ -551,21 +556,21 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
+    DeviceVulkan* Device;
 #ifdef RADRAY_ENABLE_PROFILER
-    QueueVulkan* _queue;
+    QueueVulkan* Queue;
 #endif
-    CommandAllocatorVulkan* _cmdPool;
-    VkCommandBuffer _cmdBuffer;
+    CommandAllocatorVulkan* CmdPool;
+    VkCommandBuffer CmdBuffer;
 #ifdef RADRAY_ENABLE_PROFILER
     // Profiler GPU zones opened by PushDebugGroup; timestamps are legal inside Vulkan render passes,
     // so every debug group maps to one zone.
     struct ProfilerZoneStack;
-    unique_ptr<ProfilerZoneStack> _profilerZones;
+    unique_ptr<ProfilerZoneStack> ProfilerZones;
 #endif
-    vector<IntrusivePtr<NativeRenderPassVulkan>> _passPins;
-    vector<IntrusivePtr<NativeFramebufferVulkan>> _framebufferPins;
-    vector<uint64_t> _attachmentViewPins;
+    vector<IntrusivePtr<NativeRenderPassVulkan>> PassPins;
+    vector<IntrusivePtr<NativeFramebufferVulkan>> FramebufferPins;
+    vector<uint64_t> AttachmentViewPins;
 
     void ReleaseRenderScopeReferences() noexcept;
 };
@@ -617,11 +622,11 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    CommandBufferVulkan* _cmdBuffer;
-    Nullable<NativeFramebufferVulkan*> _framebuffer{nullptr};
-    GraphicsPipelineVulkan* _boundPso{nullptr};
-    PipelineLayoutVulkan* _boundLayout{nullptr};
+    DeviceVulkan* Device;
+    CommandBufferVulkan* CmdBuffer;
+    Nullable<NativeFramebufferVulkan*> Framebuffer{nullptr};
+    GraphicsPipelineVulkan* BoundPso{nullptr};
+    PipelineLayoutVulkan* BoundLayout{nullptr};
 };
 
 class SimulateComputeEncoderVulkan final : public ComputeCommandEncoder {
@@ -651,10 +656,10 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    CommandBufferVulkan* _cmdBuffer;
-    ComputePipelineVulkan* _boundPso{nullptr};
-    PipelineLayoutVulkan* _boundLayout{nullptr};
+    DeviceVulkan* Device;
+    CommandBufferVulkan* CmdBuffer;
+    ComputePipelineVulkan* BoundPso{nullptr};
+    PipelineLayoutVulkan* BoundLayout{nullptr};
 };
 
 class LegacyFenceVulkan final : public GpuObject {
@@ -676,8 +681,8 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkFence _fence;
+    DeviceVulkan* Device;
+    VkFence Fence;
 };
 
 class LegacySemaphoreVulkan final : public GpuObject {
@@ -697,8 +702,8 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkSemaphore _semaphore;
+    DeviceVulkan* Device;
+    VkSemaphore Semaphore;
 };
 
 class FenceVulkan final : public Fence {
@@ -725,10 +730,10 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    unique_ptr<TimelineSemaphoreVulkan> _fence;
-    std::optional<ExternalFenceInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    DeviceVulkan* Device;
+    unique_ptr<TimelineSemaphoreVulkan> Fence;
+    std::optional<ExternalFenceInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class TimelineSemaphoreVulkan final : public GpuObject {
@@ -747,13 +752,13 @@ public:
 
     bool Signal(uint64_t value) noexcept;
     uint64_t GetCompletedValue() const noexcept;
-    mutable std::atomic<uint64_t> _lastCompletedValue{0};
+    mutable std::atomic<uint64_t> LastCompletedValue{0};
 
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkSemaphore _semaphore;
+    DeviceVulkan* Device;
+    VkSemaphore Semaphore;
 };
 
 class SurfaceVulkan final : public GpuObject {
@@ -773,8 +778,8 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkSurfaceKHR _surface;
+    DeviceVulkan* Device;
+    VkSurfaceKHR Surface;
 };
 
 class QueryPoolVulkan final : public QueryPool {
@@ -801,10 +806,10 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkQueryPool _pool{VK_NULL_HANDLE};
-    QueryType _type;
-    uint32_t _count;
+    DeviceVulkan* Device;
+    VkQueryPool Pool{VK_NULL_HANDLE};
+    QueryType Type;
+    uint32_t Count;
 };
 
 class BufferVulkan final : public Buffer {
@@ -835,19 +840,19 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkBuffer _buffer;
-    VmaAllocation _allocation;
-    VmaAllocationInfo _allocInfo;
-    VkDeviceSize _reqSize;
-    string _name;
-    uint64_t _reqSizeLogical{0};
-    BufferMemoryProperties _properties{};
-    MemoryType _memory{};
-    BufferUses _usage{BufferUse::UNKNOWN};
-    ResourceHints _hints{};
-    std::optional<ExternalBufferInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    DeviceVulkan* Device;
+    VkBuffer Buffer;
+    VmaAllocation Allocation;
+    VmaAllocationInfo AllocInfo;
+    VkDeviceSize ReqSize;
+    string Name;
+    uint64_t ReqSizeLogical{0};
+    BufferMemoryProperties Properties{};
+    MemoryType Memory{};
+    BufferUses Usage{BufferUse::UNKNOWN};
+    ResourceHints Hints{};
+    std::optional<ExternalBufferInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class BufferViewVulkan final : public GpuObject {
@@ -867,8 +872,8 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkBufferView _bufferView;
+    DeviceVulkan* Device;
+    VkBufferView BufferView;
 };
 
 class ImageVulkan final : public Texture {
@@ -892,27 +897,27 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkImage _image;
-    VmaAllocation _allocation;
-    VmaAllocationInfo _allocInfo;
-    string _name;
-    VkFormat _rawFormat;
-    TextureDimension _dim{TextureDimension::UNKNOWN};
-    uint32_t _width{0};
-    uint32_t _height{0};
-    uint32_t _depthOrArraySize{0};
-    uint32_t _mipLevels{0};
-    uint32_t _sampleCount{0};
-    TextureFormat _format{TextureFormat::UNKNOWN};
-    MemoryType _memory{MemoryType::DeviceLocal};
-    TextureUses _usage{TextureUse::UNKNOWN};
-    ResourceHints _hints{ResourceHint::None};
-    bool _isSwapchainImage{false};
-    VkImageCreateFlags _createFlags{0};
-    VkImageUsageFlags _nativeUsage{0};
-    std::optional<ExternalTextureInfo> _externalInfo;
-    OwnedExternalHandle _externalHandle;
+    DeviceVulkan* Device;
+    VkImage Image;
+    VmaAllocation Allocation;
+    VmaAllocationInfo AllocInfo;
+    string Name;
+    VkFormat RawFormat;
+    TextureDimension Dim{TextureDimension::UNKNOWN};
+    uint32_t Width{0};
+    uint32_t Height{0};
+    uint32_t DepthOrArraySize{0};
+    uint32_t MipLevels{0};
+    uint32_t SampleCount{0};
+    TextureFormat Format{TextureFormat::UNKNOWN};
+    MemoryType Memory{MemoryType::DeviceLocal};
+    TextureUses Usage{TextureUse::UNKNOWN};
+    ResourceHints Hints{ResourceHint::None};
+    bool IsSwapchainImage{false};
+    VkImageCreateFlags CreateFlags{0};
+    VkImageUsageFlags NativeUsage{0};
+    std::optional<ExternalTextureInfo> ExternalInfo;
+    OwnedExternalHandle ExternalHandle;
 };
 
 class ImageViewVulkan final : public TextureView {
@@ -935,14 +940,14 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    ImageVulkan* _image;
-    VkImageView _imageView;
-    uint64_t _viewId{0};
-    TextureViewDescriptor _mdesc;
-    SubresourceRange _nativeRange{};
-    VkFormat _rawFormat{VK_FORMAT_UNDEFINED};
-    VkImageUsageFlags _nativeUsage{0};
+    DeviceVulkan* Device;
+    ImageVulkan* Image;
+    VkImageView ImageView;
+    uint64_t ViewId{0};
+    TextureViewDescriptor Mdesc;
+    SubresourceRange NativeRange{};
+    VkFormat RawFormat{VK_FORMAT_UNDEFINED};
+    VkImageUsageFlags NativeUsage{0};
 };
 
 struct ShaderParameterSetLayoutEntryVulkan {
@@ -961,13 +966,13 @@ public:
     void Destroy() noexcept override;
     void SetDebugName(std::string_view name) noexcept override;
     BindingGroupLayoutDescriptor GetDesc() const noexcept override;
-    DeviceVulkan* _device{nullptr};
-    VkDescriptorSetLayout _layout{VK_NULL_HANDLE};
-    uint32_t _set{0};
-    vector<BindingDescriptor> _bindings;
-    vector<ShaderParameterSetLayoutEntryVulkan> _entries;
-    vector<uint32_t> _dynamicOrder;
-    vector<VkDescriptorPoolSize> _poolSizes;
+    DeviceVulkan* Device{nullptr};
+    VkDescriptorSetLayout Layout{VK_NULL_HANDLE};
+    uint32_t Set{0};
+    vector<BindingDescriptor> Bindings;
+    vector<ShaderParameterSetLayoutEntryVulkan> Entries;
+    vector<uint32_t> DynamicOrder;
+    vector<VkDescriptorPoolSize> PoolSizes;
 };
 class PipelineLayoutVulkan final : public PipelineLayout {
 public:
@@ -979,11 +984,11 @@ public:
     void SetDebugName(std::string_view name) noexcept override;
     PipelineLayoutDescriptor GetDesc() const noexcept override;
     void DestroyImpl() noexcept;
-    DeviceVulkan* _device;
-    VkPipelineLayout _layout{VK_NULL_HANDLE};
-    VkDescriptorSetLayout _emptySetLayout{VK_NULL_HANDLE};
-    vector<PipelineLayoutGroupDescriptor> _groups;
-    vector<PushConstantDescriptor> _pushes;
+    DeviceVulkan* Device;
+    VkPipelineLayout Layout{VK_NULL_HANDLE};
+    VkDescriptorSetLayout EmptySetLayout{VK_NULL_HANDLE};
+    vector<PipelineLayoutGroupDescriptor> Groups;
+    vector<PushConstantDescriptor> Pushes;
 };
 
 class ShaderParameterSetVulkan final : public ShaderParameterSet {
@@ -1007,11 +1012,20 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device{nullptr};
-    BindingGroupLayoutVulkan* _layout{nullptr};
-    DescriptorSetAllocatorVulkan::Allocation _allocation;
+    DeviceVulkan* Device{nullptr};
+    BindingGroupLayoutVulkan* Layout{nullptr};
+    DescriptorSetAllocatorVulkan::Allocation Allocation;
     // 仅持有 typed buffer descriptor 引用的原生 view；普通 buffer、texture、sampler 不占此数组。
-    vector<unique_ptr<BufferViewVulkan>> _texelBufferViews;
+    struct PendingWrite {
+        VkWriteDescriptorSet Write;
+        VkDescriptorBufferInfo Buffer;
+        VkDescriptorImageInfo Image;
+        VkBufferView Texel;
+        size_t ViewIndex;
+        unique_ptr<BufferViewVulkan> Owner;
+    };
+    vector<PendingWrite> Pending;
+    vector<unique_ptr<BufferViewVulkan>> TexelBufferViews;
 };
 
 class PipelineCacheVulkan final : public PipelineCache {
@@ -1022,9 +1036,9 @@ public:
     void Destroy() noexcept override;
     vector<byte> GetData() const noexcept override;
 
-    DeviceVulkan& _device;
-    VkPipelineCache _cache;
-    mutable std::mutex _mutex;
+    DeviceVulkan& Device;
+    VkPipelineCache Cache;
+    mutable std::mutex Mutex;
 };
 
 class GraphicsPipelineVulkan final : public GraphicsPipelineState {
@@ -1047,9 +1061,9 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    PipelineLayoutVulkan* _layout;
-    VkPipeline _pipeline;
+    DeviceVulkan* Device;
+    PipelineLayoutVulkan* Layout;
+    VkPipeline Pipeline;
 };
 
 class ComputePipelineVulkan final : public ComputePipelineState {
@@ -1072,9 +1086,9 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    PipelineLayoutVulkan* _layout;
-    VkPipeline _pipeline;
+    DeviceVulkan* Device;
+    PipelineLayoutVulkan* Layout;
+    VkPipeline Pipeline;
 };
 
 class ShaderModuleVulkan final : public Shader {
@@ -1095,9 +1109,9 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkShaderModule _shaderModule;
-    ShaderStages _stages{ShaderStage::UNKNOWN};
+    DeviceVulkan* Device;
+    VkShaderModule ShaderModule;
+    ShaderStages Stages{ShaderStage::UNKNOWN};
 };
 
 class SamplerVulkan final : public Sampler {
@@ -1116,8 +1130,8 @@ public:
 public:
     void DestroyImpl() noexcept;
 
-    DeviceVulkan* _device;
-    VkSampler _sampler;
+    DeviceVulkan* Device;
+    VkSampler Sampler;
 };
 
 Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescriptor& desc, const FeatureRequestsVulkan& requestedFeatures = GetRhiFeatureRequestsVulkan());

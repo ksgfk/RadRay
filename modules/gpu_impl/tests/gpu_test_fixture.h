@@ -15,7 +15,7 @@
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 
-// Shared GPU test fixture. Rules for GPU tests are in docs/guide/testing.md.
+// Shared GPU test fixture.
 namespace radray::gpu {
 
 void PrintTo(GpuBackend backend, std::ostream* out);

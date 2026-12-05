@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include "worker_process.h"
 #include "worker_protocol.h"
 #include <radray/binary_io.h>
@@ -116,7 +117,7 @@ std::optional<Hash128> Client::GetToolchainIdentity() const noexcept {
 DiagnosticResult<vector<byte>> Client::Exchange(uint32_t op, std::span<const byte> request,
                                                 std::span<const std::filesystem::path> paths) const {
     BinaryWriter payload;
-    if (request.size() > ipc::MaxFrameBytes || paths.size() > UINT32_MAX) return {std::nullopt, "worker request too large"};
+    if (request.size() > ipc::MaxFrameBytes || paths.size() > std::numeric_limits<uint32_t>::max()) return {std::nullopt, "worker request too large"};
     payload.SizedBytes(request);
     payload.Size32(paths.size());
     for (auto& path : paths) {

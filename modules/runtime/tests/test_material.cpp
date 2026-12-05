@@ -9,34 +9,34 @@ namespace {
 using namespace test;
 class MaterialAssetTest : public testing::Test {
 protected:
-    LayoutDevice Device;
-    AssetManager Assets;
-    AssetRef<ShaderAsset> Shader;
-    MaterialAssetDesc Desc;
+    LayoutDevice _device;
+    AssetManager _assets;
+    AssetRef<ShaderAsset> _shader;
+    MaterialAssetDesc _desc;
     void SetUp() override {
-        auto shader = ShaderAsset::Create(Device, MakeShaderDesc(MaterialLayout()));
+        auto shader = ShaderAsset::Create(_device, MakeShaderDesc(MaterialLayout()));
         ASSERT_TRUE(shader);
-        Shader = Assets.Emplace(std::move(*shader), {}, MakeAssetId("material-shader"));
-        ASSERT_TRUE(Shader);
-        Desc = MakeMaterialDesc(Shader, {{"Roughness", 0.25f}, {"Metallic", 0.75f}, {"Tint", array<float, 4>{1, 2, 3, 4}}},
+        _shader = _assets.Emplace(std::move(*shader), {}, MakeAssetId("material-shader"));
+        ASSERT_TRUE(_shader);
+        _desc = MakeMaterialDesc(_shader, {{"Roughness", 0.25f}, {"Metallic", 0.75f}, {"Tint", array<float, 4>{1, 2, 3, 4}}},
                                 {"Roughness", "Tint"}, "Constants");
     }
 };
 TEST_F(MaterialAssetTest, PreparesSubsetWithoutCreatingNativeLayouts) {
-    const auto handle = CreateMaterial(Assets, Desc);
+    const auto handle = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(handle);
     const auto material = handle.Get();
     EXPECT_EQ(material->FindProgram("Depth"), 1u);
     EXPECT_FALSE(material->FindProgram("Missing"));
     EXPECT_FALSE(material->GetProgram(2));
-    const auto map = material->GetBindingMap(Shader);
+    const auto map = material->GetBindingMap(_shader);
     ASSERT_TRUE(map);
     ASSERT_EQ(map->GetConstantTargets().size(), 2u);
     EXPECT_EQ(map->GetConstantTargets()[1].ParameterIndex, 2u);
-    EXPECT_EQ(Device.GroupCreates, 0u);
-    EXPECT_EQ(Device.LayoutCreates, 0u);
+    EXPECT_EQ(_device.GroupCreates, 0u);
+    EXPECT_EQ(_device.LayoutCreates, 0u);
     MaterialRenderProxy proxy;
-    ASSERT_TRUE(proxy.Update(Assets, handle.GetHandle()));
+    ASSERT_TRUE(proxy.Update(_assets, handle.GetHandle()));
     array<byte, 32> bytes;
     bytes.fill(byte{0x5a});
     ASSERT_TRUE(map->WriteConstants(proxy, bytes));
@@ -48,7 +48,7 @@ TEST_F(MaterialAssetTest, PreparesSubsetWithoutCreatingNativeLayouts) {
     EXPECT_FALSE(map->WriteConstants(proxy, std::span{bytes}.first(16)));
 }
 TEST_F(MaterialAssetTest, StagedBindingsUseFinalShaderRegardlessOfOrderOrInterveningCommit) {
-    auto current = CreateMaterial(Assets, Desc);
+    auto current = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(current);
     AssetGarbageBatch retired;
     const auto stageShader = [&](AssetTransaction& tx, bool swapped) {
@@ -56,14 +56,14 @@ TEST_F(MaterialAssetTest, StagedBindingsUseFinalShaderRegardlessOfOrderOrInterve
         if (swapped) std::swap(layout.Types[1].Offset, layout.Types[3].Offset);
         // Tint occupies the first 16 bytes when Roughness moves to offset 16.
         if (swapped) layout.Types[2].Offset = 28;
-        auto shader = ShaderAsset::Create(Device, MakeShaderDesc(layout));
-        return shader && tx.StageReplace(Shader, std::move(*shader));
+        auto shader = ShaderAsset::Create(_device, MakeShaderDesc(layout));
+        return shader && tx.StageReplace(_shader, std::move(*shader));
     };
     const auto verify = [&]() {
         MaterialRenderProxy proxy;
-        ASSERT_TRUE(proxy.Update(Assets, current.GetHandle()));
+        ASSERT_TRUE(proxy.Update(_assets, current.GetHandle()));
         array<byte, 32> bytes{};
-        ASSERT_TRUE(current.Get()->GetBindingMap(Shader)->WriteConstants(proxy, bytes));
+        ASSERT_TRUE(current.Get()->GetBindingMap(_shader)->WriteConstants(proxy, bytes));
         float value{};
         std::memcpy(&value, bytes.data() + 16, sizeof(value));
         EXPECT_FLOAT_EQ(value, 0.25f);
@@ -71,61 +71,61 @@ TEST_F(MaterialAssetTest, StagedBindingsUseFinalShaderRegardlessOfOrderOrInterve
         EXPECT_FLOAT_EQ(value, 1.0f);
     };
     for (int scenario = 0; scenario < 3; ++scenario) {
-        AssetTransaction tx(Assets);
-        const auto shader = Assets.Find(MakeAssetId("material-shader"));
+        AssetTransaction tx(_assets);
+        const auto shader = _assets.Find(MakeAssetId("material-shader"));
         ASSERT_TRUE(shader);
-        const auto dep = Assets.GetDependents(*shader);
+        const auto dep = _assets.GetDependents(*shader);
         ASSERT_EQ(dep.size(), 1u);
-        const auto target = Assets.AsHandle<MaterialAsset>(dep[0]);
+        const auto target = _assets.AsHandle<MaterialAsset>(dep[0]);
         ASSERT_EQ(target, current.GetHandle());
         if (scenario == 0) {
             ASSERT_TRUE(stageShader(tx, true));
         }
-        ASSERT_TRUE(StageMaterial(tx, target, Desc));
+        ASSERT_TRUE(StageMaterial(tx, target, _desc));
         if (scenario == 1) {
             ASSERT_TRUE(stageShader(tx, true));
         }
         if (scenario == 2) {
-            AssetTransaction middle(Assets);
+            AssetTransaction middle(_assets);
             ASSERT_TRUE(stageShader(middle, true));
-            ASSERT_TRUE(StageMaterial(middle, current, Desc));
-            ASSERT_TRUE(Assets.Commit(std::move(middle), retired).Succeeded);
+            ASSERT_TRUE(StageMaterial(middle, current, _desc));
+            ASSERT_TRUE(_assets.Commit(std::move(middle), retired).Succeeded);
         }
-        ASSERT_TRUE(Assets.Commit(std::move(tx), retired).Succeeded);
+        ASSERT_TRUE(_assets.Commit(std::move(tx), retired).Succeeded);
         verify();
-        AssetTransaction restore(Assets);
+        AssetTransaction restore(_assets);
         ASSERT_TRUE(stageShader(restore, false));
-        ASSERT_TRUE(StageMaterial(restore, current, Desc));
-        ASSERT_TRUE(Assets.Commit(std::move(restore), retired).Succeeded);
+        ASSERT_TRUE(StageMaterial(restore, current, _desc));
+        ASSERT_TRUE(_assets.Commit(std::move(restore), retired).Succeeded);
         retired.Clear();
     }
 }
 
 TEST_F(MaterialAssetTest, BreakingShaderAndChangedParameterSignatureCannotPartiallyPublish) {
-    auto material = CreateMaterial(Assets, Desc);
+    auto material = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(material);
     AssetGarbageBatch retired;
-    auto candidate = ShaderAsset::Create(Device, MakeShaderDesc(ResourceLayout()));
+    auto candidate = ShaderAsset::Create(_device, MakeShaderDesc(ResourceLayout()));
     ASSERT_TRUE(candidate);
-    AssetTransaction missing(Assets);
-    ASSERT_TRUE(missing.StageReplace(Shader, std::move(*candidate)));
-    EXPECT_FALSE(Assets.Commit(std::move(missing), retired).Succeeded);
-    auto changed = Desc;
+    AssetTransaction missing(_assets);
+    ASSERT_TRUE(missing.StageReplace(_shader, std::move(*candidate)));
+    EXPECT_FALSE(_assets.Commit(std::move(missing), retired).Succeeded);
+    auto changed = _desc;
     std::swap(changed.Parameters[0], changed.Parameters[1]);
-    AssetTransaction rejected(Assets);
+    AssetTransaction rejected(_assets);
     ASSERT_TRUE(StageMaterial(rejected, material, changed));
-    EXPECT_FALSE(Assets.Commit(std::move(rejected), retired).Succeeded);
-    AssetTransaction invalid(Assets);
+    EXPECT_FALSE(_assets.Commit(std::move(rejected), retired).Succeeded);
+    AssetTransaction invalid(_assets);
     changed.Families.clear();
     ASSERT_TRUE(StageMaterial(invalid, material, changed));
-    EXPECT_FALSE(Assets.Commit(std::move(invalid), retired).Succeeded);
+    EXPECT_FALSE(_assets.Commit(std::move(invalid), retired).Succeeded);
     EXPECT_TRUE(retired.Empty());
-    EXPECT_EQ(Assets.GetRevision(Shader.Untyped()), 1u);
-    EXPECT_EQ(Assets.GetRevision(material.Untyped()), 1u);
+    EXPECT_EQ(_assets.GetRevision(_shader.Untyped()), 1u);
+    EXPECT_EQ(_assets.GetRevision(material.Untyped()), 1u);
 }
 
 TEST_F(MaterialAssetTest, RejectsInvalidExplicitSubsetsAndPrograms) {
-    auto check = [&](auto edit) { auto desc = Desc; edit(desc); EXPECT_FALSE(CreateMaterial(Assets, desc)); };
+    auto check = [&](auto edit) { auto desc = _desc; edit(desc); EXPECT_FALSE(CreateMaterial(_assets, desc)); };
     check([](auto& d) { d.Families.clear(); });
     check([](auto& d) { d.Families.push_back(d.Families[0]); });
     check([](auto& d) { d.Families[0].Shader = {}; });
@@ -140,75 +140,75 @@ TEST_F(MaterialAssetTest, RejectsInvalidExplicitSubsetsAndPrograms) {
     check([](auto& d) { d.Programs[0].VertexEntry = "Wrong"; });
     check([](auto& d) { d.Programs[0].PixelEntry = "Wrong"; });
     check([](auto& d) { d.Programs[1].Name = d.Programs[0].Name; });
-    Desc.Families[0].Parameters.clear();
-    Desc.Families[0].ConstantBlockName.clear();
-    EXPECT_TRUE(CreateMaterial(Assets, Desc));
+    _desc.Families[0].Parameters.clear();
+    _desc.Families[0].ConstantBlockName.clear();
+    EXPECT_TRUE(CreateMaterial(_assets, _desc));
 }
 TEST_F(MaterialAssetTest, DifferentFamiliesUseIndependentExplicitSubsets) {
-    const auto second = CreateTestShader(Assets, Device, MakeShaderDesc(ResourceLayout()));
+    const auto second = CreateTestShader(_assets, _device, MakeShaderDesc(ResourceLayout()));
     ASSERT_TRUE(second);
-    Desc.Parameters.push_back({"First", Nullable<gpu::TextureView*>{nullptr}});
-    Desc.Programs.push_back({"Other", second.GetHandle(), 0, "VS", "PS"});
-    Desc.Families.push_back({second.GetHandle(), {}, {"First"}});
-    const auto handle = CreateMaterial(Assets, Desc);
+    _desc.Parameters.push_back({"First", Nullable<gpu::TextureView*>{nullptr}});
+    _desc.Programs.push_back({"Other", second.GetHandle(), 0, "VS", "PS"});
+    _desc.Families.push_back({second.GetHandle(), {}, {"First"}});
+    const auto handle = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(handle);
     const auto material = handle.Get();
-    EXPECT_EQ(material->GetBindingMap(Shader)->GetConstantTargets().size(), 2u);
+    EXPECT_EQ(material->GetBindingMap(_shader)->GetConstantTargets().size(), 2u);
     EXPECT_TRUE(material->GetBindingMap(second.GetHandle())->GetConstantTargets().empty());
     EXPECT_EQ(material->GetBindingMap(second.GetHandle())->GetResourceTargets().size(), 1u);
 }
 TEST_F(MaterialAssetTest, InstanceOverridesAndSnapshotsAreIndependent) {
-    const auto handle = CreateMaterial(Assets, Desc);
+    const auto handle = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(handle);
     MaterialInstance first{handle.GetHandle()}, second{handle.GetHandle()};
-    ASSERT_TRUE(first.SetParameter(Assets, 0, 0.5f));
-    EXPECT_FALSE(first.SetParameter(Assets, 0, array<float, 4>{}));
-    EXPECT_FALSE(first.SetParameter(Assets, 99, 0.0f));
-    EXPECT_FALSE(first.GetParameter(Assets, 99));
-    EXPECT_FALSE(first.ResetParameter(Assets, 99));
-    EXPECT_FLOAT_EQ(std::get<float>(*second.GetParameter(Assets, 0)), 0.25f);
+    ASSERT_TRUE(first.SetParameter(_assets, 0, 0.5f));
+    EXPECT_FALSE(first.SetParameter(_assets, 0, array<float, 4>{}));
+    EXPECT_FALSE(first.SetParameter(_assets, 99, 0.0f));
+    EXPECT_FALSE(first.GetParameter(_assets, 99));
+    EXPECT_FALSE(first.ResetParameter(_assets, 99));
+    EXPECT_FLOAT_EQ(std::get<float>(*second.GetParameter(_assets, 0)), 0.25f);
     MaterialRenderProxy proxy;
-    ASSERT_TRUE(proxy.Update(Assets, first));
-    ASSERT_TRUE(first.ResetParameter(Assets, 0));
+    ASSERT_TRUE(proxy.Update(_assets, first));
+    ASSERT_TRUE(first.ResetParameter(_assets, 0));
     EXPECT_FLOAT_EQ(std::get<float>(*proxy.GetParameter(0)), 0.5f);
-    EXPECT_FLOAT_EQ(std::get<float>(*first.GetParameter(Assets, 0)), 0.25f);
-    EXPECT_FALSE(proxy.Update(Assets, AssetHandle<MaterialAsset>{}));
+    EXPECT_FLOAT_EQ(std::get<float>(*first.GetParameter(_assets, 0)), 0.25f);
+    EXPECT_FALSE(proxy.Update(_assets, AssetHandle<MaterialAsset>{}));
     EXPECT_EQ(proxy.GetMaterial(), handle.GetHandle());
     EXPECT_FLOAT_EQ(std::get<float>(*proxy.GetParameter(0)), 0.5f);
-    ASSERT_TRUE(proxy.Update(Assets, first));
+    ASSERT_TRUE(proxy.Update(_assets, first));
     EXPECT_FLOAT_EQ(std::get<float>(*proxy.GetParameter(0)), 0.25f);
 }
 TEST_F(MaterialAssetTest, MaterialKeepsItsShaderUntilCollected) {
-    const auto weak = Shader.GetHandle();
-    auto material = CreateMaterial(Assets, Desc);
+    const auto weak = _shader.GetHandle();
+    auto material = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(material);
-    Shader.Reset();
-    EXPECT_EQ(Assets.CollectGarbage(), 0u);
-    EXPECT_TRUE(Assets.Get(weak));
+    _shader.Reset();
+    EXPECT_EQ(_assets.CollectGarbage(), 0u);
+    EXPECT_TRUE(_assets.Get(weak));
     material.Reset();
-    EXPECT_EQ(Assets.CollectGarbage(), 2u);
-    EXPECT_FALSE(Assets.Get(weak));
+    EXPECT_EQ(_assets.CollectGarbage(), 2u);
+    EXPECT_FALSE(_assets.Get(weak));
 }
 
 TEST_F(MaterialAssetTest, HandlesAndMappingsSurviveRegistryGrowth) {
-    const auto first = CreateMaterial(Assets, Desc);
+    const auto first = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(first);
     MaterialInstance instance{first.GetHandle()};
     for (size_t i = 0; i < 100; ++i) {
-        ASSERT_TRUE(CreateTestShader(Assets, Device, MakeShaderDesc()));
-        ASSERT_TRUE(CreateMaterial(Assets, Desc));
+        ASSERT_TRUE(CreateTestShader(_assets, _device, MakeShaderDesc()));
+        ASSERT_TRUE(CreateMaterial(_assets, _desc));
     }
-    EXPECT_FLOAT_EQ(std::get<float>(*instance.GetParameter(Assets, 0)), 0.25f);
-    EXPECT_TRUE(first.Get()->GetBindingMap(Shader));
-    EXPECT_TRUE(Shader.Get()->FindBinding("Constants"));
+    EXPECT_FLOAT_EQ(std::get<float>(*instance.GetParameter(_assets, 0)), 0.25f);
+    EXPECT_TRUE(first.Get()->GetBindingMap(_shader));
+    EXPECT_TRUE(_shader.Get()->FindBinding("Constants"));
 }
 TEST_F(MaterialAssetTest, DebugRejectsDifferentMaterialIdentity) {
 #if RADRAY_IS_DEBUG
-    const auto first = CreateMaterial(Assets, Desc), second = CreateMaterial(Assets, Desc);
+    const auto first = CreateMaterial(_assets, _desc), second = CreateMaterial(_assets, _desc);
     ASSERT_TRUE(first && second);
-    const auto map = first.Get()->GetBindingMap(Shader);
+    const auto map = first.Get()->GetBindingMap(_shader);
     MaterialRenderProxy proxy;
-    ASSERT_TRUE(proxy.Update(Assets, second.GetHandle()));
+    ASSERT_TRUE(proxy.Update(_assets, second.GetHandle()));
     array<byte, 32> bytes{};
     EXPECT_DEATH(map->WriteConstants(proxy, bytes), "");
 #endif

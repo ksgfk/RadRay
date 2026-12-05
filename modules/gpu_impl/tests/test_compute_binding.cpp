@@ -98,6 +98,8 @@ TEST_P(ComputeBindingTest, ConstantBufferIsVisible) {
     constants[1] = 2;
     auto data = CreateInput(constants, BufferUse::CBuffer);
     auto set = CreateSet(*group);
+    auto replaced = CreateOutput();
+    ASSERT_TRUE(set->Set(OutputId, 0, OutputBinding(*replaced)));
     ASSERT_TRUE(set->Set(OutputId, 0, OutputBinding(*output)));
     ASSERT_TRUE(set->Set(1, 0, ShaderBufferBinding{data.get(), {0, 256}, 0}));
     ASSERT_TRUE(set->FlushWrites());
@@ -277,7 +279,8 @@ TEST_P(ComputeBindingTest, DynamicOffsetSelectsConstantBufferSlice) {
     vector<uint32_t> slices(2 * stride / sizeof(uint32_t), 0);
     const Constants first{10, 0}, second{20, 1};
     std::memcpy(slices.data(), &first, sizeof(first));
-    std::memcpy(slices.data() + stride / sizeof(uint32_t), &second, sizeof(second));
+    const size_t sliceOffset = stride / sizeof(uint32_t);
+    std::memcpy(slices.data() + sliceOffset, &second, sizeof(second));
     auto data = CreateInput(slices, BufferUse::CBuffer);
     auto set = CreateSet(*group);
     ASSERT_TRUE(set->Set(OutputId, 0, OutputBinding(*output)));

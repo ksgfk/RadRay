@@ -1,7 +1,5 @@
 #pragma once
 
-// 场景存储契约见 docs/architecture/runtime.md。
-
 #include <limits>
 #include <optional>
 #include <span>
@@ -77,7 +75,7 @@ public:
     // 向输出追加命令；输入无效时回滚本次调用追加的命令。
     // 输出借用缓存指针；修改本 Scene 或其缓存前必须完成录制。
     bool GatherVisibleMeshDrawCommands(MeshPassId pass, std::span<const VisibleMeshBatch> visibleBatches,
-                                       vector<VisibleMeshDrawCommand>& outCommands) const;
+                                       vector<VisibleMeshDrawCommand>& output) const;
     bool GatherVisiblePrimitives(MeshPassId pass, std::span<const PrimitiveHandle> visiblePrimitives,
                                  vector<VisibleMeshDrawCommand>& outCommands) const;
     // 向帧列表追加借用的缓存指针，遵守相同的生命周期与回滚规则。

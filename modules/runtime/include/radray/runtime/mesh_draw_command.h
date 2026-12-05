@@ -1,7 +1,5 @@
 #pragma once
 
-// 命令构建与资源生命周期见 docs/architecture/runtime.md。
-
 #include <cstddef>
 #include <limits>
 #include <optional>

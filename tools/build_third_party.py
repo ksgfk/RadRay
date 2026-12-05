@@ -1,4 +1,4 @@
-"""Explicit, offline dependency build/install stage. See docs/guide/build-test.md."""
+"""Explicit, offline dependency build/install stage."""
 
 import argparse
 import json

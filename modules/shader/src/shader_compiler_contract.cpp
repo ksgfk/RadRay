@@ -580,13 +580,13 @@ DiagnosticResult<vector<byte>> EncodeSpirvImportRequest(const SpirvImportRequest
     writer.U8(0);
     writer.Size32(request.VertexSemantics.size());
     for (const auto& mapping : request.VertexSemantics) {
-        if (mapping.Semantic.empty() || mapping.Semantic.size() > UINT32_MAX) return {std::nullopt, "invalid vertex semantic"};
+        if (mapping.Semantic.empty() || mapping.Semantic.size() > std::numeric_limits<uint32_t>::max()) return {std::nullopt, "invalid vertex semantic"};
         writer.U32(mapping.Location);
         writer.U32(mapping.SemanticIndex);
         writer.String(mapping.Semantic);
     }
     for (const auto& stage : request.Stages) {
-        if (stage.Bytecode.empty() || stage.Bytecode.size() > UINT32_MAX || stage.EntryPoint.size() > UINT32_MAX)
+        if (stage.Bytecode.empty() || stage.Bytecode.size() > std::numeric_limits<uint32_t>::max() || stage.EntryPoint.size() > std::numeric_limits<uint32_t>::max())
             return {std::nullopt, "invalid SPIR-V stage input"};
         writer.U8(static_cast<uint8_t>(stage.Stage));
         writer.String(stage.EntryPoint);

@@ -36,7 +36,7 @@ TEST(D3D12Samplers, ConcurrentDirectCreationAllocatesDistinctIdentities) {
             start.arrive_and_wait();
             for (size_t i = index; i < ids.size(); i += workers.size()) {
                 auto sampler = device->CreateSampler(desc).Unwrap();
-                ids[i] = static_cast<d3d12::SamplerD3D12*>(sampler.get())->_samplerId;
+                ids[i] = static_cast<d3d12::SamplerD3D12*>(sampler.get())->SamplerId;
             }
         }};
     }
@@ -60,20 +60,20 @@ TEST(D3D12Fence, DescendingTargetsBoundRegistrationsAndRecoverFromEventAllocatio
     const auto failRegistration = +[](ID3D12Fence*, uint64_t, HANDLE) noexcept { return E_OUTOFMEMORY; };
     const auto failCreation = +[](bool) noexcept -> std::optional<d3d12::Win32Event> { return std::nullopt; };
     EXPECT_EQ(fence->WaitWithEvents(65, timeoutNs, d3d12::Win32Event::Create, failRegistration), FenceStatus::Timeout);
-    ASSERT_EQ(fence->_eventPool.size(), 1u);
-    EXPECT_EQ(fence->_eventPool.front().ArmedValue, 0u);
+    ASSERT_EQ(fence->EventPool.size(), 1u);
+    EXPECT_EQ(fence->EventPool.front().ArmedValue, 0u);
     EXPECT_EQ(fence->WaitForStatus(64, timeoutNs), FenceStatus::Timeout);
     EXPECT_EQ(fence->WaitWithEvents(63, timeoutNs, failCreation, registerEvent), FenceStatus::Timeout);
-    EXPECT_EQ(fence->_eventPool.size(), 1u);
+    EXPECT_EQ(fence->EventPool.size(), 1u);
     for (uint64_t value = 63; value != 0; --value)
         EXPECT_EQ(fence->WaitForStatus(value, timeoutNs), FenceStatus::Timeout);
-    ASSERT_EQ(fence->_eventPool.size(), 16u);
-    const auto lower = std::ranges::find(fence->_eventPool, 63u, &d3d12::FenceD3D12::WaitEvent::ArmedValue);
-    ASSERT_NE(lower, fence->_eventPool.end());
-    ASSERT_EQ(fence->_fence->Signal(63), S_OK);
+    ASSERT_EQ(fence->EventPool.size(), 16u);
+    const auto lower = std::ranges::find(fence->EventPool, 63u, &d3d12::FenceD3D12::WaitEvent::ArmedValue);
+    ASSERT_NE(lower, fence->EventPool.end());
+    ASSERT_EQ(fence->Fence->Signal(63), S_OK);
     EXPECT_EQ(::WaitForSingleObject(lower->Handle.Get(), 1000), WAIT_OBJECT_0);
     EXPECT_EQ(fence->WaitForStatus(63, 0), FenceStatus::Completed);
-    ASSERT_EQ(fence->_fence->Signal(65), S_OK);
+    ASSERT_EQ(fence->Fence->Signal(65), S_OK);
 }
 
 TEST(D3D12DeviceLoss, WaitRejectsCachedValueOnFirstAndSubsequentLoss) {
@@ -92,7 +92,7 @@ TEST(D3D12DeviceLoss, WaitRejectsCachedValueOnFirstAndSubsequentLoss) {
     EXPECT_EQ(fence->WaitForStatus(8, 0), FenceStatus::NotReady);
 
     d3d12::ComPtr<ID3D12Device5> native;
-    if (FAILED(device->_device.As(&native))) GTEST_SKIP() << "ID3D12Device5 unavailable";
+    if (FAILED(device->Device.As(&native))) GTEST_SKIP() << "ID3D12Device5 unavailable";
     ASSERT_TRUE(device->GetExtension<ExternalResourceExtension>());
     ASSERT_TRUE(device->GetExtension<SwapChainExtension>());
     native->RemoveDevice();

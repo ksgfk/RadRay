@@ -263,11 +263,12 @@ void GpuResources::SyncPipelines(const VertexInput& input, std::span<const Asset
         if (!next && (!current.Color || (current.CompatibleShaderRevision == shaderRevision &&
                                          current.CompatibleMaterialRevision == materialRevision))) continue;
         // Processor 长期借用 Pipelines 的 span；只原位替换元素。空 Color 表示暂停。
+        const auto material = current.Material;
         if (current.Color) slot.Emplace<MaterialPipelines>(std::move(current));
         if (next) current = std::move(*next);
         for (const auto proxy : proxies) {
             const auto snapshot = scene.GetMaterial(proxy);
-            if (snapshot && snapshot->GetMaterial() == current.Material) scene.MarkMaterialDirty(proxy);
+            if (snapshot && snapshot->GetMaterial() == material) scene.MarkMaterialDirty(proxy);
         }
     }
 }

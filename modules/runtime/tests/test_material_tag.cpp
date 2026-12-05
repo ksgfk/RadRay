@@ -66,9 +66,9 @@ TEST(MaterialTagTableTest, InternAcceptsViewOfItsOwnText) {
 
 class MaterialTagSetTest : public testing::Test {
 protected:
-    MaterialTagId Tag(std::string_view text) { return *Table.Intern(text); }
+    MaterialTagId Tag(std::string_view text) { return *_table.Intern(text); }
 
-    MaterialTagTable Table;
+    MaterialTagTable _table;
 };
 
 TEST_F(MaterialTagSetTest, DefaultSetIsUnboundAndRejectsWrites) {
@@ -83,7 +83,7 @@ TEST_F(MaterialTagSetTest, DefaultSetIsUnboundAndRejectsWrites) {
 TEST_F(MaterialTagSetTest, FindReturnsValueStoredForKey) {
     const auto surface = Tag("Surface");
     const auto opaque = Tag("Opaque");
-    MaterialTagSet tags{Table};
+    MaterialTagSet tags{_table};
     ASSERT_TRUE(tags.Set(surface, opaque));
     EXPECT_EQ(tags.Find(surface), opaque);
     EXPECT_TRUE(tags.Matches(surface, opaque));
@@ -94,7 +94,7 @@ TEST_F(MaterialTagSetTest, SetReplacesExistingKey) {
     const auto surface = Tag("Surface");
     const auto opaque = Tag("Opaque");
     const auto transparent = Tag("Transparent");
-    MaterialTagSet tags{Table};
+    MaterialTagSet tags{_table};
     ASSERT_TRUE(tags.Set(surface, opaque));
     ASSERT_TRUE(tags.Set(surface, transparent));
     EXPECT_EQ(tags.GetTags().size(), 1u);
@@ -105,7 +105,7 @@ TEST_F(MaterialTagSetTest, SetReplacesExistingKey) {
 TEST_F(MaterialTagSetTest, SetRejectsZeroAndUnknownIdsWithoutChange) {
     const auto surface = Tag("Surface");
     const auto opaque = Tag("Opaque");
-    MaterialTagSet tags{Table};
+    MaterialTagSet tags{_table};
     ASSERT_TRUE(tags.Set(surface, opaque));
     EXPECT_FALSE(tags.Set({}, opaque));
     EXPECT_FALSE(tags.Set(surface, {}));
@@ -117,7 +117,7 @@ TEST_F(MaterialTagSetTest, SetRejectsZeroAndUnknownIdsWithoutChange) {
 TEST_F(MaterialTagSetTest, CopyBeyondInlineCapacityOwnsIndependentTags) {
     const auto on = Tag("On");
     const auto off = Tag("Off");
-    MaterialTagSet original{Table};
+    MaterialTagSet original{_table};
     vector<MaterialTagId> keys;
     for (int i = 0; i < 6; ++i) {
         keys.push_back(Tag(radray::format("Key{}", i)));
@@ -125,7 +125,7 @@ TEST_F(MaterialTagSetTest, CopyBeyondInlineCapacityOwnsIndependentTags) {
     }
     auto copy = original;
     ASSERT_TRUE(copy.Set(keys[5], off));
-    EXPECT_EQ(copy.GetTable().Get(), &Table);
+    EXPECT_EQ(copy.GetTable().Get(), &_table);
     EXPECT_TRUE(original.Matches(keys[5], on));
     EXPECT_TRUE(copy.Matches(keys[5], off));
     EXPECT_TRUE(copy.Matches(keys[0], on));

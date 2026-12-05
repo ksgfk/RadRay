@@ -1,7 +1,5 @@
 #pragma once
 
-// 布局文件与类型跨度见 docs/architecture/shader-pipeline.md。
-
 #include <optional>
 #include <span>
 #include <string_view>
