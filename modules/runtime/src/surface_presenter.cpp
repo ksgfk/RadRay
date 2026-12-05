@@ -682,6 +682,7 @@ public:
     void RetireChain(bool hasSuccessor) noexcept;
     bool AllocateSemaphores(vector<unique_ptr<gpu::VulkanBinarySemaphore>>& result, uint32_t count) noexcept;
     Code Replace(gpu::SwapChainDescriptor desc, bool usePresentWait, bool allowResize, bool surfaceLost) noexcept;
+    void LogConfiguration() const noexcept;
     gpu::SwapChainAcquireResult Acquire(const std::optional<Clock::time_point>& deadline) noexcept;
     gpu::SwapChainPresentResult Present() noexcept;
     void Cancel() noexcept;
@@ -737,9 +738,13 @@ public:
             desired.Width = Applied.Width;
             desired.Height = Applied.Height;
         }
-        if (!Vulkan) Applied.AllowTearing = desired.AllowTearing;
+        const bool tearingChanged = !Vulkan && Applied.AllowTearing != desired.AllowTearing;
+        if (tearingChanged) Applied.AllowTearing = desired.AllowTearing;
         const bool sameConfig = Active.Chain && SameConfiguration(desired, Applied);
-        if (sameConfig && !force && !ResizeRequired && (settling || !Suboptimal || SuboptimalAcknowledged)) return Code::Ok;
+        if (sameConfig && !force && !ResizeRequired && (settling || !Suboptimal || SuboptimalAcknowledged)) {
+            if (tearingChanged) LogConfiguration();
+            return Code::Ok;
+        }
         RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Configure");
         const bool checkingSuboptimal = sameConfig && !force && !ResizeRequired && !settling && Suboptimal;
         const bool usePresentWait = ShouldPace(desired);
@@ -776,6 +781,7 @@ public:
             // 同配置经 Resolve 确认无需重建时，抑制后续相同 SUBOPTIMAL 帧重复触发全量 surface 查询。
             SuboptimalAcknowledged = Vulkan && checkingSuboptimal && !replaced;
             MustReplace = ResizeRequired = Suboptimal = SurfaceLost = false;
+            LogConfiguration();
         } else if (Active.Chain) {
             Suboptimal = true;
             SuboptimalAcknowledged = false;
@@ -838,6 +844,33 @@ public:
         }
     }
 };
+
+void SurfacePresenter::State::LogConfiguration() const noexcept {
+#ifdef RADRAY_ENABLE_D3D12
+    if (auto* dx = std::get_if<D3D12ChainState>(&Active.Native)) {
+        const auto& chain = *dx->Native;
+        const auto& desc = chain.Desc;
+        const bool waitable = chain.FrameLatencyEvent != nullptr;
+        RADRAY_INFO_LOG("SurfacePresenter: backend=D3D12 pacing={} vsync={} syncInterval={} allowTearing={} wait={} queueLimit={} requestedBuffers={} buffers={}",
+                        EnumName(Applied.LatencyPacing), desc.Vsync, desc.Vsync ? 1 : 0,
+                        !desc.Vsync && Applied.AllowTearing && desc.D3D12->AllowTearing, waitable ? "dxgi-waitable" : "off",
+                        waitable ? desc.D3D12->MaxFrameLatency : 0, Applied.BackBufferCount, chain.GetBackBufferCount());
+    }
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+    if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) {
+        const auto& chain = *vk->Native;
+        const bool canWait = chain.Config.Wait2 || chain.Device->PresentWait;
+        const char* wait = "off";
+        if (vk->UsePresentWait)
+            wait = chain.Config.Wait2 ? "vulkan-present-wait2" : chain.Device->PresentWait ? "vulkan-present-wait"
+                                                                                           : "unavailable";
+        RADRAY_INFO_LOG("SurfacePresenter: backend=Vulkan pacing={} vsync={} mode={} wait={} queueLimit={} requestedBuffers={} buffers={}",
+                        EnumName(Applied.LatencyPacing), chain.Desc.Vsync, EnumName(chain.Mode), wait,
+                        vk->UsePresentWait && canWait ? Applied.MaxFrameLatency : 0, Applied.BackBufferCount, chain.GetBackBufferCount());
+    }
+#endif
+}
 
 Code SurfacePresenter::State::SelectAcquireSemaphore(const std::optional<Clock::time_point>& deadline) noexcept {
     const auto it = std::min_element(AcquireValues.begin(), AcquireValues.end());

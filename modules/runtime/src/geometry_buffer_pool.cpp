@@ -92,6 +92,41 @@ Nullable<unique_ptr<GeometryPage>> CreateCommittedPage(const GeometryPoolStorage
     return page;
 }
 
+uint64_t EffectiveBufferByteLimit(const GeometryPoolStorage& storage) noexcept {
+    uint64_t byteLimit = storage.Device.GetCapabilities().Limits.MaxBufferSize;
+    if (!byteLimit) byteLimit = std::numeric_limits<uint64_t>::max();
+    return std::min<uint64_t>(byteLimit, std::numeric_limits<uint32_t>::max());
+}
+
+std::optional<VertexInput> BuildPageVertexInput(const VertexInput& base, gpu::Buffer* buffer, uint64_t bytes) {
+    VertexInput resolved = base;
+    const auto vertex = std::find_if(base.Layouts.begin(), base.Layouts.end(),
+                                     [](const auto& layout) { return layout.StepMode == gpu::VertexStepMode::Vertex; });
+    if (vertex == base.Layouts.end()) return std::nullopt;
+    resolved.Streams = {{buffer, 0, bytes, vertex->Binding}};
+    if (!ValidateVertexInput(resolved, true)) return std::nullopt;
+    return resolved;
+}
+
+void RecordRelocation(
+    std::optional<GeometryBufferRelocation>& relocation,
+    IntrusivePtr<GpuBuffer> oldBuffer,
+    const IntrusivePtr<GpuBuffer>& newBuffer,
+    uint64_t copyBytes) noexcept {
+    if (relocation && relocation->Destination == oldBuffer) {
+        relocation->Destination = newBuffer;
+    } else {
+        relocation = GeometryBufferRelocation{std::move(oldBuffer), newBuffer, copyBytes};
+    }
+}
+
+std::optional<BestFitAllocator::Allocation> TryPage(GeometryPoolStorage& storage, uint32_t id, uint32_t count) {
+    if (!count || id >= storage.Pages.size() || !storage.Pages[id]) return std::nullopt;
+    auto allocation = storage.Pages[id]->Allocator.Allocate(count);
+    if (allocation) storage.TotalFreeElements -= count;
+    return allocation;
+}
+
 std::optional<std::pair<uint32_t, BestFitAllocator::Allocation>> AllocateRange(GeometryPoolStorage& storage, uint32_t count, Nullable<const VertexInput*> input) {
     if (!count) return std::nullopt;
     size_t slot = storage.Pages.size();
@@ -109,9 +144,7 @@ std::optional<std::pair<uint32_t, BestFitAllocator::Allocation>> AllocateRange(G
     }
     if (slot >= std::numeric_limits<uint32_t>::max()) return std::nullopt;
     const auto index = static_cast<uint32_t>(slot);
-    uint64_t byteLimit = storage.Device.GetCapabilities().Limits.MaxBufferSize;
-    if (!byteLimit) byteLimit = std::numeric_limits<uint64_t>::max();
-    byteLimit = std::min<uint64_t>(byteLimit, std::numeric_limits<uint32_t>::max());
+    const uint64_t byteLimit = EffectiveBufferByteLimit(storage);
     const auto capacity = static_cast<uint32_t>(std::min<uint64_t>(std::max(storage.TargetPageCapacity(index), count), byteLimit / storage.Stride));
     if (capacity < count) return std::nullopt;
     auto page = CreateCommittedPage(storage, index, capacity, input);
@@ -126,6 +159,95 @@ std::optional<std::pair<uint32_t, BestFitAllocator::Allocation>> AllocateRange(G
     storage.TotalCapacityElements += capacity;
     storage.TotalFreeElements += capacity - count;
     return std::pair{index, *allocation};
+}
+
+std::optional<std::pair<uint32_t, BestFitAllocator::Allocation>> AllocateOrGrowSinglePageRange(
+    GeometryPoolStorage& storage,
+    uint32_t count,
+    Nullable<const VertexInput*> input,
+    std::optional<GeometryBufferRelocation>& relocation) {
+    if (!count) return std::nullopt;
+    if (storage.Pages.size() == 1 && storage.Pages[0]) {
+        auto& page = *storage.Pages[0];
+        if (const auto allocation = page.Allocator.Allocate(count)) {
+            RADRAY_ASSERT(storage.TotalFreeElements >= count);
+            storage.TotalFreeElements -= count;
+            return std::pair{0u, *allocation};
+        }
+        if (storage.Usage.HasFlag(gpu::BufferUse::CopySource)) {
+            const uint64_t byteLimit = EffectiveBufferByteLimit(storage);
+            const auto maxCap = static_cast<uint32_t>(std::min<uint64_t>(storage.MaxPageCapacity, byteLimit / storage.Stride));
+            const uint32_t oldCap = page.Allocator.GetCapacity();
+            const uint32_t extent = page.Allocator.GetAllocatedExtent();
+            const uint64_t minNeeded = uint64_t{extent} + count;
+            if (minNeeded <= maxCap && oldCap < maxCap) {
+                uint64_t target = std::max<uint64_t>(oldCap, 1);
+                while (target < minNeeded && target < maxCap) {
+                    target = std::min<uint64_t>(target * 2, maxCap);
+                }
+                const auto newCap = static_cast<uint32_t>(target);
+                if (newCap > oldCap) {
+                    const uint64_t bytes = uint64_t{newCap} * storage.Stride;
+                    auto buffer = GpuBuffer::Create(storage.Device, {.Size = bytes, .Usage = storage.Usage, .Memory = storage.Memory});
+                    if (buffer) {
+                        std::optional<VertexInput> resolvedInput;
+                        if (input) {
+                            resolvedInput = BuildPageVertexInput(*input, buffer->GetBuffer(), bytes);
+                            if (!resolvedInput) return AllocateRange(storage, count, input);
+                        }
+                        buffer->GetBuffer()->SetDebugName(radray::format("{}[0]", storage.Name));
+                        const uint64_t copyBytes = uint64_t{extent} * storage.Stride;
+                        auto oldBuffer = std::exchange(page.Buffer, buffer.Release());
+                        if (resolvedInput) page.Input = std::move(*resolvedInput);
+                        page.Allocator.Expand(newCap);
+                        const uint64_t delta = newCap - oldCap;
+                        storage.TotalCapacityElements += delta;
+                        storage.TotalFreeElements += delta;
+                        const auto allocation = page.Allocator.Allocate(count);
+                        RADRAY_ASSERT(allocation.has_value());
+                        storage.TotalFreeElements -= count;
+                        RecordRelocation(relocation, std::move(oldBuffer), page.Buffer, copyBytes);
+                        return std::pair{0u, *allocation};
+                    }
+                }
+            }
+        }
+    }
+    return AllocateRange(storage, count, input);
+}
+
+bool ShrinkSinglePageRange(
+    GeometryPoolStorage& storage,
+    Nullable<const VertexInput*> input,
+    std::optional<GeometryBufferRelocation>& relocation) {
+    if (storage.Pages.size() != 1 || !storage.Pages[0] || !storage.Usage.HasFlag(gpu::BufferUse::CopySource)) return false;
+    auto& page = *storage.Pages[0];
+    const uint32_t oldCap = page.Allocator.GetCapacity();
+    const uint32_t extent = page.Allocator.GetAllocatedExtent();
+    if (oldCap <= storage.PageCapacity || extent == 0 || extent > oldCap / 4) return false;
+    uint64_t target = storage.PageCapacity;
+    while (target < uint64_t{extent} * 2 && target < oldCap) target *= 2;
+    if (target >= oldCap) return false;
+    const auto newCap = static_cast<uint32_t>(target);
+    const uint64_t bytes = uint64_t{newCap} * storage.Stride;
+    auto buffer = GpuBuffer::Create(storage.Device, {.Size = bytes, .Usage = storage.Usage, .Memory = storage.Memory});
+    if (!buffer) return false;
+    std::optional<VertexInput> resolvedInput;
+    if (input) {
+        resolvedInput = BuildPageVertexInput(*input, buffer->GetBuffer(), bytes);
+        if (!resolvedInput) return false;
+    }
+    if (!page.Allocator.Shrink(newCap)) return false;
+    buffer->GetBuffer()->SetDebugName(radray::format("{}[0]", storage.Name));
+    const uint64_t copyBytes = uint64_t{extent} * storage.Stride;
+    auto oldBuffer = std::exchange(page.Buffer, buffer.Release());
+    if (resolvedInput) page.Input = std::move(*resolvedInput);
+    const uint64_t delta = oldCap - newCap;
+    RADRAY_ASSERT(storage.TotalCapacityElements >= delta && storage.TotalFreeElements >= delta);
+    storage.TotalCapacityElements -= delta;
+    storage.TotalFreeElements -= delta;
+    RecordRelocation(relocation, std::move(oldBuffer), page.Buffer, copyBytes);
+    return true;
 }
 
 uint32_t TrimPages(GeometryPoolStorage& storage) noexcept {
@@ -207,6 +329,33 @@ std::optional<VertexBufferSubAllocation> VertexBufferPool::Allocate(uint32_t ver
     return VertexBufferSubAllocation{*this, range->first, range->second};
 }
 
+std::optional<VertexBufferSubAllocation> VertexBufferPool::TryAllocateInPage(uint32_t page, uint32_t count) {
+    const auto allocation = TryPage(*_impl, page, count);
+    if (!allocation) return std::nullopt;
+    return VertexBufferSubAllocation{*this, page, *allocation};
+}
+
+std::optional<VertexBufferSubAllocation> VertexBufferPool::AllocateOrGrowSinglePage(
+    uint32_t vertexCount,
+    std::optional<GeometryBufferRelocation>& relocation) {
+    RADRAY_PROFILE_SCOPE_N("RadRay.VertexBufferPool.Allocate");
+    const auto range = AllocateOrGrowSinglePageRange(*_impl, vertexCount, &_impl->Input, relocation);
+    if (!range) return std::nullopt;
+    return VertexBufferSubAllocation{*this, range->first, range->second};
+}
+
+bool VertexBufferPool::TryShrinkSinglePage(std::optional<GeometryBufferRelocation>& relocation) {
+    RADRAY_PROFILE_SCOPE_N("RadRay.VertexBufferPool.Shrink");
+    return ShrinkSinglePageRange(*_impl, &_impl->Input, relocation);
+}
+
+uint32_t VertexBufferPool::GetPageSlots() const noexcept { return static_cast<uint32_t>(_impl->Pages.size()); }
+uint32_t VertexBufferPool::GetPageCapacityVertices(uint32_t page) const noexcept {
+    return page < _impl->Pages.size() && _impl->Pages[page] ? _impl->Pages[page]->Allocator.GetCapacity() : 0;
+}
+uint32_t VertexBufferPool::GetPageUsedVertices(uint32_t page) const noexcept {
+    return page < _impl->Pages.size() && _impl->Pages[page] ? GetPageCapacityVertices(page) - _impl->Pages[page]->Allocator.GetFreeCount() : 0;
+}
 uint32_t VertexBufferPool::GetPageCount() const noexcept { return _impl->CommittedPageCount; }
 uint64_t VertexBufferPool::GetCapacityBytes() const noexcept { return _impl->TotalCapacityElements * _impl->Stride; }
 uint64_t VertexBufferPool::GetAllocatedBytes() const noexcept { return (_impl->TotalCapacityElements - _impl->TotalFreeElements) * _impl->Stride; }
@@ -231,6 +380,26 @@ std::optional<IndexBufferSubAllocation> IndexBufferPool::Allocate(uint32_t index
     const auto range = AllocateRange(*_impl, indexCount, nullptr);
     if (!range) return std::nullopt;
     return IndexBufferSubAllocation{*this, range->first, range->second};
+}
+
+std::optional<IndexBufferSubAllocation> IndexBufferPool::TryAllocateInPage(uint32_t page, uint32_t count) {
+    const auto allocation = TryPage(*_impl, page, count);
+    if (!allocation) return std::nullopt;
+    return IndexBufferSubAllocation{*this, page, *allocation};
+}
+
+std::optional<IndexBufferSubAllocation> IndexBufferPool::AllocateOrGrowSinglePage(
+    uint32_t indexCount,
+    std::optional<GeometryBufferRelocation>& relocation) {
+    RADRAY_PROFILE_SCOPE_N("RadRay.IndexBufferPool.Allocate");
+    const auto range = AllocateOrGrowSinglePageRange(*_impl, indexCount, nullptr, relocation);
+    if (!range) return std::nullopt;
+    return IndexBufferSubAllocation{*this, range->first, range->second};
+}
+
+bool IndexBufferPool::TryShrinkSinglePage(std::optional<GeometryBufferRelocation>& relocation) {
+    RADRAY_PROFILE_SCOPE_N("RadRay.IndexBufferPool.Shrink");
+    return ShrinkSinglePageRange(*_impl, nullptr, relocation);
 }
 
 uint32_t IndexBufferPool::GetPageCount() const noexcept { return _impl->CommittedPageCount; }

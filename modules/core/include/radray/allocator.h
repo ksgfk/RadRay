@@ -92,8 +92,13 @@ public:
     std::optional<Allocation> Allocate(uint32_t count);
     // Return an exact live allocation once, after all users have finished.
     void Destroy(Allocation allocation) noexcept;
+    // Grow capacity in place while preserving every live allocation offset.
+    void Expand(uint32_t newCapacity);
+    // Shrink trailing free space down to newCapacity (>= GetAllocatedExtent()).
+    bool Shrink(uint32_t newCapacity);
     uint32_t GetCapacity() const noexcept;
     uint32_t GetFreeCount() const noexcept;
+    uint32_t GetAllocatedExtent() const noexcept;
 
 private:
     void InsertFree(uint32_t offset, uint32_t count);

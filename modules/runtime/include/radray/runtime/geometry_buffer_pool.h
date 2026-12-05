@@ -86,6 +86,12 @@ private:
     BestFitAllocator::Allocation _allocation{};
 };
 
+struct GeometryBufferRelocation {
+    IntrusivePtr<GpuBuffer> Source;
+    IntrusivePtr<GpuBuffer> Destination;
+    uint64_t CopyBytes{0};
+};
+
 struct VertexBufferPoolDescriptor {
     uint32_t VertexStride{0};
     uint32_t VertexStreamBinding{0};
@@ -118,6 +124,18 @@ public:
     VertexBufferPool& operator=(const VertexBufferPool&) = delete;
 
     std::optional<VertexBufferSubAllocation> Allocate(uint32_t vertexCount);
+    uint32_t GetPageSlots() const noexcept;
+    uint32_t GetPageUsedVertices(uint32_t page) const noexcept;
+    uint32_t GetPageCapacityVertices(uint32_t page) const noexcept;
+    // Uses an existing page only. Failure leaves all pages unchanged.
+    std::optional<VertexBufferSubAllocation> TryAllocateInPage(uint32_t page, uint32_t count);
+    // 单页按需扩容分配：当池仅含第 0 页且带 CopySource 用途时，优先扩容该页并通过 relocation 返回待执行的 GPU 拷贝；
+    // 同一帧内复用同一个 relocation 会自动合并多次扩容，保留最初源缓冲与待拷贝范围。超上限或无法扩容时回退至多页分配。
+    std::optional<VertexBufferSubAllocation> AllocateOrGrowSinglePage(
+        uint32_t vertexCount,
+        std::optional<GeometryBufferRelocation>& relocation);
+    // 当单页已用高水位降至容量的 1/4 以下且大于初始容量时缩容，并通过 relocation 返回待执行的 GPU 拷贝。
+    bool TryShrinkSinglePage(std::optional<GeometryBufferRelocation>& relocation);
     // 当前已提交页数，不含稀疏空槽。
     uint32_t GetPageCount() const noexcept;
     uint64_t GetCapacityBytes() const noexcept;
@@ -143,6 +161,14 @@ public:
     IndexBufferPool& operator=(const IndexBufferPool&) = delete;
 
     std::optional<IndexBufferSubAllocation> Allocate(uint32_t indexCount);
+    // Uses an existing page only. Failure leaves all pages unchanged.
+    std::optional<IndexBufferSubAllocation> TryAllocateInPage(uint32_t page, uint32_t count);
+    // 单页按需扩容分配；语义与 VertexBufferPool::AllocateOrGrowSinglePage 一致。
+    std::optional<IndexBufferSubAllocation> AllocateOrGrowSinglePage(
+        uint32_t indexCount,
+        std::optional<GeometryBufferRelocation>& relocation);
+    // 当单页已用高水位降至容量的 1/4 以下且大于初始容量时缩容，并通过 relocation 返回待执行的 GPU 拷贝。
+    bool TryShrinkSinglePage(std::optional<GeometryBufferRelocation>& relocation);
     // 当前已提交页数，不含稀疏空槽。
     uint32_t GetPageCount() const noexcept;
     uint64_t GetCapacityBytes() const noexcept;

@@ -249,8 +249,48 @@ void BestFitAllocator::Destroy(Allocation allocation) noexcept {
     InsertFree(offset, count);
 }
 
+void BestFitAllocator::Expand(uint32_t newCapacity) {
+    RADRAY_ASSERT(newCapacity >= _capacity);
+    if (newCapacity == _capacity) return;
+    const uint32_t delta = newCapacity - _capacity;
+    uint32_t offset = _capacity;
+    uint32_t count = delta;
+    if (!_freeByOffset.empty()) {
+        const auto last = std::prev(_freeByOffset.end());
+        if (last->first + last->second == _capacity) {
+            offset = last->first;
+            count += last->second;
+            EraseFree(last);
+        }
+    }
+    _capacity = newCapacity;
+    _freeCount += delta;
+    InsertFree(offset, count);
+}
+
+bool BestFitAllocator::Shrink(uint32_t newCapacity) {
+    if (newCapacity > _capacity || newCapacity < GetAllocatedExtent()) return false;
+    if (newCapacity == _capacity) return true;
+    const uint32_t delta = _capacity - newCapacity;
+    const auto last = std::prev(_freeByOffset.end());
+    RADRAY_ASSERT(last->first + last->second == _capacity && last->second >= delta);
+    const uint32_t offset = last->first;
+    const uint32_t remaining = last->second - delta;
+    EraseFree(last);
+    _capacity = newCapacity;
+    _freeCount -= delta;
+    if (remaining) InsertFree(offset, remaining);
+    return true;
+}
+
 uint32_t BestFitAllocator::GetCapacity() const noexcept { return _capacity; }
 uint32_t BestFitAllocator::GetFreeCount() const noexcept { return _freeCount; }
+
+uint32_t BestFitAllocator::GetAllocatedExtent() const noexcept {
+    if (_freeByOffset.empty()) return _capacity;
+    const auto& [offset, count] = *_freeByOffset.rbegin();
+    return offset + count == _capacity ? offset : _capacity;
+}
 
 void BestFitAllocator::InsertFree(uint32_t offset, uint32_t count) {
     _freeByOffset.emplace(offset, count);

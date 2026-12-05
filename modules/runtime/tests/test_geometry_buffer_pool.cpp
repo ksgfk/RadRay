@@ -373,4 +373,68 @@ TEST(GeometryBufferPool, GetFreeBytesTracksMultiPageAllocationsCrossPageFreesAnd
     EXPECT_EQ(ibPool->GetFreeBytes(), (10u + 10u + 15u) * 2u);
 }
 
+TEST(GeometryBufferPool, SinglePageRelocationGrowsChainsShrinksAndFallsBack) {
+    PoolDevice device;
+    const array layouts{VertexBufferLayout{0, 12, VertexStepMode::Vertex}};
+    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32X3}};
+    auto vbPool = VertexBufferPool::Create(
+                      device,
+                      {
+                          .VertexStride = 12,
+                          .PageVertexCapacity = 8,
+                          .AdditionalUsage = BufferUse::CopySource | BufferUse::Resource,
+                          .Layouts = layouts,
+                          .Attributes = attributes,
+                          .MaxPageVertexCapacity = 32,
+                      })
+                      .Unwrap();
+    std::optional<GeometryBufferRelocation> reloc;
+    auto a = vbPool->AllocateOrGrowSinglePage(6, reloc);
+    ASSERT_TRUE(a);
+    EXPECT_FALSE(reloc.has_value());
+    auto origBuffer = a->GetGpuBuffer();
+
+    // Growing 8 -> 16 keeps Page 0 and reports original buffer & extent (6 * 12 = 72 bytes).
+    auto b = vbPool->AllocateOrGrowSinglePage(6, reloc);
+    ASSERT_TRUE(b && reloc.has_value());
+    EXPECT_EQ(vbPool->GetPageCount(), 1u);
+    EXPECT_EQ(b->GetPageIndex(), 0u);
+    EXPECT_EQ(b->GetFirstVertex(), 6u);
+    EXPECT_EQ(reloc->Source, origBuffer);
+    EXPECT_EQ(reloc->Destination, a->GetGpuBuffer());
+    EXPECT_EQ(reloc->CopyBytes, 6u * 12u);
+    EXPECT_EQ(a->GetVertexInput().Streams[0].Buffer.Get(), b->GetBuffer());
+    EXPECT_EQ(a->GetVertexInput().Streams[0].Size, 16u * 12u);
+
+    // Second growth in the same frame chains into the same relocation (still copies from origBuffer, 72 bytes).
+    auto c = vbPool->AllocateOrGrowSinglePage(16, reloc);
+    ASSERT_TRUE(c && reloc.has_value());
+    EXPECT_EQ(vbPool->GetPageCount(), 1u);
+    EXPECT_EQ(vbPool->GetCapacityBytes(), 32u * 12u);
+    EXPECT_EQ(reloc->Source, origBuffer);
+    EXPECT_EQ(reloc->Destination, c->GetGpuBuffer());
+    EXPECT_EQ(reloc->CopyBytes, 6u * 12u);
+    reloc.reset();
+
+    // Exceeding MaxPageVertexCapacity cleanly falls back to multi-page allocation.
+    auto overflow = vbPool->AllocateOrGrowSinglePage(8, reloc);
+    ASSERT_TRUE(overflow);
+    EXPECT_FALSE(reloc.has_value());
+    EXPECT_EQ(vbPool->GetPageCount(), 2u);
+    EXPECT_EQ(overflow->GetPageIndex(), 1u);
+
+    // After trimming page 1 and freeing b & c, extent drops to 6 <= 32 / 4 = 8 -> shrinks 32 -> 16.
+    overflow.reset();
+    EXPECT_EQ(vbPool->TrimEmptyPages(), 1u);
+    b.reset();
+    c.reset();
+    EXPECT_TRUE(vbPool->TryShrinkSinglePage(reloc));
+    ASSERT_TRUE(reloc.has_value());
+    EXPECT_EQ(vbPool->GetPageCount(), 1u);
+    EXPECT_EQ(vbPool->GetCapacityBytes(), 16u * 12u);
+    EXPECT_EQ(reloc->Destination, a->GetGpuBuffer());
+    EXPECT_EQ(reloc->CopyBytes, 6u * 12u);
+    EXPECT_EQ(a->GetVertexInput().Streams[0].Size, 16u * 12u);
+}
+
 }  // namespace
