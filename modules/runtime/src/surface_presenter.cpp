@@ -13,6 +13,7 @@
 #include <radray/profiler.h>
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/platform.h>
+#include <radray/scope_guard.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/frame_slot.h>
 #include <radray/runtime/gpu_device.h>
@@ -114,10 +115,18 @@ SurfacePacingStatus PacingStatus(Code code) noexcept {
     return SurfacePacingStatus::Skipped;
 }
 
+bool WantsReflex(SurfaceLatencyPacing policy) noexcept {
+    return policy == SurfaceLatencyPacing::Reflex || policy == SurfaceLatencyPacing::ReflexBoost;
+}
+
+gpu::LatencySleepMode SleepMode(SurfaceLatencyPacing policy, uint32_t interval) noexcept {
+    return {true, policy == SurfaceLatencyPacing::ReflexBoost, interval};
+}
+
 template <class Request>
 bool ShouldPace(const Request& request) noexcept {
     if (request.LatencyPacing == SurfaceLatencyPacing::Disabled) return false;
-    if (request.LatencyPacing == SurfaceLatencyPacing::Enabled) return true;
+    if (request.LatencyPacing == SurfaceLatencyPacing::Enabled || WantsReflex(request.LatencyPacing)) return true;
     return request.Vsync;
 }
 
@@ -133,7 +142,7 @@ bool SameConfiguration(const SurfaceFrameRequest& a, const SurfaceFrameRequest& 
     return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format && a.BackBufferCount == b.BackBufferCount &&
            a.Scaling == b.Scaling && a.GravityX == b.GravityX && a.GravityY == b.GravityY &&
            a.MaxFrameLatency == b.MaxFrameLatency && a.Vsync == b.Vsync && a.AllowTearing == b.AllowTearing &&
-           a.LatencyPacing == b.LatencyPacing && a.HdrMetadata == b.HdrMetadata;
+           (a.LatencyPacing == b.LatencyPacing || (WantsReflex(a.LatencyPacing) && WantsReflex(b.LatencyPacing))) && a.HdrMetadata == b.HdrMetadata;
 }
 
 #if defined(RADRAY_PLATFORM_WINDOWS)
@@ -351,7 +360,7 @@ struct VulkanChainState {
     Code Update(const gpu::SwapChainDescriptor& requested, bool usePresentWait, bool deferExtent) noexcept;
     VkResult AcquirePresentFence(VkFence& fence) noexcept;
     bool CreateReleaseSemaphores(gpu::Device& device) noexcept;
-    gpu::SwapChainPresentResult Present(uint32_t index) noexcept;
+    gpu::SwapChainPresentResult Present(uint32_t index, uint64_t latencyId) noexcept;
     bool NeedsSuccessorProof() const noexcept;
     void Drain() noexcept;
 };
@@ -439,10 +448,13 @@ bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
     return true;
 }
 
-gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index) noexcept {
+gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t latencyId) noexcept {
     auto& device = *Native->Device;
     uint64_t presentId{};
-    if (UsePresentWait && (Native->Config.Wait2 || device.PresentWait)) {
+    if (Native->Config.LowLatency && latencyId) {
+        presentId = latencyId;
+        LastId = latencyId;
+    } else if (UsePresentWait && (Native->Config.Wait2 || device.PresentWait)) {
         if (LastId == std::numeric_limits<uint64_t>::max()) RADRAY_ABORT("Vulkan present IDs exhausted");
         presentId = ++LastId;
     }
@@ -542,6 +554,35 @@ struct DefaultBackBufferView {
 struct SurfacePacer::SharedState {
     std::mutex Mutex;
     std::condition_variable Changed;
+    Nullable<gpu::LowLatencyExtension*> Extension{nullptr};
+    Nullable<gpu::SwapChain*> LatencyChain{nullptr};
+    gpu::LatencySleepMode Mode{};
+    size_t ActiveNativeCalls{};
+    uint64_t LastSleepId{};
+
+    template <class Fn>
+    void WithLatency(Fn&& fn) noexcept {
+        std::unique_lock lock(Mutex);
+        if (!LatencyChain) return;
+        auto chain = LatencyChain;
+        auto ext = Extension;
+        ++ActiveNativeCalls;
+        lock.unlock();
+        fn(*ext, chain.Get());
+        lock.lock();
+        --ActiveNativeCalls;
+        Changed.notify_all();
+    }
+
+    bool ApplyMode(gpu::LowLatencyExtension* ext, gpu::SwapChain* chain, const gpu::LatencySleepMode& mode) noexcept {
+        std::lock_guard lock(Mutex);
+        if (LatencyChain.Get() == chain && Mode == mode) return true;
+        if (!ext->SetSleepMode(chain, mode)) return false;
+        Extension = ext;
+        LatencyChain = chain;
+        Mode = mode;
+        return true;
+    }
     uint64_t GenerationId{};
     bool Closed{}, InFrame{}, Waiting{}, TokenHeld{};
 #ifdef RADRAY_ENABLE_D3D12
@@ -563,6 +604,13 @@ struct SurfacePacer::SharedState {
     void Detach(bool close = false) noexcept {
         std::unique_lock lock(Mutex);
         ++GenerationId;
+        auto chain = LatencyChain;
+        LatencyChain = nullptr;
+        Changed.wait(lock, [&] { return ActiveNativeCalls == 0; });
+        if (chain) Extension->SetSleepMode(chain.Get(), {});
+        Extension = nullptr;
+        Mode = {};
+        LastSleepId = 0;
         Closed |= close;
         InFrame = Waiting = TokenHeld = false;
 #ifdef RADRAY_ENABLE_D3D12
@@ -576,12 +624,41 @@ struct SurfacePacer::SharedState {
         Changed.notify_all();
     }
 
-    Code Wait(uint32_t latency, const std::optional<Clock::time_point>& deadline) noexcept {
+    Code Wait(uint32_t latency, const std::optional<Clock::time_point>& deadline,
+              const SurfacePacingRequest* request = nullptr, bool* slept = nullptr) noexcept {
         std::unique_lock lock(Mutex);
         const auto generation = GenerationId;
         const auto ready = [&] { return generation != GenerationId || (!Waiting && !InFrame); };
         if (!ready() && (!deadline || !Changed.wait_until(lock, *deadline, ready))) return Code::NotReady;
         if (Closed || generation != GenerationId) return Code::NotReady;
+        if (LatencyChain) {
+            if (!request || !WantsReflex(request->LatencyPacing)) return Code::Ok;
+            const auto mode = SleepMode(request->LatencyPacing, request->MinimumIntervalUs);
+            if (mode != Mode) {
+                if (!Extension->SetSleepMode(LatencyChain.Get(), mode)) return Code::Unsupported;
+                Mode = mode;
+            }
+            if (request->LatencyFrameId && LastSleepId == request->LatencyFrameId) {
+                *slept = true;
+                return Code::Ok;
+            }
+            auto ext = Extension;
+            auto chain = LatencyChain;
+            Waiting = true;
+            ++ActiveNativeCalls;
+            lock.unlock();
+            const auto result = ext->Sleep(chain.Get(), RemainingTimeoutNs(deadline));
+            lock.lock();
+            --ActiveNativeCalls;
+            Waiting = false;
+            Changed.notify_all();
+            if (generation != GenerationId) return Code::NotReady;
+            if (result == Code::Ok) {
+                LastSleepId = request->LatencyFrameId;
+                *slept = true;
+            }
+            return result;
+        }
 #ifdef RADRAY_ENABLE_D3D12
         if (Event && !TokenHeld) {
             const auto lease = Event;
@@ -638,10 +715,41 @@ SurfacePacer& SurfacePacer::operator=(SurfacePacer&&) noexcept = default;
 SurfacePacer::operator bool() const noexcept { return static_cast<bool>(_state); }
 
 SurfacePacingStatus SurfacePacer::Wait(const SurfacePacingRequest& request) const noexcept {
+    bool slept{};
+    return Wait(request, slept);
+}
+
+bool SurfacePacer::IsLowLatencyActive() const noexcept {
+    if (!_state) return false;
+    std::lock_guard lock(_state->Mutex);
+    return static_cast<bool>(_state->LatencyChain);
+}
+
+void SurfacePacer::SetMarker(uint64_t frameId, gpu::LatencyMarker marker) const noexcept {
+    if (_state && frameId) _state->WithLatency([&](auto& ext, auto* chain) { ext.SetMarker(chain, frameId, marker); });
+}
+
+std::optional<gpu::LatencyTimingSample> SurfacePacer::QueryTiming(uint64_t frameId) const noexcept {
+    std::optional<gpu::LatencyTimingSample> result;
+    if (_state && frameId) _state->WithLatency([&](auto& ext, auto* chain) {
+        array<gpu::LatencyTimingSample, 64> samples;
+        const auto count = ext.GetTimings(chain, samples);
+        for (const auto& sample : std::span{samples}.first(count)) {
+            if (sample.FrameId == frameId) {
+                result = sample;
+                break;
+            }
+        }
+    });
+    return result;
+}
+
+SurfacePacingStatus SurfacePacer::Wait(const SurfacePacingRequest& request, bool& reflexSlept) const noexcept {
+    reflexSlept = false;
     if (!_state) return SurfacePacingStatus::Skipped;
     if (!request.MaxFrameLatency || !EnumContains(request.LatencyPacing)) return SurfacePacingStatus::Unsupported;
     if (!ShouldPace(request)) return SurfacePacingStatus::Ready;
-    const auto status = _state->Wait(request.MaxFrameLatency, request.WaitTimeoutMs ? std::optional{FrameWaitDeadline(request.WaitTimeoutMs)} : std::nullopt);
+    const auto status = _state->Wait(WantsReflex(request.LatencyPacing) ? 1 : request.MaxFrameLatency, request.WaitTimeoutMs ? std::optional{FrameWaitDeadline(request.WaitTimeoutMs)} : std::nullopt, &request, &reflexSlept);
     return status == Code::Ok || status == Code::Suboptimal ? SurfacePacingStatus::Ready : PacingStatus(status);
 }
 
@@ -660,6 +768,10 @@ public:
     vector<unique_ptr<gpu::TextureView>> Views;
     vector<DefaultBackBufferView> DefaultViews;
     SurfaceFrameRequest Applied{};
+    Nullable<gpu::LowLatencyExtension*> LowLatency{nullptr};
+    std::optional<SurfaceFrameRequest> UnsupportedReflex;
+    SurfaceLatencyPacing RequestedPolicy{};
+    uint64_t LatencyFrameId{};
     uint32_t PendingWidth{}, PendingHeight{}, StableFrames{};
     bool MustReplace{}, ResizeRequired{}, SurfaceLost{}, Suboptimal{}, SuboptimalAcknowledged{}, FrameSuboptimal{};
     Nullable<SurfaceFrame*> Token{nullptr};
@@ -703,11 +815,11 @@ public:
             .HdrMetadata = request.HdrMetadata,
         };
         if (Vulkan)
-            desc.Vulkan = gpu::VulkanSwapChainDescriptor{.Scaling = request.Scaling, .GravityX = request.GravityX, .GravityY = request.GravityY, .AllowTearing = request.AllowTearing};
+            desc.Vulkan = gpu::VulkanSwapChainDescriptor{.Scaling = request.Scaling, .GravityX = request.GravityX, .GravityY = request.GravityY, .AllowTearing = request.AllowTearing, .EnableLowLatency = WantsReflex(request.LatencyPacing)};
         else
             desc.D3D12 = gpu::D3D12SwapChainDescriptor{
                 .AllowTearing = true,
-                .FrameLatencyWaitable = ShouldPace(request),
+                .FrameLatencyWaitable = ShouldPace(request) && !WantsReflex(request.LatencyPacing),
                 .MaxFrameLatency = request.MaxFrameLatency,
                 .Scaling = request.Scaling,
             };
@@ -730,6 +842,31 @@ public:
     }
 
     Code Configure(const SurfaceFrameRequest& request, bool force) noexcept {
+        LatencyFrameId = request.LatencyFrameId;
+        RequestedPolicy = request.LatencyPacing;
+        if (!WantsReflex(request.LatencyPacing)) {
+            UnsupportedReflex.reset();
+            return ConfigureChain(request, force);
+        }
+        if (force || !UnsupportedReflex || !SameConfiguration(request, *UnsupportedReflex)) {
+            if (!LowLatency) LowLatency = Device.GetDevice().GetExtension<gpu::LowLatencyExtension>();
+            if (LowLatency) {
+                auto status = ConfigureChain(request, force);
+                if (status == Code::Ok && Pacing->ApplyMode(LowLatency.Get(), Active.Chain.get(), SleepMode(request.LatencyPacing, request.MinimumIntervalUs))) {
+                    UnsupportedReflex.reset();
+                    return Code::Ok;
+                }
+                if (status != Code::Ok && status != Code::Unsupported) return status;
+            }
+            UnsupportedReflex = request;
+        }
+        auto fallback = request;
+        fallback.LatencyPacing = SurfaceLatencyPacing::Enabled;
+        fallback.MaxFrameLatency = 1;
+        return ConfigureChain(fallback, force);
+    }
+
+    Code ConfigureChain(const SurfaceFrameRequest& request, bool force) noexcept {
         auto desired = request;
         const bool settling = Active.Chain && !force && !ResizeRequired && StableFrames < (request.ResizeSettleFrames ? request.ResizeSettleFrames : Vulkan ? 3u
                                                                                                                                                             : 1u) &&
@@ -742,16 +879,19 @@ public:
         if (tearingChanged) Applied.AllowTearing = desired.AllowTearing;
         const bool sameConfig = Active.Chain && SameConfiguration(desired, Applied);
         if (sameConfig && !force && !ResizeRequired && (settling || !Suboptimal || SuboptimalAcknowledged)) {
-            if (tearingChanged) LogConfiguration();
+            const bool policyChanged = Applied.LatencyPacing != desired.LatencyPacing;
+            Applied.LatencyPacing = desired.LatencyPacing;
+            if (tearingChanged || policyChanged) LogConfiguration();
             return Code::Ok;
         }
         RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.Configure");
         const bool checkingSuboptimal = sameConfig && !force && !ResizeRequired && !settling && Suboptimal;
-        const bool usePresentWait = ShouldPace(desired);
+        const bool usePresentWait = ShouldPace(desired) && !WantsReflex(desired.LatencyPacing);
         const auto desc = Describe(desired);
         Code status = Code::OutOfDate;
         bool replaced = false;
-        if (Active.Chain && !force && !ResizeRequired) {
+        const bool reflexChanged = WantsReflex(desired.LatencyPacing) != WantsReflex(Applied.LatencyPacing);
+        if (Active.Chain && !force && !ResizeRequired && !reflexChanged) {
 #ifdef RADRAY_ENABLE_D3D12
             if (auto* dx = std::get_if<D3D12ChainState>(&Active.Native)) status = dx->Update(desc);
 #endif
@@ -768,7 +908,7 @@ public:
         }
         if (status == Code::OutOfDate) {
             DrainRendering();
-            status = Replace(desc, usePresentWait, !force, SurfaceLost);
+            status = Replace(desc, usePresentWait, !force && !reflexChanged && !WantsReflex(desired.LatencyPacing), SurfaceLost);
             replaced = true;
         }
         if (status == Code::Ok) {
@@ -851,9 +991,10 @@ void SurfacePresenter::State::LogConfiguration() const noexcept {
         const auto& chain = *dx->Native;
         const auto& desc = chain.Desc;
         const bool waitable = chain.FrameLatencyEvent != nullptr;
-        RADRAY_INFO_LOG("SurfacePresenter: backend=D3D12 pacing={} vsync={} syncInterval={} allowTearing={} wait={} queueLimit={} requestedBuffers={} buffers={}",
-                        EnumName(Applied.LatencyPacing), desc.Vsync, desc.Vsync ? 1 : 0,
-                        !desc.Vsync && Applied.AllowTearing && desc.D3D12->AllowTearing, waitable ? "dxgi-waitable" : "off",
+        RADRAY_INFO_LOG("SurfacePresenter: backend=D3D12 requested={} pacing={} vsync={} syncInterval={} allowTearing={} wait={} queueLimit={} requestedBuffers={} buffers={}",
+                        EnumName(RequestedPolicy), EnumName(Applied.LatencyPacing), desc.Vsync, desc.Vsync ? 1 : 0,
+                        !desc.Vsync && Applied.AllowTearing && desc.D3D12->AllowTearing, WantsReflex(Applied.LatencyPacing) ? "nvapi-reflex" : waitable ? "dxgi-waitable"
+                                                                                                                                                        : "off",
                         waitable ? desc.D3D12->MaxFrameLatency : 0, Applied.BackBufferCount, chain.GetBackBufferCount());
     }
 #endif
@@ -865,8 +1006,8 @@ void SurfacePresenter::State::LogConfiguration() const noexcept {
         if (vk->UsePresentWait)
             wait = chain.Config.Wait2 ? "vulkan-present-wait2" : chain.Device->PresentWait ? "vulkan-present-wait"
                                                                                            : "unavailable";
-        RADRAY_INFO_LOG("SurfacePresenter: backend=Vulkan pacing={} vsync={} mode={} wait={} queueLimit={} requestedBuffers={} buffers={}",
-                        EnumName(Applied.LatencyPacing), chain.Desc.Vsync, EnumName(chain.Mode), wait,
+        RADRAY_INFO_LOG("SurfacePresenter: backend=Vulkan requested={} pacing={} vsync={} mode={} wait={} queueLimit={} requestedBuffers={} buffers={}",
+                        EnumName(RequestedPolicy), EnumName(Applied.LatencyPacing), chain.Desc.Vsync, EnumName(chain.Mode), chain.Config.LowLatency ? "vk-nv-low-latency2" : wait,
                         vk->UsePresentWait && canWait ? Applied.MaxFrameLatency : 0, Applied.BackBufferCount, chain.GetBackBufferCount());
     }
 #endif
@@ -1036,8 +1177,8 @@ gpu::SwapChainPresentResult SurfacePresenter::State::Present() noexcept {
 #ifdef RADRAY_ENABLE_VULKAN
     if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) {
         const auto previous = vk->LastId;
-        const auto result = vk->Present(ImageIndex);
-        if (previous != vk->LastId && (result.Status == Code::Ok || result.Status == Code::Suboptimal)) {
+        const auto result = vk->Present(ImageIndex, LatencyFrameId);
+        if (vk->UsePresentWait && previous != vk->LastId && (result.Status == Code::Ok || result.Status == Code::Suboptimal)) {
             std::lock_guard lock(Pacing->Mutex);
             Pacing->SuccessfulIds.PushBack(vk->LastId);
         }
@@ -1144,7 +1285,11 @@ SurfacePacingStatus SurfacePresenter::WaitForPacing(const SurfaceFrameRequest& r
         if (!state.SurfaceLost) status = dx->CheckDrawable(*state.Active.Chain);
     }
 #endif
-    if (status == Code::Ok && ShouldPace(request)) status = state.Pacing->Wait(request.MaxFrameLatency, deadline);
+    if (status == Code::Ok && ShouldPace(request)) {
+        SurfacePacingRequest pacing{request.MaxFrameLatency, request.WaitTimeoutMs, request.Vsync, request.AllowTearing, request.LatencyPacing, request.MinimumIntervalUs, request.LatencyFrameId};
+        bool slept{};
+        status = state.Pacing->Wait(WantsReflex(request.LatencyPacing) ? 1 : request.MaxFrameLatency, deadline, &pacing, &slept);
+    }
     if (status == Code::Suboptimal) {
         state.FrameSuboptimal = true;
         state.Observe(status);
@@ -1181,9 +1326,9 @@ SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& r
             if (state.StableFrames < std::numeric_limits<uint32_t>::max()) ++state.StableFrames;
         }
         if (status == Code::Ok) status = state.Configure(request, request.ForceRecreate || state.MustReplace);
-        if (status == Code::Ok && ShouldPace(request)) {
+        if (status == Code::Ok && ShouldPace(state.Applied) && !WantsReflex(state.Applied.LatencyPacing)) {
             RADRAY_PROFILE_SCOPE_N("RadRay.SurfacePresenter.WaitForPacing");
-            status = state.Pacing->Wait(request.MaxFrameLatency, ensureDeadline());
+            status = state.Pacing->Wait(state.Applied.MaxFrameLatency, ensureDeadline());
         }
         if (status == Code::Suboptimal) {
             state.FrameSuboptimal = true;

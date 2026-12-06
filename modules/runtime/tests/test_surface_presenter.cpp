@@ -74,6 +74,9 @@ struct TestSurface {
     uint32_t Creates{}, ChainsDestroyed{}, Releases{}, Presents{}, FenceWaits{}, PacingWaits{};
     uint32_t FencesCreated{}, FencesDestroyed{}, NotReadyFences{};
     uint64_t LastPresentId{};
+    bool Reflex{}, RejectReflexMode{};
+    uint32_t Sleeps{};
+    gpu::LatencySleepMode SleepMode{};
     uint64_t PacingTimeoutNs{}, AcquireTimeoutNs{};
     bool ReleaseSupported{true}, NeedsProof{}, FailAcquireOnce{}, UsedOldChain{};
     vector<VkSemaphore> Acquires;
@@ -165,11 +168,14 @@ public:
     gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
         ++Probe.Creates;
         Probe.UsedOldChain = requested.Vulkan && requested.Vulkan->OldSwapChain;
+        const bool reflex = requested.Vulkan && requested.Vulkan->EnableLowLatency;
+        if (reflex && Probe.RejectReflexMode) return {.Status = gpu::SwapChainResultCode::Unsupported};
         auto desc = requested;
         desc.PresentQueue = &Queue;
         Native.PresentWait = true;
         Native.SwapChainMaintenance = !Probe.NeedsProof;
         auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
+        chain->Config.LowLatency = reflex;
         chain->Chain = reinterpret_cast<VkSwapchainKHR>(new TestChainImages{desc.BackBufferCount});
         const auto status = chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         EXPECT_EQ(status, VK_SUCCESS);
@@ -201,12 +207,37 @@ public:
     uint64_t Value{};
 };
 
+class TestLatency final : public gpu::LowLatencyExtension {
+public:
+    explicit TestLatency(TestSurface& surface) noexcept;
+    bool SetSleepMode(gpu::SwapChain*, const gpu::LatencySleepMode& mode) noexcept override;
+    gpu::SwapChainResultCode Sleep(gpu::SwapChain*, std::optional<uint64_t>) noexcept override;
+    void SetMarker(gpu::SwapChain*, uint64_t, gpu::LatencyMarker) noexcept override;
+    size_t GetTimings(gpu::SwapChain*, std::span<gpu::LatencyTimingSample>) noexcept override;
+
+private:
+    TestSurface& _surface;
+};
+
+TestLatency::TestLatency(TestSurface& surface) noexcept : _surface(surface) {}
+bool TestLatency::SetSleepMode(gpu::SwapChain*, const gpu::LatencySleepMode& mode) noexcept {
+    _surface.SleepMode = mode;
+    return true;
+}
+gpu::SwapChainResultCode TestLatency::Sleep(gpu::SwapChain*, std::optional<uint64_t>) noexcept {
+    ++_surface.Sleeps;
+    return gpu::SwapChainResultCode::Ok;
+}
+void TestLatency::SetMarker(gpu::SwapChain*, uint64_t, gpu::LatencyMarker) noexcept {}
+size_t TestLatency::GetTimings(gpu::SwapChain*, std::span<gpu::LatencyTimingSample>) noexcept { return 0; }
+
 class SurfaceDevice final : public test::FakeDevice {
 public:
-    explicit SurfaceDevice(TestSurface& surface) : _extension(surface) {}
+    explicit SurfaceDevice(TestSurface& surface) : _extension(surface), _latency(surface) {}
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<TestFence>(); }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+        if (_extension.Probe.Reflex && name == gpu::LowLatencyExtension::ExtensionName()) return &_latency;
         if (!IsDeviceLost() && name == gpu::SwapChainExtension::ExtensionName()) return &_extension;
         return nullptr;
     }
@@ -226,6 +257,7 @@ public:
 
 private:
     TestExtension _extension;
+    TestLatency _latency;
 };
 
 class SurfacePresenterTest : public testing::Test {
@@ -679,6 +711,54 @@ TEST_F(SurfacePresenterTest, SharedPacerSurvivesReplacementAndShutdown) {
     presenter->Shutdown();
     closing.join();
     EXPECT_EQ(pacer.Wait({}), SurfacePacingStatus::Skipped);
+}
+
+TEST_F(SurfacePresenterTest, ReflexUsesFrameIdAndUpdatesModeWithoutReplacingChain) {
+    _first.Reflex = true;
+    _request.LatencyPacing = SurfaceLatencyPacing::Reflex;
+    _request.LatencyFrameId = 73;
+    auto presenter = Attach();
+    const auto pacer = presenter->GetPacer();
+    for (int i = 0; i < 2; ++i) {
+        _frame = presenter->AcquireFrame(_request).Frame;
+        ASSERT_TRUE(_frame.HasImage());
+        ASSERT_TRUE(pacer.IsLowLatencyActive());
+        ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+        EXPECT_EQ(_first.LastPresentId, _request.LatencyFrameId);
+        EXPECT_EQ(_first.Creates, 1u);
+        ++_request.LatencyFrameId;
+        _request.LatencyPacing = SurfaceLatencyPacing::ReflexBoost;
+        _request.MinimumIntervalUs = 8334;
+        bool slept{};
+        EXPECT_EQ(pacer.Wait({.LatencyPacing = _request.LatencyPacing, .MinimumIntervalUs = 8334, .LatencyFrameId = _request.LatencyFrameId}, slept), SurfacePacingStatus::Ready);
+        EXPECT_TRUE(slept);
+        EXPECT_TRUE(_first.SleepMode.Boost);
+        EXPECT_EQ(_first.SleepMode.MinimumIntervalUs, 8334u);
+    }
+    _request.LatencyPacing = SurfaceLatencyPacing::Disabled;
+    _frame = presenter->AcquireFrame(_request).Frame;
+    EXPECT_TRUE(_frame.HasImage());
+    EXPECT_FALSE(pacer.IsLowLatencyActive());
+    EXPECT_FALSE(_first.SleepMode.Enabled);
+    EXPECT_EQ(_first.Creates, 2u);
+}
+
+TEST_F(SurfacePresenterTest, UnsupportedReflexModeFallsBackToOneFrame) {
+    _first.Reflex = true;
+    _first.RejectReflexMode = true;
+    _request.LatencyPacing = SurfaceLatencyPacing::ReflexBoost;
+    _request.Vsync = false;
+    auto presenter = Attach();
+    for (int i = 0; i < 3; ++i) {
+        _frame = presenter->AcquireFrame(_request).Frame;
+        ASSERT_TRUE(_frame.HasImage());
+        ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    }
+    EXPECT_FALSE(presenter->GetPacer().IsLowLatencyActive());
+    EXPECT_EQ(_first.Creates, 2u);
+    EXPECT_EQ(_first.PacingWaits, 2u);
 }
 
 TEST_F(SurfacePresenterTest, LatencyPacingModeControlsVulkanPresentWait) {

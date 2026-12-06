@@ -31,6 +31,7 @@ using DeviceFuncTable = VolkDeviceTable;
 class DeviceVulkan;
 class ExternalResourceVulkan;
 class SwapChainExtensionVulkan;
+class LowLatencyVulkan;
 class QueueVulkan;
 class CommandBufferVulkan;
 class LegacyFenceVulkan;
@@ -417,6 +418,7 @@ public:
     bool ExternalSemaphore{false};
     bool HasSwapChain{false};
     bool SwapChainMaintenance{false};
+    bool LowLatency{}, PresentId{}, PresentId2{};
     bool PresentWait{false};
     bool PresentWait2{false};
     bool HdrMetadata{false};
@@ -426,6 +428,7 @@ public:
 private:
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceVulkan> _externalResourceExtension;
+    unique_ptr<LowLatencyVulkan> _lowLatency;
     unique_ptr<SwapChainExtensionVulkan> _swapChainExtension;
 };
 

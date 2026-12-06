@@ -1,4 +1,5 @@
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include "low_latency_vulkan.h"
 
 #include <radray/platform.h>
 #include <radray/utility.h>
@@ -1150,6 +1151,10 @@ Nullable<DeviceExtension*> DeviceVulkan::QueryExtension(std::string_view name) n
         return _externalResourceExtension.get();
     }
 #endif
+    if (name == LowLatencyExtension::ExtensionName() && LowLatency) {
+        if (!_lowLatency) _lowLatency = make_unique<LowLatencyVulkan>(this);
+        return _lowLatency.get();
+    }
     if (name == SwapChainExtension::ExtensionName() && HasSwapChain) {
         if (!_swapChainExtension) _swapChainExtension = make_unique<SwapChainExtensionVulkan>(this);
         return _swapChainExtension.get();
@@ -2264,6 +2269,7 @@ void DeviceVulkan::SetObjectName(std::string_view name, VkObjectType type, void*
 
 void DeviceVulkan::DestroyImpl() noexcept {
     if (Device) EnsureLostDeviceDrained();
+    _lowLatency.reset();
     _swapChainExtension.reset();
     _externalResourceExtension.reset();
     RenderPassCache.reset();
@@ -2753,6 +2759,10 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         deviceR->Ftb.vkReleaseSwapchainImagesEXT = deviceR->Ftb.vkReleaseSwapchainImagesKHR;
     deviceR->HasSwapChain = needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     deviceR->SwapChainMaintenance = presentation.Maintenance.swapchainMaintenance1 == VK_TRUE;
+    deviceR->LowLatency = needExts.contains(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && selection.Enabled.Vulkan12.timelineSemaphore &&
+                          deviceR->Ftb.vkSetLatencySleepModeNV && deviceR->Ftb.vkLatencySleepNV && deviceR->Ftb.vkSetLatencyMarkerNV && deviceR->Ftb.vkGetLatencyTimingsNV;
+    deviceR->PresentId = presentation.Id.presentId;
+    deviceR->PresentId2 = presentation.Id2.presentId2;
     deviceR->PresentWait = presentation.Wait.presentWait && presentation.Id.presentId;
     deviceR->PresentWait2 = presentation.Wait2.presentWait2 && presentation.Id2.presentId2;
     deviceR->HdrMetadata = needExts.contains(VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -3075,6 +3085,8 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.pNext = useTimelineSubmit ? &timelineInfo : nullptr;
+    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, desc.LatencyFrameId.value_or(0)};
+    if (latency.presentID && Device->LowLatency) submitInfo.pNext = &latency;
     submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
     submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();
     submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();

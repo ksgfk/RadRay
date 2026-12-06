@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/low_latency.h>
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
 #include <radray/runtime/rdg.h>
@@ -31,7 +32,9 @@ enum class SurfacePacingStatus {
 enum class SurfaceLatencyPacing {
     Auto,
     Enabled,
-    Disabled
+    Disabled,
+    Reflex,
+    ReflexBoost
 };
 
 enum class SurfacePresentStatus {
@@ -46,6 +49,8 @@ struct SurfacePacingRequest {
     bool Vsync{true};
     bool AllowTearing{};
     SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
+    uint32_t MinimumIntervalUs{};
+    uint64_t LatencyFrameId{};
 };
 
 class SurfacePacer final {
@@ -58,6 +63,10 @@ public:
     SurfacePacer& operator=(SurfacePacer&&) noexcept;
     explicit operator bool() const noexcept;
     SurfacePacingStatus Wait(const SurfacePacingRequest& request) const noexcept;
+    SurfacePacingStatus Wait(const SurfacePacingRequest& request, bool& reflexSlept) const noexcept;
+    bool IsLowLatencyActive() const noexcept;
+    void SetMarker(uint64_t frameId, gpu::LatencyMarker marker) const noexcept;
+    std::optional<gpu::LatencyTimingSample> QueryTiming(uint64_t frameId) const noexcept;
 
 private:
     friend class SurfacePresenter;
@@ -80,6 +89,8 @@ struct SurfaceFrameRequest {
     bool AllowTearing{};
     bool ForceRecreate{};
     SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
+    uint32_t MinimumIntervalUs{};
+    uint64_t LatencyFrameId{};
     std::optional<gpu::HdrMetadataDescriptor> HdrMetadata{};
 };
 

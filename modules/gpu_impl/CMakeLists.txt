@@ -13,6 +13,11 @@ if (RADRAY_ENABLE_D3D12)
     list(APPEND RADRAY_GPU_IMPL_SRC ${_D3D12_SRC})
 endif()
 
+if (RADRAY_ENABLE_NVAPI)
+    list(APPEND RADRAY_GPU_IMPL_SRC src/nvapi/nvapi_loader.cpp)
+    set_source_files_properties(src/nvapi/nvapi_loader.cpp src/d3d12/low_latency_d3d12.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
+
 add_library(radraygpu_impl STATIC ${RADRAY_GPU_IMPL_SRC} ${RADRAY_GPU_IMPL_INC})
 add_library(RadRay::gpu_impl ALIAS radraygpu_impl)
 set_target_properties(radraygpu_impl PROPERTIES EXPORT_NAME gpu_impl)
@@ -28,6 +33,7 @@ target_link_libraries(radraygpu_impl PUBLIC
     $<$<BOOL:${RADRAY_ENABLE_D3D12}>:Microsoft::DirectX-Guids>
     $<$<BOOL:${RADRAY_ENABLE_D3D12}>:GPUOpen::D3D12MemoryAllocator>)
 target_link_libraries(radraygpu_impl PRIVATE
+    $<$<BOOL:${RADRAY_ENABLE_NVAPI}>:nvapi::nvapi>
     xxHash::xxhash
     $<$<PLATFORM_ID:Windows>:dxgi;user32>)
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND RADRAY_ENABLE_VULKAN)
@@ -41,6 +47,7 @@ endif()
 target_compile_definitions(radraygpu_impl PUBLIC
     $<$<BOOL:${RADRAY_ENABLE_VULKAN}>:RADRAY_ENABLE_VULKAN>
     $<$<BOOL:${RADRAY_ENABLE_D3D12}>:RADRAY_ENABLE_D3D12>)
+target_compile_definitions(radraygpu_impl PRIVATE $<$<BOOL:${RADRAY_ENABLE_NVAPI}>:RADRAY_ENABLE_NVAPI>)
 radray_default_compile_flags(radraygpu_impl)
 radray_optimize_flags_library(radraygpu_impl)
 radray_set_build_path(radraygpu_impl)

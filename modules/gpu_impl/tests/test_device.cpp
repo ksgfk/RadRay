@@ -11,6 +11,7 @@
 #include <thread>
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/low_latency.h>
 
 #if defined(RADRAY_ENABLE_D3D12)
 #include <algorithm>
@@ -236,6 +237,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
         struct Extensions {
             Nullable<ExternalResourceExtension*> External;
             Nullable<SwapChainExtension*> SwapChain;
+            Nullable<LowLatencyExtension*> Latency;
         };
         array<Extensions, 4> results{};
         array<std::jthread, 4> workers;
@@ -245,6 +247,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
                 start.arrive_and_wait();
                 results[i].External = device->GetExtension<ExternalResourceExtension>();
                 start.arrive_and_wait();
+                results[i].Latency = device->GetExtension<LowLatencyExtension>();
                 results[i].SwapChain = device->GetExtension<SwapChainExtension>();
             }};
         }
@@ -255,6 +258,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
         EXPECT_TRUE(external);
 #endif
         for (const auto& result : results) {
+            EXPECT_EQ(result.Latency.Get(), device->QueryExtension(LowLatencyExtension::ExtensionName()).Get());
             EXPECT_EQ(result.External.Get(), external.Get());
             EXPECT_EQ(result.SwapChain.Get(), swapChain.Get());
         }
@@ -269,7 +273,7 @@ TEST_P(DeviceTest, DifferentDevicesOwnDistinctExtensions) {
         if (!first) return;
         auto second = OpenDevice(GetParam(), 1, validation);
         if (!second) return;
-        for (const auto name : {ExternalResourceExtension::ExtensionName(), SwapChainExtension::ExtensionName()}) {
+        for (const auto name : {ExternalResourceExtension::ExtensionName(), SwapChainExtension::ExtensionName(), LowLatencyExtension::ExtensionName()}) {
             const auto firstExtension = first->QueryExtension(name);
             const auto secondExtension = second->QueryExtension(name);
             ASSERT_EQ(firstExtension.HasValue(), secondExtension.HasValue());
@@ -284,7 +288,8 @@ TEST_P(DeviceTest, BorrowedExtensionsDoNotPreventDeviceDestruction) {
     auto& device = GetDevice();
     const auto external = device.GetExtension<ExternalResourceExtension>();
     const auto presentation = device.GetExtension<SwapChainExtension>();
-    if (!external && !presentation) GTEST_SKIP() << "No device extensions available";
+    const auto latency = device.GetExtension<LowLatencyExtension>();
+    if (!external && !presentation && !latency) GTEST_SKIP() << "No device extensions available";
     device.Destroy();
     EXPECT_FALSE(device.IsValid());
 }

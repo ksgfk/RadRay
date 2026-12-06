@@ -7,6 +7,10 @@
 
 #include <radray/logger.h>
 #include "external_resource_d3d12.h"
+#include <radray/gpu/low_latency.h>
+#ifdef RADRAY_ENABLE_NVAPI
+#include "low_latency_d3d12.h"
+#endif
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
 #include <radray/profiler.h>
 #include "d3d12_diagnostics.h"
@@ -692,6 +696,8 @@ void DeviceD3D12::DestroyImpl() noexcept {
         DxgiFactory = nullptr;
     }
     Diagnostics.reset();
+    // The D3D device can own driver callbacks installed by NVAPI.
+    _lowLatency.reset();
 }
 
 // == CreateDevice ==
@@ -1092,6 +1098,15 @@ Nullable<DeviceExtension*> DeviceD3D12::QueryExtension(std::string_view name) no
     if (name == ExternalResourceExtension::ExtensionName()) {
         if (!_externalResourceExtension) _externalResourceExtension = make_unique<ExternalResourceD3D12>(this);
         return _externalResourceExtension.get();
+    }
+#endif
+#ifdef RADRAY_ENABLE_NVAPI
+    if (name == LowLatencyExtension::ExtensionName() && Capabilities.Detail.VendorId == 0x10de) {
+        if (!_latencyProbed) {
+            _latencyProbed = true;
+            _lowLatency = CreateLowLatencyD3D12(this).Release();
+        }
+        return _lowLatency.get();
     }
 #endif
     if (name == SwapChainExtension::ExtensionName()) {
@@ -2121,7 +2136,7 @@ struct LibraryHeader {
     uint64_t Magic{0x3142494c525244ull}, Adapter, Driver, Size, Checksum;
 };
 static_assert(sizeof(LibraryHeader) == 5 * sizeof(uint64_t));
-}
+}  // namespace
 
 PipelineCacheD3D12::PipelineCacheD3D12(uint64_t adapter, uint64_t driver) noexcept : Adapter(adapter), Driver(driver) {}
 bool PipelineCacheD3D12::IsValid() const noexcept { return Live; }

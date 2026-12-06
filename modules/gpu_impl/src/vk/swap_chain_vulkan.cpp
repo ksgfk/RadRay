@@ -118,31 +118,40 @@ void PresentationFeaturesVulkan::Enable(VkPhysicalDevice physical, std::span<VkE
     const bool extMaintenance = caps2 && instanceHas(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
                                 IsValidateExtensions(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, available);
     if (khrMaintenance || extMaintenance) AddToHeadVulkanStruct(query, Maintenance);
-    if (IsValidateExtensions(VK_KHR_PRESENT_ID_EXTENSION_NAME, available) && IsValidateExtensions(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, available)) {
+    if (IsValidateExtensions(VK_KHR_PRESENT_ID_EXTENSION_NAME, available)) {
         AddToHeadVulkanStruct(query, Id);
-        AddToHeadVulkanStruct(query, Wait);
+        if (IsValidateExtensions(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, available)) AddToHeadVulkanStruct(query, Wait);
     }
-    if (caps2 && IsValidateExtensions(VK_KHR_PRESENT_ID_2_EXTENSION_NAME, available) && IsValidateExtensions(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME, available)) {
+    if (caps2 && IsValidateExtensions(VK_KHR_PRESENT_ID_2_EXTENSION_NAME, available)) {
         AddToHeadVulkanStruct(query, Id2);
-        AddToHeadVulkanStruct(query, Wait2);
+        if (IsValidateExtensions(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME, available)) AddToHeadVulkanStruct(query, Wait2);
     }
     vkGetPhysicalDeviceFeatures2(physical, &query);
     if (Maintenance.swapchainMaintenance1) {
         extensions.emplace(khrMaintenance ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
         AddToHeadVulkanStruct(enabled, Maintenance);
     }
-    if (Id.presentId && Wait.presentWait) {
+    if (Id.presentId) {
         extensions.emplace(VK_KHR_PRESENT_ID_EXTENSION_NAME);
-        extensions.emplace(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
         AddToHeadVulkanStruct(enabled, Id);
-        AddToHeadVulkanStruct(enabled, Wait);
+        if (Wait.presentWait) {
+            extensions.emplace(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+            AddToHeadVulkanStruct(enabled, Wait);
+        }
     }
-    if (Id2.presentId2 && Wait2.presentWait2) {
+    if (Id2.presentId2) {
         extensions.emplace(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
-        extensions.emplace(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
         AddToHeadVulkanStruct(enabled, Id2);
-        AddToHeadVulkanStruct(enabled, Wait2);
+        if (Wait2.presentWait2) {
+            extensions.emplace(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+            AddToHeadVulkanStruct(enabled, Wait2);
+        }
     }
+    const auto lowLatency = std::ranges::find_if(available, [](const auto& ext) {
+        return std::string_view{ext.extensionName} == VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+    });
+    if (caps2 && lowLatency != available.end() && (Id.presentId || (Id2.presentId2 && lowLatency->specVersion >= 3)))
+        extensions.emplace(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (IsValidateExtensions(VK_EXT_HDR_METADATA_EXTENSION_NAME, available)) extensions.emplace(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 }
 
@@ -243,7 +252,18 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
     caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
     const bool canQuery2 = std::ranges::find(Device->Instance->Exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) != Device->Instance->Exts.end();
     const bool queryScaling = canQuery2 && Device->SwapChainMaintenance;
-    const bool queryWait2 = canQuery2 && Device->PresentWait2;
+    const bool queryId2 = canQuery2 && Device->PresentId2;
+    config.LowLatency = desc.Vulkan && desc.Vulkan->EnableLowLatency;
+    if (config.LowLatency && (!canQuery2 || !Device->LowLatency)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkLatencySurfaceCapabilitiesNV latencyModes{VK_STRUCTURE_TYPE_LATENCY_SURFACE_CAPABILITIES_NV, nullptr, 0, nullptr};
+    // All optimized modes are also supported modes, so one query suffices.
+    vector<VkPresentModeKHR> optimized;
+    if (config.LowLatency) {
+        optimized.resize(modes.size());
+        latencyModes.presentModeCount = static_cast<uint32_t>(optimized.size());
+        latencyModes.pPresentModes = optimized.data();
+        AddToHeadVulkanStruct(caps, latencyModes);
+    }
     VkSurfacePresentScalingCapabilitiesEXT scaling{};
     scaling.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT;
     VkSurfaceCapabilitiesPresentWait2KHR wait{};
@@ -252,7 +272,7 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
     id.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
     VkSurfacePresentModeCompatibilityEXT compatibility{};
     compatibility.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT;
-    if (queryScaling || queryWait2) {
+    if (queryScaling || queryId2 || config.LowLatency) {
         VkPhysicalDeviceSurfaceInfo2KHR surfaceInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, nullptr, surface};
         VkSurfacePresentModeEXT mode{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT, nullptr, presentMode};
         if (queryScaling) {
@@ -260,9 +280,9 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
             AddToHeadVulkanStruct(caps, scaling);
             if (compatible) AddToHeadVulkanStruct(caps, compatibility);
         }
-        if (queryWait2) {
+        if (queryId2) {
             AddToHeadVulkanStruct(caps, id);
-            AddToHeadVulkanStruct(caps, wait);
+            if (Device->PresentWait2) AddToHeadVulkanStruct(caps, wait);
         }
         vr = vkGetPhysicalDeviceSurfaceCapabilities2KHR(physical, &surfaceInfo, &caps);
         if (vr == VK_SUCCESS && compatible && compatibility.presentModeCount) {
@@ -278,7 +298,13 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
     }
     if (vr != VK_SUCCESS) return vr;
     const auto& limits = caps.surfaceCapabilities;
-    config.Wait2 = queryWait2 && id.presentId2Supported && wait.presentWait2Supported;
+    config.Id2 = queryId2 && id.presentId2Supported;
+    config.Wait2 = config.Id2 && Device->PresentWait2 && wait.presentWait2Supported;
+    if (config.LowLatency) {
+        optimized.resize(latencyModes.presentModeCount);
+        if ((!Device->PresentId && !config.Id2) || std::ranges::find(optimized, presentMode) == optimized.end())
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (!(limits.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     counts.Min = ResolveSwapChainImageCount(desc.BackBufferCount, limits);
     counts.Max = limits.maxImageCount ? limits.maxImageCount : std::numeric_limits<uint32_t>::max();
@@ -354,13 +380,22 @@ VkResult SwapChainVulkan::Initialize() noexcept {
     info.preTransform = Config.Transform;
     info.compositeAlpha = Config.Alpha;
     info.clipped = (Config.Usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? VK_FALSE : VK_TRUE;
-    if (Config.Wait2) info.flags = VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    if (Config.Id2) info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+    if (Config.Wait2) info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    VkSwapchainLatencyCreateInfoNV latency{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, nullptr, VK_TRUE};
     VkSwapchainPresentScalingCreateInfoEXT scaling{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT, nullptr,
                                                    Config.Scaling, Config.GravityX, Config.GravityY};
     if (Config.Scaling) info.pNext = &scaling;
     VkSwapchainPresentModesCreateInfoEXT modes{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT, info.pNext,
                                                static_cast<uint32_t>(Modes.size()), Modes.data()};
     if (Modes.size() > 1) info.pNext = &modes;
+    if (Config.LowLatency) {
+        auto semaphore = Device->CreateTimelineSemaphore(0);
+        if (!semaphore) return VK_ERROR_INITIALIZATION_FAILED;
+        SleepSemaphore = semaphore.Release();
+        latency.pNext = info.pNext;
+        info.pNext = &latency;
+    }
     if (auto* old = static_cast<SwapChainVulkan*>(Desc.Vulkan->OldSwapChain.Get())) {
         // The create call retires oldSwapchain even if allocation of its replacement fails.
         old->Retire();
@@ -497,9 +532,9 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
     present.pImageIndices = &*_acquired;
     VkPresentIdKHR id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
     VkPresentId2KHR id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
-    if (presentId && !Config.Wait2 && !Device->PresentWait) return {.Status = SwapChainResultCode::Unsupported};
+    if (presentId && !Config.Id2 && !Device->PresentId && !Device->PresentWait && !Config.Wait2) return {.Status = SwapChainResultCode::Unsupported};
     if (presentId)
-        present.pNext = Config.Wait2 ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
+        present.pNext = (Config.Wait2 || (!Device->PresentWait && Config.Id2)) ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
     VkSwapchainPresentModeInfoEXT mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, present.pNext, 1, &Mode};
     if (Modes.size() > 1) present.pNext = &mode;
     VkSwapchainPresentFenceInfoEXT proof{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, present.pNext, 1, &fence};
@@ -521,6 +556,12 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
 void SwapChainVulkan::Destroy() noexcept {
     _acquired.reset();
     _images.clear();
+    if (SleepSemaphore && SleepValue && !Device->IsDeviceLost()) {
+        // A bounded host wait can return before the driver's last signal.
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &SleepSemaphore->Semaphore, &SleepValue};
+        Device->MarkDeviceLost(Device->Ftb.vkWaitSemaphores(Device->Device, &wait, std::numeric_limits<uint64_t>::max()), "Retire latency semaphore");
+    }
+    SleepSemaphore.reset();
     if (Chain) Device->DestroyNative(std::exchange(Chain, VK_NULL_HANDLE), Device->Ftb.vkDestroySwapchainKHR);
     _surface.reset();
 }

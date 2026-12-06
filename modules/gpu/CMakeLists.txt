@@ -1,5 +1,6 @@
 add_library(radraygpu STATIC
     src/types.cpp
+    src/low_latency.cpp
     src/swap_chain.cpp
     src/external_resource.cpp)
 add_library(RadRay::gpu ALIAS radraygpu)

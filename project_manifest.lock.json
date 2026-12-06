@@ -1,0 +1,247 @@
+{
+  "generated_at_utc": "2026-12-06T09:04:11Z",
+  "manager": "radray-fetch",
+  "schema_version": 1,
+  "third_parties": [
+    {
+      "commit": "208219daff58f2a7438f6931cc2ddc358acf33ef",
+      "git": "https://github.com/fmtlib/fmt",
+      "name": "fmt",
+      "ref": {
+        "kind": "tag",
+        "value": "12.2.1"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "8b69251a96d755dc9364fdf31c0f4056efdad365",
+      "git": "https://github.com/neargye/magic_enum",
+      "name": "magic_enum",
+      "ref": {
+        "kind": "tag",
+        "value": "v0.10.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "79524ddd08a4ec981b7fea76afd08ee05f83755d",
+      "git": "https://github.com/gabime/spdlog",
+      "name": "spdlog",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.17.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "bc3b39870ecb690a623a3f49149a358b95c5781d",
+      "git": "https://gitlab.com/libeigen/eigen",
+      "name": "eigen",
+      "ref": {
+        "kind": "tag",
+        "value": "5.0.1"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "c87183a77d67f7d37e3d2d1b7eaac5e7c695e4f0",
+      "git": "https://github.com/cyan4973/xxhash",
+      "name": "xxHash",
+      "ref": {
+        "kind": "tag",
+        "value": "v0.8.4"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "6447536015f3d600f3d65323b10976103b337ca7",
+      "git": "https://github.com/ibireme/yyjson",
+      "name": "yyjson",
+      "ref": {
+        "kind": "tag",
+        "value": "0.13.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "b588b791b9cf7eb17ff0a74d8aebd4a61166c2e1",
+      "git": "https://github.com/palacaze/sigslot",
+      "name": "sigslot",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.2.3"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "fc5937a544db908edbde37c9aa67b8d308e6a788",
+      "git": "https://github.com/nvidia/stdexec",
+      "name": "stdexec",
+      "ref": {
+        "kind": "tag",
+        "value": "v0.11.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "1c842769cd1ef35f044f659804806505b58f0b48",
+      "git": "https://github.com/microsoft/mimalloc",
+      "name": "mimalloc",
+      "ref": {
+        "kind": "tag",
+        "value": "v3.7.1"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "c8033ce9d039e7f9d134877c363397b3cfe20816",
+      "git": "https://github.com/zeux/pugixml",
+      "name": "pugixml",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.16"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "99623ef7097352da7993ba614161fd6a311e046e",
+      "git": "https://github.com/madler/zlib",
+      "name": "zlib",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.4"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "git": "https://github.com/pnggroup/libpng",
+      "name": "libpng",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.6.59"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "bf8b31c1dcec2eac7583b86b3a4695d8efc5a7de",
+      "git": "https://github.com/libjpeg-turbo/ijg",
+      "name": "libjpeg",
+      "ref": {
+        "kind": "tag",
+        "value": "jpeg-10"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "6802bb4733b63ed5efd3adb308a6c885ef180ea1",
+      "git": "https://github.com/khronosgroup/vulkan-headers",
+      "name": "Vulkan-Headers",
+      "ref": {
+        "kind": "tag",
+        "value": "vulkan-sdk-1.4.363.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "54fc0d7a72887cbfc5b030d26897b2b40ac53fb8",
+      "git": "https://github.com/zeux/volk",
+      "name": "volk",
+      "ref": {
+        "kind": "tag",
+        "value": "vulkan-sdk-1.4.363.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "0f1a757da579831283413295cc7f3b47eb521c77",
+      "git": "https://github.com/gpuopen-librariesandsdks/vulkanmemoryallocator",
+      "name": "VulkanMemoryAllocator",
+      "ref": {
+        "kind": "tag",
+        "value": "v3.5.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e",
+      "git": "https://github.com/nvidia/nvapi",
+      "name": "nvapi",
+      "ref": {
+        "kind": "commit",
+        "value": "51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "61c7718954ec73dbdd43c723240fe1a0452a3724",
+      "git": "https://github.com/microsoft/directx-headers",
+      "name": "DirectX-Headers",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.620.2"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "600949266be004553f74c9ef809384380a9d44cf",
+      "git": "https://github.com/gpuopen-librariesandsdks/d3d12memoryallocator",
+      "name": "D3D12MemoryAllocator",
+      "ref": {
+        "kind": "tag",
+        "value": "v3.3.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "37515cf56ba3349656049edbed89ffc6f6466f2d",
+      "git": "https://github.com/freetype/freetype",
+      "name": "freetype",
+      "ref": {
+        "kind": "tag",
+        "value": "VER-2-15-0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "144727fad6ded3055d388dadc4072c9c25ee1891",
+      "git": "https://github.com/ocornut/imgui",
+      "name": "imgui",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.93.1-docking"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "063de7e9578f82b369302001269680b4b1553359",
+      "git": "https://github.com/google/googletest",
+      "name": "googletest",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.18.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "a6b4a9f00b36c19af9997d68a1cf6e0b5b3d032c",
+      "git": "https://github.com/google/benchmark",
+      "name": "googlebenchmark",
+      "ref": {
+        "kind": "tag",
+        "value": "v1.10.0"
+      },
+      "type": "git"
+    },
+    {
+      "commit": "f2a4f2529e7e71844c9e434b877770a21ecf7587",
+      "git": "https://github.com/wolfpld/tracy",
+      "name": "tracy",
+      "ref": {
+        "kind": "tag",
+        "value": "v0.15.0"
+      },
+      "type": "git"
+    }
+  ]
+}

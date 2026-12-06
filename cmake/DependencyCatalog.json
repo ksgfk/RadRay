@@ -303,6 +303,18 @@
     "mode": "CONFIG"
   },
   {
+    "name": "nvapi",
+    "package": "nvapi",
+    "targets": ["nvapi::nvapi"],
+    "component": "gpu_impl",
+    "when": "RADRAY_ENABLE_NVAPI",
+    "requires": [],
+    "options": {},
+    "source": "nvapi",
+    "mode": "CONFIG",
+    "platforms": ["windows"]
+  },
+  {
     "name": "DirectX-Headers",
     "package": "directx-headers",
     "targets": [

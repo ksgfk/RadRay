@@ -2342,6 +2342,7 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
 
 RDGSubmitPlan::RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared, std::span<const RDGBackBufferImportDescriptor> imports)
     : _queueType(slot.GetQueue().GetQueueType()),
+      _latencyFrameId(prepared.LatencyFrameId),
       _commands(prepared.CmdBuffers.begin(), prepared.CmdBuffers.end(), &slot.GetMemoryResource()),
       _waits(prepared.WaitFences.begin(), prepared.WaitFences.end(), &slot.GetMemoryResource()),
       _signals(prepared.SignalFences.begin(), prepared.SignalFences.end(), &slot.GetMemoryResource()),
@@ -2358,8 +2359,12 @@ void RDGSubmitPlan::AddSignalFence(gpu::Fence* fence, uint64_t value) {
 
 std::span<const RDGBackBufferImportDescriptor> RDGSubmitPlan::GetBackBufferImports() const noexcept { return _imports; }
 
+void RDGSubmitPlan::SetLatencyFrameId(uint64_t frameId) noexcept {
+    _latencyFrameId = frameId ? std::optional{frameId} : std::nullopt;
+}
+
 gpu::CommandQueueSubmitDescriptor RDGSubmitPlan::Build() const noexcept {
-    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals, .VulkanWaitSemaphores = _acquire, .VulkanSignalSemaphores = _present};
+    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals, .VulkanWaitSemaphores = _acquire, .VulkanSignalSemaphores = _present, .LatencyFrameId = _latencyFrameId};
 }
 
 RDGSubmitPlan CompiledRDG::CreateSubmitPlan(std::span<gpu::CommandBuffer* const> cmdBuffers) const {

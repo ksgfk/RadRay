@@ -139,6 +139,7 @@ struct VulkanSwapChainDescriptor {
     SwapChainGravity GravityY{SwapChainGravity::Centered};
     Nullable<SwapChain*> OldSwapChain{nullptr};
     bool AllowTearing{};
+    bool EnableLowLatency{};
 };
 
 struct SwapChainDescriptor {

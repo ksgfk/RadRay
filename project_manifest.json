@@ -120,6 +120,12 @@
             "Tag": "v3.5.0"
         },
         {
+            "Name": "nvapi",
+            "Type": "git",
+            "Git": "https://github.com/NVIDIA/nvapi.git",
+            "Commit": "51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e"
+        },
+        {
             "Name": "DirectX-Headers",
             "Type": "git",
             "Git": "https://github.com/microsoft/DirectX-Headers.git",

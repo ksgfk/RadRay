@@ -27,6 +27,10 @@
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu_impl/sampler_cache.h>
 
+namespace radray::gpu {
+class LowLatencyExtension;
+}
+
 namespace radray::gpu::d3d12 {
 
 class DeviceD3D12;
@@ -432,6 +436,8 @@ public:
 private:
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceD3D12> _externalResourceExtension;
+    unique_ptr<LowLatencyExtension> _lowLatency;
+    bool _latencyProbed{};
     unique_ptr<SwapChainExtensionD3D12> _swapChainExtension;
 };
 

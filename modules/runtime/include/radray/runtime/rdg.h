@@ -498,6 +498,7 @@ public:
     RDGSubmitPlan(RDGSubmitPlan&&) noexcept = default;
     void AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages = gpu::PipelineStage::AllCommands);
     void AddSignalFence(gpu::Fence* fence, uint64_t value);
+    void SetLatencyFrameId(uint64_t frameId) noexcept;
     gpu::CommandQueueSubmitDescriptor Build() const noexcept;
     std::span<const RDGBackBufferImportDescriptor> GetBackBufferImports() const noexcept;
 
@@ -505,6 +506,7 @@ private:
     friend class CompiledRDG;
     RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared, std::span<const RDGBackBufferImportDescriptor> imports);
     gpu::QueueType _queueType;
+    std::optional<uint64_t> _latencyFrameId;
     std::pmr::vector<gpu::CommandBuffer*> _commands;
     std::pmr::vector<gpu::FenceWaitDescriptor> _waits;
     std::pmr::vector<gpu::FenceSignalDescriptor> _signals;

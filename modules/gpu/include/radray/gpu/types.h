@@ -850,6 +850,7 @@ struct CommandQueueSubmitDescriptor {
     std::span<const FenceSignalDescriptor> SignalFences{};
     std::span<const VulkanBinarySemaphoreWaitDescriptor> VulkanWaitSemaphores{};
     std::span<VulkanBinarySemaphore* const> VulkanSignalSemaphores{};
+    std::optional<uint64_t> LatencyFrameId{};
 };
 
 struct BufferRange {
