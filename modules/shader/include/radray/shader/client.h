@@ -13,11 +13,10 @@
 namespace radray::shader {
 
 struct ClientOptions {
+    // Worker program for out-of-process compilation on non-Windows platforms.
     std::filesystem::path WorkerExecutablePath{};
     std::filesystem::path CompilerLibraryPath{};
 };
-
-class WorkerProcess;
 
 class Client {
 public:
@@ -51,10 +50,13 @@ public:
     DiagnosticResult<CompileTargetLane> ImportSpirv(const SpirvImportRequest& request) const;
 
 private:
+    struct Backend;
+    void Initialize(const ClientOptions& options);
+
     DiagnosticResult<vector<byte>> Exchange(uint32_t op, std::span<const byte> request,
                                             std::span<const std::filesystem::path> includePaths) const;
     mutable std::mutex _mutex;
-    mutable unique_ptr<WorkerProcess> _worker;
+    mutable unique_ptr<Backend> _backend;
     std::optional<radray::Hash128> _toolchainIdentity;
 };
 

@@ -9,6 +9,10 @@
 #include <gtest/gtest.h>
 #include <radray/file.h>
 #include <radray/gpu/types.h>
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/platform/win32_headers.h>
+#endif
 #ifdef __linux__
 #include <csignal>
 #include <fstream>
@@ -60,7 +64,7 @@ DiscoveryResult Discover(const Client& client, std::string_view source, std::spa
         includePaths);
 }
 
-TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvInWorkerAndPreservesHostState) {
+TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvAndPreservesHostState) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
 #ifdef __linux__
     struct sigaction before[3]{};
@@ -181,6 +185,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
 #endif
 }
 
+#ifndef RADRAY_PLATFORM_WINDOWS
 TEST(RadRayShaderCompilerClient, WorkerDisconnectInvalidatesClient) {
     Client client{ClientOptions{.WorkerExecutablePath = GetExecutableDirectory() / RADRAY_DISCONNECT_WORKER}};
     ASSERT_TRUE(client.IsAvailable());
@@ -190,6 +195,7 @@ TEST(RadRayShaderCompilerClient, WorkerDisconnectInvalidatesClient) {
     EXPECT_FALSE(client.IsAvailable());
     EXPECT_FALSE(client.GetToolchainIdentity());
 }
+#endif
 
 // --- Loading ---
 
@@ -200,6 +206,9 @@ TEST(RadRayShaderCompilerClient, LoadsCanonicalCompilerLibrary) {
     const auto identity = client.GetToolchainIdentity();
     ASSERT_EQ(identity.has_value(), test::IsDxcRuntimeExpected());
     if (identity) {
+#ifdef RADRAY_PLATFORM_WINDOWS
+        EXPECT_NE(GetModuleHandleW(L"dxcompiler.dll"), nullptr);
+#endif
         EXPECT_EQ(identity->ToHex(), "19020a017261647261792d312e313000");
     }
 }

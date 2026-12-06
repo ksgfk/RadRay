@@ -2,7 +2,6 @@
 
 #include <filesystem>
 #include <span>
-#include <radray/platform.h>
 #include <radray/types.h>
 
 namespace radray::shader {
@@ -15,17 +14,9 @@ public:
     bool Exchange(uint32_t operation, std::span<const byte> request, vector<byte>& reply) noexcept;
 
 private:
-#ifdef RADRAY_PLATFORM_WINDOWS
-    WorkerProcess(void* process, void* job, void* input, void* output) noexcept;
-    void* _process;
-    void* _job;
-    void* _input;
-    void* _output;
-#else
     WorkerProcess(int pid, int input, int output) noexcept;
     int _pid;
     int _input;
     int _output;
-#endif
 };
 }  // namespace radray::shader

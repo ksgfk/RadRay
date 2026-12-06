@@ -22,7 +22,7 @@ cmake_dependent_option(RADRAY_BUILD_RUNTIME "Build the RadRay runtime environmen
 cmake_dependent_option(RADRAY_ENABLE_NVAPI "Enable NVIDIA NVAPI support" ON "WIN32" OFF)
 cmake_dependent_option(RADRAY_ENABLE_D3D12 "Enable Direct3D 12 backend" ON "RADRAY_BUILD_GPU_IMPL AND WIN32" OFF)
 cmake_dependent_option(RADRAY_ENABLE_VULKAN "Enable Vulkan backend" ON "RADRAY_BUILD_GPU_IMPL" OFF)
-cmake_dependent_option(RADRAY_BUILD_SHADER_WORKER "Build out-of-process shader compiler worker" ON "RADRAY_BUILD_SHADER" OFF)
+cmake_dependent_option(RADRAY_BUILD_SHADER_WORKER "Build the shader compiler worker on non-Windows platforms" ON "RADRAY_BUILD_SHADER AND NOT WIN32" OFF)
 cmake_dependent_option(RADRAY_BUILD_SHADER_TOOLS "Build shader compilation CLI" ${RadRay_IS_TOP_LEVEL} "RADRAY_BUILD_SHADER" OFF)
 cmake_dependent_option(RADRAY_BUILD_SHADER_REFLECTOR_TOOLS "Build shader reflection CLI" ${RadRay_IS_TOP_LEVEL} "RADRAY_BUILD_SHADER" OFF)
 
