@@ -77,7 +77,7 @@ struct GpuResources {
     void SyncPipelines(const VertexInput& input, std::span<const AssetReloadEvent> events,
                        Scene& scene, std::span<const MaterialProxyHandle> proxies, FrameSlot& slot);
     // Creates Device buffers and retains CPU bytes for the first frame's graph upload.
-    bool PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices);
+    bool PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices, uint32_t maxInstances = 8);
     bool CreatePipelines(const VertexInput& input, AssetHandle<MaterialAsset> material);
 
     uint32_t Width{800};
@@ -86,6 +86,7 @@ struct GpuResources {
     Nullable<unique_ptr<DeviceContext>> Device{nullptr};
     Nullable<unique_ptr<gpu::Buffer>> VertexBuffer{nullptr};
     Nullable<unique_ptr<gpu::Buffer>> IndexBuffer{nullptr};
+    Nullable<unique_ptr<gpu::Buffer>> InstanceBuffer{nullptr};
     vector<byte> PendingVertexBytes;
     vector<byte> PendingIndexBytes;
     MaterialTagTable MaterialTags;

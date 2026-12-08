@@ -10,7 +10,7 @@ namespace radray {
 
 bool Scene::ValidateBatch(const MeshBatch& batch) const noexcept {
     if (!_materials.IsAlive(batch.Material._handle)) return false;
-    return ValidateMeshBatchElements(batch, true);
+    return ValidateMeshBatchElements(batch);
 }
 
 void Scene::Reserve(uint32_t primitives, uint32_t batches, uint32_t materials) {
@@ -213,15 +213,10 @@ bool Scene::GatherVisibleBatch(MeshPassSortMode sortMode,
     const auto& slot = batchSlots[batchIndex];
     if (slot.CommandDenseIndex == kInvalidBindingIndex) return true;
     const auto& command = commands[slot.CommandDenseIndex];
-    const auto mask = visible.ElementMask & command.ValidElementMask;
-    if (!mask) return true;
     output.push_back({.SortKey = ComposeMeshDrawSortKey(sortMode, slot.StateSortKey, visible.VisibilitySortKey),
                       .CachedCommand = &command,
                       .FirstInstance = visible.FirstInstanceOverride.value_or(slot.FirstInstance),
-                      .InstanceCount = visible.InstanceCountOverride.value_or(slot.InstanceCount),
-                      .ElementMask = mask,
-                      .UseElementFirstInstance = !visible.FirstInstanceOverride.has_value(),
-                      .UseElementInstanceCount = !visible.InstanceCountOverride.has_value()});
+                      .InstanceCount = visible.InstanceCountOverride.value_or(slot.InstanceCount)});
     return true;
 }
 

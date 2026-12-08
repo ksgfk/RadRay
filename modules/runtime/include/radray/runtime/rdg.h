@@ -29,6 +29,12 @@
 
 namespace radray {
 
+struct RDGBufferSlice {
+    Nullable<gpu::Buffer*> Buffer{nullptr};
+    uint64_t Offset{0};
+    uint64_t Size{0};
+};
+
 using RDGTextureViewDescriptor = GpuTextureViewKey;
 
 class RDGAttachmentSlice {
@@ -562,6 +568,11 @@ struct RDGTextureImportDescriptor {
     RDGExternalOwnership Ownership{};
 };
 
+struct RDGBufferUploadDestination {
+    RDGBufferHandle Buffer{};
+    std::span<const gpu::BufferRange> Ranges{};
+};
+
 struct RDGBufferImportDescriptor {
     gpu::Buffer* Target{nullptr};
     gpu::BufferStates InitialState{gpu::BufferState::Undefined};
@@ -612,7 +623,10 @@ public:
     RDGTextureHandle ImportPersistentBorrowed(GpuTexture& texture);
     RDGBufferHandle ImportPersistentOwned(const IntrusivePtr<GpuBuffer>& buffer);
     RDGTextureHandle ImportPersistentOwned(const IntrusivePtr<GpuTexture>& texture);
+    RDGPassHandle CopyBuffer(RDGBufferHandle src, uint64_t srcOffset, RDGBufferHandle dst, uint64_t dstOffset, uint64_t size);
     RDGPassHandle UploadBuffer(RDGBufferHandle dst, uint64_t dstOffset, RDGUploadSource source);
+    // 同一调用内发往同一目标缓冲的区间不得重叠；source 字节按 destinations 中各区间顺序紧密排列。
+    RDGPassHandle UploadBuffers(std::span<const RDGBufferUploadDestination> destinations, RDGUploadSource source);
     RDGPassHandle UploadTexture(RDGTextureHandle dst, const gpu::TextureRegion2D& region, RDGTextureUploadSource source);
     void AddOrderDependency(RDGPassHandle before, RDGPassHandle after);
     void AddOrderBarrier(RDGPassHandle barrier);

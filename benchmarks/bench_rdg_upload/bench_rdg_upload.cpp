@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include <radray/runtime/geometry_buffer_pool.h>
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/mesh_draw_command.h>
 #include <radray/runtime/rdg.h>
@@ -379,8 +378,8 @@ void RunSortVisible(benchmark::State& state, uint32_t activeBytes, bool& failed)
     state.counters["active_bytes"] = activeBytes;
 }
 
-// C2: MeshDrawCommand 展开（Count + Build）与直接提交基准（20,000 条单元素或 7 元素命令）。
-void RunMeshDrawHotpath(benchmark::State& state, uint32_t elementCount, bool submitMode, bool& failed) {
+// C2: MeshDrawCommand 直接提交基准（20,000 条单元素命令）。
+void RunMeshDrawHotpath(benchmark::State& state, bool& failed) {
     constexpr uint32_t kCommandCount = 20000;
     array<test::FakePipeline, 4> pipelines;
     array<test::FakeBuffer, 8> vertexBuffers{
@@ -406,13 +405,8 @@ void RunMeshDrawHotpath(benchmark::State& state, uint32_t elementCount, bool sub
         cmd.IndexBuffer = {&indexBuffers[cluster % indexBuffers.size()], 0, 4};
         cmd.IndexCount = 3;
         cmd.FirstIndex = (i % 64u) * 3u;
-        cmd.ValidElementMask = (uint32_t{1} << elementCount) - 1u;
         MeshDrawCommandBindings bindings;
         bindings.VertexBuffers.push_back({0, {&vertexBuffers[cluster % vertexBuffers.size()], 0, 4096}});
-        bindings.AllElementsSharePrimaryIndexBuffer = true;
-        for (uint32_t e = 1; e < elementCount; ++e) {
-            bindings.ExtraElements.push_back({cmd.IndexBuffer, 3u, (e * 64u + (i % 64u)) * 3u, 0, e});
-        }
         storage.Store(cmd, bindings);
         commands.push_back(cmd);
     }
@@ -420,162 +414,26 @@ void RunMeshDrawHotpath(benchmark::State& state, uint32_t elementCount, bool sub
         visible.push_back({.SortKey = i / 64u, .CachedCommand = &commands[i], .FirstInstance = i, .InstanceCount = 1});
     }
 
-    PreparedMeshPassIndirectDraws prepared;
-    MeshPassIndirectDrawCounts counts{};
-    if (!CountMeshPassIndirectDraws(visible, counts) || !BuildMeshPassIndirectDraws(visible, prepared)) {
-        state.SkipWithError("mesh draw warmup failed");
-        failed = true;
-        return;
-    }
-    if (counts.IndexedArgumentCount != kCommandCount * elementCount) {
-        state.SkipWithError("unexpected expanded draw count");
-        failed = true;
-        return;
-    }
-
     CountingGraphicsEncoder encoder;
-    if (submitMode && !SubmitMeshDrawCommands(encoder, visible)) {
+    if (!SubmitMeshDrawCommands(encoder, visible)) {
         state.SkipWithError("submit warmup failed");
         failed = true;
         return;
     }
 
     for (auto _ : state) {
-        if (submitMode) {
-            if (!SubmitMeshDrawCommands(encoder, visible)) {
-                state.SkipWithError("submit failed");
-                failed = true;
-                break;
-            }
-            benchmark::DoNotOptimize(encoder.IndexedDraws);
-            benchmark::DoNotOptimize(encoder.IndexBinds);
-        } else {
-            MeshPassIndirectDrawCounts iterCounts{};
-            if (!CountMeshPassIndirectDraws(visible, iterCounts) || !BuildMeshPassIndirectDraws(visible, prepared)) {
-                state.SkipWithError("indirect count/build failed");
-                failed = true;
-                break;
-            }
-            benchmark::DoNotOptimize(iterCounts.IndexedArgumentCount);
-            benchmark::DoNotOptimize(prepared.IndexedArguments.data());
-        }
-    }
-    state.counters["commands"] = kCommandCount;
-    state.counters["elements_per_command"] = elementCount;
-    state.counters["expanded_draws"] = kCommandCount * elementCount;
-}
-
-void RunIndirectBuild(benchmark::State& state, bool alternatingPages, bool& failed) {
-    constexpr uint32_t kCommands = 20000;
-    test::FakePipeline pipeline;
-    test::FakeBuffer indexPage{4096, BufferUse::Index};
-    array<test::FakeBuffer, 2> vertexPages{test::FakeBuffer{4096, BufferUse::Vertex}, test::FakeBuffer{4096, BufferUse::Vertex}};
-    MeshDrawCommandBindingStorage storage;
-    vector<MeshDrawCommand> commands(kCommands);
-    vector<VisibleMeshDrawCommand> visible;
-    visible.reserve(kCommands);
-    for (uint32_t i = 0; i < kCommands; ++i) {
-        auto& command = commands[i];
-        command.Pipeline = &pipeline;
-        command.IndexBuffer = {&indexPage, 0, 4};
-        command.FirstIndex = (i % 64) * 3;
-        command.IndexCount = 3;
-        MeshDrawCommandBindings bindings;
-        bindings.VertexBuffers.push_back({0, {&vertexPages[alternatingPages ? i % 2 : 0], 0, 4096}});
-        storage.Store(command, bindings);
-        visible.push_back({.CachedCommand = &command, .FirstInstance = i});
-    }
-    PreparedMeshPassIndirectDraws prepared;
-    if (!BuildMeshPassIndirectDraws(visible, prepared) || prepared.IndexedArguments.size() != kCommands ||
-        prepared.Batches.size() != (alternatingPages ? kCommands : 1u)) {
-        failed = true;
-        state.SkipWithError("unexpected indirect batch partition");
-        return;
-    }
-    for (auto _ : state) {
-        if (!BuildMeshPassIndirectDraws(visible, prepared)) {
+        if (!SubmitMeshDrawCommands(encoder, visible)) {
+            state.SkipWithError("submit failed");
             failed = true;
-            state.SkipWithError("indirect build failed");
             break;
         }
-        benchmark::DoNotOptimize(prepared.Batches.data());
-        benchmark::ClobberMemory();
+        benchmark::DoNotOptimize(encoder.IndexedDraws);
+        benchmark::DoNotOptimize(encoder.IndexBinds);
     }
-    state.SetItemsProcessed(state.iterations() * kCommands);
-    state.counters["batches"] = static_cast<double>(prepared.Batches.size());
+    state.counters["commands"] = kCommandCount;
 }
 
-// C3: 100 页几何池 GetFreeBytes 查询与分配/释放循环基准。
-void RunGeometryPoolHotpath(benchmark::State& state, bool allocFreeCycle, bool& failed) {
-    constexpr uint32_t kPages = 100;
-    constexpr uint32_t kPageCap = 64;
-    Probe probe;
-    Device device{probe};
-    const array layouts{VertexBufferLayout{0, 12, VertexStepMode::Vertex}};
-    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32X3}};
-    auto pool = VertexBufferPool::Create(device, {.VertexStride = 12, .PageVertexCapacity = kPageCap, .Layouts = layouts, .Attributes = attributes});
-    if (!pool) {
-        state.SkipWithError("pool creation failed");
-        failed = true;
-        return;
-    }
-    vector<VertexBufferSubAllocation> held;
-    held.reserve(kPages);
-    for (uint32_t i = 0; i < kPages; ++i) {
-        auto full = pool->Allocate(kPageCap - 16);
-        auto tail = pool->Allocate(16);
-        if (!full || !tail) {
-            state.SkipWithError("pool fill failed");
-            failed = true;
-            return;
-        }
-        held.push_back(std::move(*full));
-        // 先填满所有 100 页，随后释放 tail 保持每页 16 顶点空闲。
-        if (i + 1 < kPages) {
-            held.push_back(std::move(*tail));
-        }
-    }
-    // 释放每页的 16 顶点尾部，制造 100 页各有空闲区间的布局。
-    vector<VertexBufferSubAllocation> kept;
-    kept.reserve(kPages);
-    for (auto& alloc : held) {
-        if (alloc.GetVertexCount() == kPageCap - 16) kept.push_back(std::move(alloc));
-    }
-    held.clear();
-    if (pool->GetPageCount() != kPages) {
-        state.SkipWithError("unexpected page count");
-        failed = true;
-        return;
-    }
-
-    for (auto _ : state) {
-        if (!allocFreeCycle) {
-            uint64_t sum = 0;
-            for (uint32_t q = 0; q < 1024; ++q) {
-                sum += pool->GetFreeBytes();
-            }
-            benchmark::DoNotOptimize(sum);
-        } else {
-            uint64_t sum = 0;
-            for (uint32_t i = 0; i < 100; ++i) {
-                auto alloc = pool->Allocate(8);
-                if (!alloc) {
-                    state.SkipWithError("cycle allocation failed");
-                    failed = true;
-                    break;
-                }
-                sum += alloc->GetByteOffset();
-                alloc.reset();
-            }
-            sum += pool->GetFreeBytes();
-            benchmark::DoNotOptimize(sum);
-        }
-    }
-    state.counters["pages"] = pool->GetPageCount();
-    state.counters["free_bytes"] = double(pool->GetFreeBytes());
-}
-
-// C4: 密集单 Pass（100 页几何池 + 32 纹理 + 200 次特征声明与视图解析）基准。
+// C4: 密集单 Pass（100 持久缓冲 + 32 纹理 + 200 次特征声明与视图解析）基准。
 void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, bool& failed) {
     constexpr uint32_t kPages = 100;
     constexpr uint32_t kTextures = 32;
@@ -590,24 +448,16 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
     MemoryProbe memory{heap};
     auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1, memoryProbe ? Nullable<std::pmr::memory_resource*>{&memory} : nullptr).Unwrap();
 
-    const array layouts{VertexBufferLayout{0, 12, VertexStepMode::Vertex}};
-    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32X3}};
-    auto vbPool = VertexBufferPool::Create(*device, {.VertexStride = 12, .PageVertexCapacity = 16, .Layouts = layouts, .Attributes = attributes});
-    if (!vbPool) {
-        state.SkipWithError("vbPool create failed");
-        failed = true;
-        return;
-    }
-    vector<VertexBufferSubAllocation> heldPages;
+    vector<IntrusivePtr<GpuBuffer>> heldPages;
     heldPages.reserve(kPages);
     for (uint32_t i = 0; i < kPages; ++i) {
-        auto alloc = vbPool->Allocate(16);
-        if (!alloc) {
-            state.SkipWithError("vbPool fill failed");
+        auto buf = GpuBuffer::Create(*device, {.Size = 192, .Usage = BufferUse::Vertex});
+        if (!buf) {
+            state.SkipWithError("vertex buffer create failed");
             failed = true;
             return;
         }
-        heldPages.push_back(std::move(*alloc));
+        heldPages.push_back(buf.Release());
     }
     vector<IntrusivePtr<GpuTexture>> textures;
     textures.reserve(kTextures);
@@ -647,7 +497,7 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
         PassData passData{};
         array<RDGBufferHandle, kPages> pageHandles{};
         for (uint32_t i = 0; i < kPages; ++i) {
-            pageHandles[i] = graph.ImportPersistentOwned(heldPages[i].GetGpuBuffer());
+            pageHandles[i] = graph.ImportPersistentOwned(heldPages[i]);
         }
         for (uint32_t i = 0; i < kTextures; ++i) {
             passData.TexHandles[i] = graph.ImportPersistentOwned(textures[i]);
@@ -664,7 +514,9 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
                 return ok == kFeatureReads;
             });
         pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
-        vbPool->AddPassReadAccess(graph, pass, BufferState::Vertex);
+        for (uint32_t i = 0; i < kPages; ++i) {
+            pass.ReadBuffer(pageHandles[i], BufferState::Vertex);
+        }
         for (uint32_t i = 0; i < kTextures; ++i) {
             pass.ReadTexture(passData.TexHandles[i], TextureState::ShaderRead);
         }
@@ -854,7 +706,7 @@ void RunSceneGather(benchmark::State& state, bool byPrimitives, bool& failed) {
         MeshBatch batch;
         batch.Material = material;
         batch.VertexInput = &input;
-        batch.Elements.push_back({.IndexBuffer = &indices, .FirstIndex = 0, .IndexCount = 3});
+        batch.Element = {.IndexBuffer = &indices, .FirstIndex = 0, .IndexCount = 3};
         const auto handle = scene.AddMeshBatch(prim, std::move(batch));
         if (!handle.IsValid()) {
             state.SkipWithError("scene setup failed");
@@ -959,14 +811,7 @@ int main(int argc, char** argv) {
             const auto label = radray::format("RuntimeHotpath/SortVisible/{}", name);
             benchmark::RegisterBenchmark(label.c_str(), [&, bytes](benchmark::State& state) { RunSortVisible(state, bytes, failed); })->UseRealTime();
         }
-        benchmark::RegisterBenchmark("RuntimeHotpath/MeshDraw/SingleElement/IndirectCountBuild", [&](benchmark::State& state) { RunMeshDrawHotpath(state, 1, false, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/MeshDraw/MultiElement7/IndirectCountBuild", [&](benchmark::State& state) { RunMeshDrawHotpath(state, 7, false, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/MeshDraw/SingleElement/Submit", [&](benchmark::State& state) { RunMeshDrawHotpath(state, 1, true, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/MeshDraw/MultiElement7/Submit", [&](benchmark::State& state) { RunMeshDrawHotpath(state, 7, true, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/IndirectBuild/SinglePage", [&](benchmark::State& state) { RunIndirectBuild(state, false, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/IndirectBuild/AlternatingPages", [&](benchmark::State& state) { RunIndirectBuild(state, true, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/GeometryPool/GetFreeBytes100Pages", [&](benchmark::State& state) { RunGeometryPoolHotpath(state, false, failed); })->UseRealTime();
-        benchmark::RegisterBenchmark("RuntimeHotpath/GeometryPool/AllocFreeCycle100Pages", [&](benchmark::State& state) { RunGeometryPoolHotpath(state, true, failed); })->UseRealTime();
+        benchmark::RegisterBenchmark("RuntimeHotpath/MeshDraw/SingleElement/Submit", [&](benchmark::State& state) { RunMeshDrawHotpath(state, failed); })->UseRealTime();
         benchmark::RegisterBenchmark("RuntimeHotpath/SceneGather/Batches10k", [&](benchmark::State& state) { RunSceneGather(state, false, failed); })->UseRealTime();
         benchmark::RegisterBenchmark("RuntimeHotpath/SceneGather/Primitives10k", [&](benchmark::State& state) { RunSceneGather(state, true, failed); })->UseRealTime();
     }

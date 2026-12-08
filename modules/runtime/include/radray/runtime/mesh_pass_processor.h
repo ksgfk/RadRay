@@ -31,8 +31,6 @@ struct MeshDrawCommandSharedState {
     std::optional<uint32_t> CustomStateSortKey{};
     std::span<const MeshShaderParameterBinding> ParameterSets{};
     std::optional<MeshPushConstantBinding> PushConstants{};
-    bool AllowDeferredInstanceStream{false};
-    bool AllowElementMerging{false};
 };
 
 class MeshPassDrawListContext {
@@ -42,10 +40,9 @@ public:
     virtual MeshDrawCommandBindingStorage& GetBindingStorage() noexcept = 0;
     bool HasValidatedElements(const MeshBatch& batch) const noexcept;
 
-    // 从已组装完成的 initializer 转移绑定引用所有权，并结合主元素默认实例范围与 stateSortKey 发布命令。
-    // primaryElementIndex 必须对应 initializer.ValidElementMask 的最低有效位；不重写几何字段。
+    // 从已组装完成的 initializer 转移绑定引用所有权，并结合默认实例范围与 stateSortKey 发布命令。
     // 后续添加操作不保证此前返回的命令引用仍有效。
-    virtual MeshDrawCommand& AddCommand(const MeshBatchContext& context, size_t primaryElementIndex, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) = 0;
+    virtual MeshDrawCommand& AddCommand(const MeshBatchContext& context, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) = 0;
 
 protected:
     // validatedBatch 的元素须已通过校验，且在本上下文生命周期内保持有效、不变。
@@ -60,7 +57,7 @@ public:
     CachedPassMeshDrawListContext(CachedPassMeshDrawList& passDrawList, uint32_t batchIndex, Nullable<const MeshBatch*> validatedBatch = nullptr) noexcept;
     MeshDrawCommandBindingStorage& GetBindingStorage() noexcept override;
     // 每个缓存上下文至多发布一条命令。
-    MeshDrawCommand& AddCommand(const MeshBatchContext& context, size_t primaryElementIndex, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) override;
+    MeshDrawCommand& AddCommand(const MeshBatchContext& context, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) override;
 
 private:
     uint32_t _batchIndex;
@@ -76,7 +73,7 @@ public:
     MeshDrawCommandBindingStorage& GetBindingStorage() noexcept override;
     // 重新绑定时须将已输出项保留在原位置，例如在列表移动之后。
     void BindVisibleCommands(vector<VisibleMeshDrawCommand>& visibleCommands) noexcept;
-    MeshDrawCommand& AddCommand(const MeshBatchContext& context, size_t primaryElementIndex, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) override;
+    MeshDrawCommand& AddCommand(const MeshBatchContext& context, MeshDrawCommand& initializer, uint32_t stateSortKey = 0) override;
     // 在全部命令完成后、排序、复制或提交可见项之前调用。
     // 仅发布一次稳定指针；继续添加命令前必须 Clear，并使用新的可见列表。
     void FinalizeVisibleCommands() noexcept;
@@ -110,7 +107,7 @@ public:
     virtual void AddMeshBatch(const MeshBatchContext& context, MeshPassDrawListContext& output) = 0;
 
 protected:
-    // 元素不得超过 32 个；合法空 Batch 不输出命令，其余输入必须满足命令构建前置条件。
+    // 合法空 Batch 不输出命令，其余输入必须满足命令构建前置条件。
     // 仅 Debug 校验输入并在违约时终止程序；Release 信任调用方，不保证违约诊断。
     static void BuildMeshDrawCommands(const MeshBatchContext& context, const MeshDrawCommandSharedState& sharedState, MeshPassDrawListContext& output);
 };

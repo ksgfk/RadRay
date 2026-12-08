@@ -21,15 +21,9 @@ class MeshPassFrameDrawList;
 class VisibleMeshBatch {
 public:
     MeshBatchHandle Batch{};
-    // 第 i 位选择 Batch.Elements[i]；不存在或为空的元素会被过滤。
-    uint32_t ElementMask{std::numeric_limits<uint32_t>::max()};
     uint32_t VisibilitySortKey{0};
     std::optional<uint32_t> FirstInstanceOverride{};
     std::optional<uint32_t> InstanceCountOverride{};
-
-    static constexpr uint32_t MaskForElement(uint32_t index) noexcept {
-        return index < 32 ? (uint32_t{1} << index) : 0;
-    }
 };
 
 // 由渲染线程拥有的存储；每个 Scene 拥有独立缓存；外部修改必须发生在 RunFrame 之外。

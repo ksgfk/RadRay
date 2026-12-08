@@ -60,16 +60,14 @@ protected:
         _material = _world.AddMaterial({});
         _primitive = _world.AddPrimitive();
     }
-    MeshBatch MakeBatch(uint32_t elementCount = 1) {
+    MeshBatch MakeBatch(uint32_t firstIndex = 0) {
         MeshBatch batch;
         batch.Material = _material;
         batch.VertexInput = &_input;
-        for (uint32_t index = 0; index < elementCount; ++index) {
-            batch.Elements.push_back({.IndexBuffer = &_indices, .FirstIndex = index * 3, .IndexCount = 3});
-        }
+        batch.Element = {.IndexBuffer = &_indices, .FirstIndex = firstIndex, .IndexCount = 3};
         return batch;
     }
-    MeshBatchHandle AddBatch(uint32_t elementCount = 1) { return _world.AddMeshBatch(_primitive, MakeBatch(elementCount)); }
+    MeshBatchHandle AddBatch(uint32_t firstIndex = 0) { return _world.AddMeshBatch(_primitive, MakeBatch(firstIndex)); }
     void Sync() {
         const MeshPassRegistration pass{Pass, &_processor};
         _world.SyncCachedMeshDrawCommands(std::span{&pass, 1});
@@ -112,7 +110,7 @@ TEST_F(SceneTest, AddMeshBatchRejectsUnknownMaterial) {
 
 TEST_F(SceneTest, AddMeshBatchRejectsIndexRangePastBuffer) {
     auto batch = MakeBatch();
-    batch.Elements[0].FirstIndex = 31;
+    batch.Element.FirstIndex = 31;
     EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(batch)).IsValid());
 }
 
@@ -125,9 +123,9 @@ TEST_F(SceneTest, AddMeshBatchAcceptsBatchWithoutGeometry) {
 TEST_F(SceneTest, UpdateMeshBatchRejectsInvalidBatchAndKeepsRecord) {
     const auto batch = AddBatch();
     auto invalid = MakeBatch();
-    invalid.Elements[0].IndexStride = 3;
+    invalid.Element.IndexStride = 3;
     EXPECT_FALSE(_world.UpdateMeshBatch(batch, std::move(invalid)));
-    EXPECT_EQ((*_world.GetMeshBatch(batch)).Elements[0].IndexStride, 4u);
+    EXPECT_EQ((*_world.GetMeshBatch(batch)).Element.IndexStride, 4u);
 }
 
 TEST_F(SceneTest, RemoveMeshBatchRequiresOwningPrimitive) {
@@ -196,7 +194,7 @@ TEST_F(SceneTest, UpdatedBatchIsRebuiltOnNextSync) {
     Sync();
     const auto untouchedBindings = CachedCommand(untouched).VertexBuffersIndex;
     auto batch = MakeBatch();
-    batch.Elements[0].FirstIndex = 6;
+    batch.Element.FirstIndex = 6;
     ASSERT_TRUE(_world.UpdateMeshBatch(edited, std::move(batch)));
     _processor.Calls.clear();
     Sync();
@@ -209,9 +207,9 @@ TEST_F(SceneTest, UpdateRebuildsOwnedElementCopy) {
     const auto batch = AddBatch();
     Sync();
     auto edited = *_world.GetMeshBatch(batch);
-    edited.Elements[0].VertexOffset = 5;
+    edited.Element.VertexOffset = 5;
     ASSERT_TRUE(_world.UpdateMeshBatch(batch, edited));
-    edited.Elements[0].VertexOffset = 9;
+    edited.Element.VertexOffset = 9;
     Sync();
     EXPECT_EQ(CachedCommand(batch).VertexOffset, 5);
 }
@@ -288,8 +286,8 @@ TEST_F(SceneTest, GatherCombinesBaseAndVisibilitySortKeys) {
 
 TEST_F(SceneTest, GatherUsesElementInstanceRangeUnlessOverridden) {
     auto batch = MakeBatch();
-    batch.Elements[0].FirstInstance = 7;
-    batch.Elements[0].InstanceCount = 3;
+    batch.Element.FirstInstance = 7;
+    batch.Element.InstanceCount = 3;
     const auto handle = _world.AddMeshBatch(_primitive, std::move(batch));
     Sync();
     const array<VisibleMeshBatch, 3> requests{{{.Batch = handle},
@@ -306,16 +304,6 @@ TEST_F(SceneTest, GatherUsesElementInstanceRangeUnlessOverridden) {
     EXPECT_EQ(visible[2].InstanceCount, 0u);
 }
 
-TEST_F(SceneTest, GatherSelectsSingleElement) {
-    const auto batch = AddBatch(2);
-    Sync();
-    const VisibleMeshBatch request{.Batch = batch, .ElementMask = VisibleMeshBatch::MaskForElement(1)};
-    vector<VisibleMeshDrawCommand> visible;
-    ASSERT_TRUE(Gather(std::span{&request, 1}, visible));
-    ASSERT_EQ(visible.size(), 1u);
-    EXPECT_EQ(visible[0].CachedCommand.Get(), &CachedCommand(batch));
-}
-
 TEST_F(SceneTest, GatherRejectsDirtyBatchAndKeepsEarlierOutput) {
     const auto clean = AddBatch();
     const auto dirty = AddBatch();
@@ -328,8 +316,8 @@ TEST_F(SceneTest, GatherRejectsDirtyBatchAndKeepsEarlierOutput) {
 }
 
 TEST_F(SceneTest, GatherVisiblePrimitivesCollectsEveryBatch) {
-    AddBatch();
-    AddBatch(2);
+    AddBatch(0);
+    AddBatch(3);
     Sync();
     vector<VisibleMeshDrawCommand> visible;
     ASSERT_TRUE(_world.GatherVisiblePrimitives(Pass, std::span{&_primitive, 1}, visible));
@@ -337,7 +325,8 @@ TEST_F(SceneTest, GatherVisiblePrimitivesCollectsEveryBatch) {
 }
 
 TEST_F(SceneTest, GatheredCommandsSubmitWithoutCachedListLookup) {
-    AddBatch(2);
+    AddBatch(0);
+    AddBatch(3);
     Sync();
     vector<VisibleMeshDrawCommand> visible;
     ASSERT_TRUE(_world.GatherVisiblePrimitives(Pass, std::span{&_primitive, 1}, visible));
@@ -365,16 +354,18 @@ TEST_F(SceneTest, RegatherUsesCurrentAddressesAfterOtherCacheChanges) {
 
 TEST_F(SceneTest, FrameDrawListSubmitsSortedBorrowedCommands) {
     _processor.SortKey = 3;
-    const auto batch = AddBatch(2);
+    const auto batch0 = AddBatch(0);
+    const auto batch1 = AddBatch(3);
     Sync();
-    const auto& command = CachedCommand(batch);
-    const array<VisibleMeshBatch, 2> requests{{{.Batch = batch, .ElementMask = VisibleMeshBatch::MaskForElement(1), .VisibilitySortKey = 7, .FirstInstanceOverride = 20, .InstanceCountOverride = 2},
-                                               {.Batch = batch, .ElementMask = VisibleMeshBatch::MaskForElement(0), .VisibilitySortKey = 3}}};
+    const auto& command0 = CachedCommand(batch0);
+    const auto& command1 = CachedCommand(batch1);
+    const array<VisibleMeshBatch, 2> requests{{{.Batch = batch1, .VisibilitySortKey = 7, .FirstInstanceOverride = 20, .InstanceCountOverride = 2},
+                                               {.Batch = batch0, .VisibilitySortKey = 3}}};
     MeshPassFrameDrawList list;
     ASSERT_TRUE(_world.GatherVisibleMeshDrawCommands(Pass, requests, list));
     ASSERT_EQ(list.VisibleCommands.size(), 2u);
-    EXPECT_EQ(list.VisibleCommands[0].CachedCommand.Get(), &CachedCommand(batch));
-    EXPECT_EQ(list.VisibleCommands[1].CachedCommand.Get(), &command);
+    EXPECT_EQ(list.VisibleCommands[0].CachedCommand.Get(), &command1);
+    EXPECT_EQ(list.VisibleCommands[1].CachedCommand.Get(), &command0);
     EXPECT_EQ(list.VisibleCommands[0].SortKey, (uint64_t{3} << 32) | 7);
 
     list.SortVisibleCommands();
@@ -435,8 +426,8 @@ TEST_F(SceneTest, FrameGatherRejectsRemovedBatchWithoutChangingEarlierOutput) {
 }
 
 TEST_F(SceneTest, FramePrimitiveGatherRollsBackOnInvalidPrimitive) {
-    AddBatch();
-    AddBatch(2);
+    AddBatch(0);
+    AddBatch(3);
     Sync();
     MeshPassFrameDrawList list;
     ASSERT_TRUE(_world.GatherVisiblePrimitives(Pass, std::span{&_primitive, 1}, list));
@@ -445,7 +436,7 @@ TEST_F(SceneTest, FramePrimitiveGatherRollsBackOnInvalidPrimitive) {
     EXPECT_EQ(list.VisibleCommands.size(), 2u);
     test::RecordingEncoder encoder;
     ASSERT_TRUE(list.Submit(encoder));
-    EXPECT_EQ(encoder.Draws.size(), 3u);
+    EXPECT_EQ(encoder.Draws.size(), 2u);
 }
 
 TEST_F(SceneTest, RecordBorrowsCommandsAndNextFrameReflectsMeshRemoval) {
@@ -472,7 +463,8 @@ TEST_F(SceneTest, RecordBorrowsCommandsAndNextFrameReflectsMeshRemoval) {
     _world.SyncCachedMeshDrawCommands(callbacks->GetMeshPassRegistrations());
     scheduler->RunFrame();
     EXPECT_EQ(encoder.Draws.size(), 1u);
-    AddBatch(2);
+    AddBatch(0);
+    AddBatch(3);
     _world.SyncCachedMeshDrawCommands(callbacks->GetMeshPassRegistrations());
     scheduler->RunFrame();
     ASSERT_EQ(encoder.Draws.size(), 3u);
@@ -483,8 +475,8 @@ TEST_F(SceneTest, RecordBorrowsCommandsAndNextFrameReflectsMeshRemoval) {
 }
 
 TEST_F(SceneTest, DirtyBatchRebuildReleasesBindingsAndKeepsOtherBatchAlive) {
-    const auto changed = AddBatch(3);
-    const auto kept = AddBatch(2);
+    const auto changed = AddBatch(0);
+    const auto kept = AddBatch(3);
     Sync();
     const auto oldBindings = CachedCommand(changed).VertexBuffersIndex;
     const auto keptBindings = CachedCommand(kept).VertexBuffersIndex;
@@ -514,74 +506,19 @@ TEST_F(SceneTest, ClearRemovesRecordsAndCommands) {
     EXPECT_FALSE(_world.GetPassCache(Pass));
 }
 
-TEST_F(SceneTest, GatherFiltersEmptyAndUnknownBitsWithoutExpandingBatch) {
-    auto source = MakeBatch(4);
-    source.Elements[1].IndexCount = 0;
-    source.Elements[3].InstanceCount = 0;
-    const auto batch = _world.AddMeshBatch(_primitive, std::move(source));
-    Sync();
-    const array<VisibleMeshBatch, 3> requests{{{.Batch = batch, .ElementMask = 0},
-                                               {.Batch = batch, .ElementMask = 0x8000000a},
-                                               {.Batch = batch}}};
-    vector<VisibleMeshDrawCommand> visible;
-    ASSERT_TRUE(Gather(requests, visible));
-    ASSERT_EQ(visible.size(), 1u);
-    EXPECT_EQ(visible[0].ElementMask, 5u);
-    EXPECT_EQ((_world.GetPassCache(Pass)->GetCommand(batch.GetIndex()) ? 1u : 0u), 1u);
-    test::RecordingEncoder encoder;
-    ASSERT_TRUE(SubmitMeshDrawCommands(encoder, visible));
-    ASSERT_EQ(encoder.Draws.size(), 2u);
-    EXPECT_EQ(encoder.Draws[1].FirstIndex, 6u);
-    EXPECT_EQ(VisibleMeshBatch::MaskForElement(32), 0u);
-}
-
-TEST_F(SceneTest, DifferentElementInstancesAndIndependentOverridesSurviveBatching) {
-    auto source = MakeBatch(2);
-    source.Elements[0].FirstInstance = 3;
-    source.Elements[0].InstanceCount = 2;
-    source.Elements[1].FirstInstance = 8;
-    source.Elements[1].InstanceCount = 5;
-    const auto batch = _world.AddMeshBatch(_primitive, std::move(source));
-    Sync();
-    const array<VisibleMeshBatch, 4> requests{{{.Batch = batch},
-                                               {.Batch = batch, .FirstInstanceOverride = 20},
-                                               {.Batch = batch, .InstanceCountOverride = 4},
-                                               {.Batch = batch, .InstanceCountOverride = 0}}};
-    vector<VisibleMeshDrawCommand> visible;
-    ASSERT_TRUE(Gather(requests, visible));
-    ASSERT_EQ(visible.size(), 4u);
-    test::RecordingEncoder encoder;
-    ASSERT_TRUE(SubmitMeshDrawCommands(encoder, visible));
-    ASSERT_EQ(encoder.Draws.size(), 6u);
-    const array<uint32_t, 6> first{3, 8, 20, 20, 3, 8};
-    const array<uint32_t, 6> count{2, 5, 2, 5, 4, 4};
-    for (size_t index = 0; index < first.size(); ++index) {
-        EXPECT_EQ(encoder.Draws[index].FirstInstance, first[index]);
-        EXPECT_EQ(encoder.Draws[index].InstanceCount, count[index]);
-    }
-}
-
-TEST_F(SceneTest, RejectsMoreThan32EntriesBeforeLinkingBatch) {
+TEST_F(SceneTest, InstanceOverrideOverflowIsDetectedByValidation) {
     auto source = MakeBatch();
-    while (source.Elements.size() < 33) source.Elements.emplace_back();
-    EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(source)).IsValid());
-    EXPECT_TRUE((*_world.GetPrimitive(_primitive)).Meshes.empty());
-}
-
-TEST_F(SceneTest, InstanceOverrideValidationOnlyChecksSelectedElements) {
-    auto source = MakeBatch(2);
-    source.Elements[0].FirstInstance = std::numeric_limits<uint32_t>::max();
-    source.Elements[1].FirstInstance = 3;
+    source.Element.FirstInstance = std::numeric_limits<uint32_t>::max();
     const auto batch = _world.AddMeshBatch(_primitive, std::move(source));
     Sync();
-    const VisibleMeshBatch request{.Batch = batch, .ElementMask = 2, .InstanceCountOverride = 2};
+    const VisibleMeshBatch request{.Batch = batch, .InstanceCountOverride = 2};
     vector<VisibleMeshDrawCommand> visible;
     ASSERT_TRUE(Gather(std::span{&request, 1}, visible));
     ASSERT_EQ(visible.size(), 1u);
     const auto& storage = _world.GetCachedDrawList(Pass)->GetBindings();
-    EXPECT_TRUE(ValidateMeshDrawCommand(*visible[0].CachedCommand, storage, visible[0]));
-    visible[0].ElementMask = 1;
     EXPECT_FALSE(ValidateMeshDrawCommand(*visible[0].CachedCommand, storage, visible[0]));
+    visible[0].FirstInstance = 3;
+    EXPECT_TRUE(ValidateMeshDrawCommand(*visible[0].CachedCommand, storage, visible[0]));
 }
 
 TEST_F(SceneTest, RetargetingMaterialUpdatesReverseReferences) {
@@ -650,8 +587,8 @@ TEST_F(SceneTest, CachedAndDynamicCommandsUseTheSamePassSortMode) {
 TEST_F(SceneTest, SwappingLastCommandIntoHolePreservesItsBatchAndInstanceDefaults) {
     _world.Reserve(1, 128, 1);
     const auto removed = AddBatch();
-    auto batch = MakeBatch(2);
-    batch.Elements[0].FirstInstance = batch.Elements[1].FirstInstance = 17;
+    auto batch = MakeBatch(3);
+    batch.Element.FirstInstance = 17;
     const auto moved = _world.AddMeshBatch(_primitive, batch);
     Sync();
     const auto removedIndex = CommandIndex(removed);
@@ -678,8 +615,8 @@ TEST_F(SceneTest, SyncRevalidatesBorrowedVerticesOnlyInDebug) {
     DescribedBuffer indices{128, gpu::BufferUse::Index};
     DescribedBuffer vertices{128, gpu::BufferUse::Vertex};
     _input.Streams[0].Buffer = &vertices;
-    auto batch = MakeBatch(3);
-    for (auto& element : batch.Elements) element.IndexBuffer = &indices;
+    auto batch = MakeBatch();
+    batch.Element.IndexBuffer = &indices;
     const auto handle = _world.AddMeshBatch(_primitive, batch);
     ASSERT_TRUE(handle.IsValid());
     EXPECT_GT(indices.Descriptions, 0u);
@@ -713,114 +650,49 @@ TEST_F(SceneTest, RemovedDepthPassDoesNotChangeExistingFrameSortMode) {
     EXPECT_EQ(list.GetSortMode(), MeshPassSortMode::StateFirst);
 }
 
-TEST_F(SceneTest, NonIndexedBatchFullPipelineMergingAndValidationBoundaries) {
-    class MergingProcessor final : public MeshPassProcessor {
-    public:
-        explicit MergingProcessor(gpu::GraphicsPipelineState& pipeline) noexcept : _pipeline(&pipeline) {}
-        void AddMeshBatch(const MeshBatchContext& context, MeshPassDrawListContext& output) override {
-            BuildMeshDrawCommands(context, {.Pipeline = _pipeline, .AllowElementMerging = true}, output);
-        }
-
-    private:
-        gpu::GraphicsPipelineState* _pipeline;
-    };
-
-    // 1. 拒绝混用有索引与无索引元素、非零 IndexBufferOffset/VertexOffset 以及顶点越界。
+TEST_F(SceneTest, NonIndexedBatchValidationBoundariesAndSubmission) {
     {
-        MeshBatch mixed;
-        mixed.Material = _material;
-        mixed.VertexInput = &_input;
-        mixed.Elements.push_back({.IndexBuffer = &_indices, .FirstIndex = 0, .IndexCount = 3});
-        mixed.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 0, .IndexCount = 3});
-        EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(mixed)).IsValid());
-
         MeshBatch badOffset;
         badOffset.Material = _material;
         badOffset.VertexInput = &_input;
-        badOffset.Elements.push_back({.IndexBuffer = nullptr, .IndexBufferOffset = 4, .FirstIndex = 0, .IndexCount = 3});
+        badOffset.Element = {.IndexBuffer = nullptr, .IndexBufferOffset = 4, .FirstIndex = 0, .IndexCount = 3};
         EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(badOffset)).IsValid());
 
         MeshBatch badVertexOffset;
         badVertexOffset.Material = _material;
         badVertexOffset.VertexInput = &_input;
-        badVertexOffset.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 0, .IndexCount = 3, .VertexOffset = 1});
+        badVertexOffset.Element = {.IndexBuffer = nullptr, .FirstIndex = 0, .IndexCount = 3, .VertexOffset = 1};
         EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(badVertexOffset)).IsValid());
 
         // Input.Streams[0] = 48 B, stride 12 => 4 vertices max; FirstIndex=2, IndexCount=3 needs 5 vertices.
         MeshBatch oobVertices;
         oobVertices.Material = _material;
         oobVertices.VertexInput = &_input;
-        oobVertices.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 2, .IndexCount = 3});
+        oobVertices.Element = {.IndexBuffer = nullptr, .FirstIndex = 2, .IndexCount = 3};
         EXPECT_FALSE(_world.AddMeshBatch(_primitive, std::move(oobVertices)).IsValid());
     }
 
-    // 2. 全链路无索引 TriangleList 连续单实例合并。
     _vertices.Desc.Size = 256;
-    _input.Streams[0].Size = 144;  // 12 vertices at stride 12
-    MeshBatch mergedBatch;
-    mergedBatch.Material = _material;
-    mergedBatch.VertexInput = &_input;
-    mergedBatch.Topology = gpu::PrimitiveTopology::TriangleList;
-    mergedBatch.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 0, .IndexCount = 3});
-    mergedBatch.Elements.push_back({.IndexBuffer = nullptr, .FirstIndex = 3, .IndexCount = 3});
-    const auto mergedHandle = _world.AddMeshBatch(_primitive, mergedBatch);
-    ASSERT_TRUE(mergedHandle.IsValid());
-
-    // 3. TriangleStrip、非完整图元、不同 FirstInstance 均不合并。
-    MeshBatch stripBatch = mergedBatch;
-    stripBatch.Topology = gpu::PrimitiveTopology::TriangleStrip;
-    const auto stripHandle = _world.AddMeshBatch(_primitive, stripBatch);
-    ASSERT_TRUE(stripHandle.IsValid());
-
-    MeshBatch incompleteBatch = mergedBatch;
-    incompleteBatch.Elements[0].IndexCount = 2;
-    incompleteBatch.Elements[1].FirstIndex = 2;
-    incompleteBatch.Elements[1].IndexCount = 3;
-    const auto incompleteHandle = _world.AddMeshBatch(_primitive, incompleteBatch);
-    ASSERT_TRUE(incompleteHandle.IsValid());
-
-    MeshBatch diffInstanceBatch = mergedBatch;
-    diffInstanceBatch.Elements[1].FirstInstance = 1;
-    const auto diffInstanceHandle = _world.AddMeshBatch(_primitive, diffInstanceBatch);
-    ASSERT_TRUE(diffInstanceHandle.IsValid());
-
-    MergingProcessor mergingProcessor{_pipeline};
-    const MeshPassRegistration pass{Pass, &mergingProcessor};
-    _world.SyncCachedMeshDrawCommands(std::span{&pass, 1});
-
-    const auto submitSingle = [&](MeshBatchHandle handle, test::RecordingEncoder& encoder) {
-        vector<VisibleMeshDrawCommand> visible;
-        const VisibleMeshBatch req{.Batch = handle};
-        EXPECT_TRUE(Gather(std::span{&req, 1}, visible));
-        EXPECT_TRUE(SubmitMeshDrawCommands(encoder, visible));
-    };
-
-    test::RecordingEncoder mergedEnc;
-    submitSingle(mergedHandle, mergedEnc);
-    EXPECT_TRUE(mergedEnc.IndexBuffers.empty());
-    EXPECT_TRUE(mergedEnc.Draws.empty());
-    ASSERT_EQ(mergedEnc.NonIndexedDraws.size(), 1u);
-    EXPECT_EQ(mergedEnc.NonIndexedDraws[0].VertexCount, 6u);
-    EXPECT_EQ(mergedEnc.NonIndexedDraws[0].InstanceCount, 1u);
-    EXPECT_EQ(mergedEnc.NonIndexedDraws[0].FirstVertex, 0u);
-    EXPECT_EQ(mergedEnc.NonIndexedDraws[0].FirstInstance, 0u);
-
-    test::RecordingEncoder stripEnc;
-    submitSingle(stripHandle, stripEnc);
-    EXPECT_TRUE(stripEnc.IndexBuffers.empty());
-    ASSERT_EQ(stripEnc.NonIndexedDraws.size(), 2u);
-
-    test::RecordingEncoder incompleteEnc;
-    submitSingle(incompleteHandle, incompleteEnc);
-    EXPECT_TRUE(incompleteEnc.IndexBuffers.empty());
-    ASSERT_EQ(incompleteEnc.NonIndexedDraws.size(), 2u);
-
-    test::RecordingEncoder diffInstEnc;
-    submitSingle(diffInstanceHandle, diffInstEnc);
-    EXPECT_TRUE(diffInstEnc.IndexBuffers.empty());
-    ASSERT_EQ(diffInstEnc.NonIndexedDraws.size(), 2u);
-    EXPECT_EQ(diffInstEnc.NonIndexedDraws[0].FirstInstance, 0u);
-    EXPECT_EQ(diffInstEnc.NonIndexedDraws[1].FirstInstance, 1u);
+    _input.Streams[0].Size = 144;
+    MeshBatch validBatch;
+    validBatch.Material = _material;
+    validBatch.VertexInput = &_input;
+    validBatch.Element = {.IndexBuffer = nullptr, .FirstIndex = 2, .IndexCount = 6, .FirstInstance = 1, .InstanceCount = 2};
+    const auto handle = _world.AddMeshBatch(_primitive, std::move(validBatch));
+    ASSERT_TRUE(handle.IsValid());
+    Sync();
+    vector<VisibleMeshDrawCommand> visible;
+    const VisibleMeshBatch req{.Batch = handle};
+    ASSERT_TRUE(Gather(std::span{&req, 1}, visible));
+    test::RecordingEncoder enc;
+    ASSERT_TRUE(SubmitMeshDrawCommands(enc, visible));
+    EXPECT_TRUE(enc.IndexBuffers.empty());
+    EXPECT_TRUE(enc.Draws.empty());
+    ASSERT_EQ(enc.NonIndexedDraws.size(), 1u);
+    EXPECT_EQ(enc.NonIndexedDraws[0].VertexCount, 6u);
+    EXPECT_EQ(enc.NonIndexedDraws[0].InstanceCount, 2u);
+    EXPECT_EQ(enc.NonIndexedDraws[0].FirstVertex, 2u);
+    EXPECT_EQ(enc.NonIndexedDraws[0].FirstInstance, 1u);
 }
 
 TEST_F(SceneTest, BothGatherEntryPointsValidateHandlesAndDirtyBeforeNullCacheAndSkipFilteredTailBatches) {
@@ -845,7 +717,6 @@ TEST_F(SceneTest, BothGatherEntryPointsValidateHandlesAndDirtyBeforeNullCacheAnd
         EXPECT_EQ(outPrims.size(), 1u);
         EXPECT_EQ(outPrims[0].SortKey, 888u);
 
-        // 混入失效句柄 -> 必须返回 false 并保持原有输出不变。
         const array<VisibleMeshBatch, 2> withStaleBatch{{cleanReq, {.Batch = {}}}};
         EXPECT_FALSE(_world.GatherVisibleMeshDrawCommands(kUnregisteredPass, withStaleBatch, outBatches));
         EXPECT_EQ(outBatches.size(), 1u);
@@ -856,7 +727,6 @@ TEST_F(SceneTest, BothGatherEntryPointsValidateHandlesAndDirtyBeforeNullCacheAnd
         EXPECT_EQ(outPrims.size(), 1u);
         EXPECT_EQ(outPrims[0].SortKey, 888u);
 
-        // 新增未同步的脏 Batch -> 即使目标 Pass 未注册，双入口也必须拒绝并回滚。
         const auto dirtyPrim = _world.AddPrimitive();
         const auto dirtyBatch = _world.AddMeshBatch(dirtyPrim, MakeBatch());
         ASSERT_TRUE(dirtyBatch.IsValid());
@@ -900,10 +770,8 @@ TEST_F(SceneTest, BothGatherEntryPointsValidateHandlesAndDirtyBeforeNullCacheAnd
         FilterTailProcessor filterProc{_pipeline, _material};
         const MeshPassRegistration reg{Pass, &filterProc};
         _world.SyncCachedMeshDrawCommands(std::span{&reg, 1});
-        // 确认 filteredTailBatch 未生成槽位（batchIndex >= _batchSlots.size()）。
         ASSERT_FALSE(_world.GetPassCache(Pass)->GetBatchSlot(filteredTailBatch.GetIndex()));
 
-        // 批量入口
         const array<VisibleMeshBatch, 2> batchReqs{{{.Batch = acceptedBatch, .VisibilitySortKey = 11}, {.Batch = filteredTailBatch, .VisibilitySortKey = 22}}};
         vector<VisibleMeshDrawCommand> outBatches;
         ASSERT_TRUE(_world.GatherVisibleMeshDrawCommands(Pass, batchReqs, outBatches));
@@ -911,7 +779,6 @@ TEST_F(SceneTest, BothGatherEntryPointsValidateHandlesAndDirtyBeforeNullCacheAnd
         EXPECT_EQ(outBatches[0].CachedCommand.Get(), &CachedCommand(acceptedBatch));
         EXPECT_EQ(outBatches[0].SortKey, (uint64_t{5} << 32) | 11u);
 
-        // Primitive 入口
         const array<PrimitiveHandle, 2> primReqs{primAccepted, primFilteredTail};
         vector<VisibleMeshDrawCommand> outPrims;
         ASSERT_TRUE(_world.GatherVisiblePrimitives(Pass, primReqs, outPrims));

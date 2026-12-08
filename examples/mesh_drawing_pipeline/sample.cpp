@@ -54,6 +54,11 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
     stream.Buffer = gpu.VertexBuffer.Get();
     stream.Size = sizeof(vertices);
     vertexInput.Streams.push_back(stream);
+    VertexInputStream instanceStream;
+    instanceStream.Binding = 1;
+    instanceStream.Buffer = gpu.InstanceBuffer.Get();
+    instanceStream.Size = gpu.InstanceBuffer->GetDesc().Size;
+    vertexInput.Streams.push_back(instanceStream);
     if (!gpu.CreatePipelines(vertexInput, gpu.OpaqueMaterial) ||
         !gpu.CreatePipelines(vertexInput, gpu.TwoSidedMaterial) ||
         !gpu.CreatePipelines(vertexInput, gpu.TransparentMaterial)) return 3;
@@ -119,11 +124,11 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
             MeshBatch batch;
             batch.Material = materials[cube.MaterialSlots[section.MaterialSlot]];
             batch.VertexInput = &vertexInput;
-            batch.Elements.push_back(MeshBatchElement{
+            batch.Element = MeshBatchElement{
                 .IndexBuffer = gpu.IndexBuffer.Get(),
                 .FirstIndex = section.FirstIndex,
                 .IndexCount = section.IndexCount,
-                .VertexOffset = section.VertexOffset});
+                .VertexOffset = section.VertexOffset};
             const auto batchHandle = scene.AddMeshBatch(handle, std::move(batch));
             if (!batchHandle.IsValid()) return 4;
             policies.push_back({batchHandle, cube.SectionPasses[sectionIndex], cube.Name});

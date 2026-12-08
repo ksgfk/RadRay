@@ -386,6 +386,63 @@ TEST_P(BufferUploadGpuTest, ManySmallMixedUploadsAndOverlappingTilesReadBack) {
     EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *texture, TextureState::ShaderRead)), expected);
 }
 
+TEST_P(BufferUploadGpuTest, ScatterUploadBuffersAndCopyBufferUseStagingPoolAndReadBack) {
+    auto& device = GetDevice();
+    auto& queue = gpu::test::DirectQueue(device);
+    DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &queue};
+    auto a = GpuBuffer::Create(device, {.Size = 64, .Usage = BufferUse::CopySource | BufferUse::Vertex}).Unwrap();
+    auto b = GpuBuffer::Create(device, {.Size = 64, .Usage = BufferUse::CopySource | BufferUse::Vertex}).Unwrap();
+    auto c = GpuBuffer::Create(device, {.Size = 64, .Usage = BufferUse::CopySource | BufferUse::Vertex}).Unwrap();
+    auto readA = gpu::test::CreateReadbackBuffer(device, 64).Unwrap();
+    auto readB = gpu::test::CreateReadbackBuffer(device, 64).Unwrap();
+    auto readC = gpu::test::CreateReadbackBuffer(device, 64).Unwrap();
+    const array<uint32_t, 12> packed{1, 2, 3, 4, 10, 20, 30, 40, 100, 200, 300, 400};
+    const array<uint32_t, 4> zeros{0, 0, 0, 0};
+    const array<BufferRange, 2> rangesA{BufferRange{0, 16}, BufferRange{32, 16}};
+    const array<BufferRange, 1> rangesB{BufferRange{16, 16}};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    auto* runner = pipeline.get();
+    runner->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto ha = graph.ImportPersistentOwned(a);
+        const auto hb = graph.ImportPersistentOwned(b);
+        const auto hc = graph.ImportPersistentOwned(c);
+        const auto rbA = graph.ImportBuffer(readA.get(), BufferState::HostRead, BufferState::HostRead);
+        const auto rbB = graph.ImportBuffer(readB.get(), BufferState::HostRead, BufferState::HostRead);
+        const auto rbC = graph.ImportBuffer(readC.get(), BufferState::HostRead, BufferState::HostRead);
+        graph.UploadBuffer(ha, 16, RDGUploadSource::BorrowedBytes(std::as_bytes(std::span{zeros})));
+        graph.UploadBuffer(ha, 48, RDGUploadSource::BorrowedBytes(std::as_bytes(std::span{zeros})));
+        const array<RDGBufferUploadDestination, 2> dests{
+            RDGBufferUploadDestination{ha, rangesA},
+            RDGBufferUploadDestination{hb, rangesB},
+        };
+        graph.UploadBuffers(dests, RDGUploadSource::BorrowedBytes(std::as_bytes(std::span{packed})));
+        graph.CopyBuffer(ha, 0, hc, 0, 64);
+        graph.CopyBuffer(ha, 0, rbA, 0, 64);
+        graph.CopyBuffer(hb, 0, rbB, 0, 64);
+        graph.CopyBuffer(hc, 0, rbC, 0, 64);
+        graph.MarkOutput(rbA);
+        graph.MarkOutput(rbB);
+        graph.MarkOutput(rbC);
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    const auto usage = runner->GetUploadPageUsage(slot);
+    EXPECT_GT(usage.StagingUsed, 0u);
+    EXPECT_EQ(usage.DynamicUsed, 0u);
+    scheduler->WaitIdle();
+    const auto outA = gpu::test::FromBytes<uint32_t>(gpu::test::MapAndRead(*readA));
+    const auto outB = gpu::test::FromBytes<uint32_t>(gpu::test::MapAndRead(*readB));
+    const auto outC = gpu::test::FromBytes<uint32_t>(gpu::test::MapAndRead(*readC));
+    const vector<uint32_t> expectedA{1, 2, 3, 4, 0, 0, 0, 0, 10, 20, 30, 40, 0, 0, 0, 0};
+    EXPECT_EQ(outA, expectedA);
+    EXPECT_EQ(outC, expectedA);
+    EXPECT_EQ(outB[4], 100u);
+    EXPECT_EQ(outB[5], 200u);
+    EXPECT_EQ(outB[6], 300u);
+    EXPECT_EQ(outB[7], 400u);
+}
+
 TEST_P(BufferUploadGpuTest, ExternalSubmissionPublishesCopyDestinationForRdgReadback) {
     auto& device = GetDevice();
     auto& queue = gpu::test::DirectQueue(device);

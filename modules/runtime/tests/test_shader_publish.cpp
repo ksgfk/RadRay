@@ -63,7 +63,7 @@ protected:
         MeshBatch batch;
         batch.Material = _proxies[0];
         batch.VertexInput = &_input;
-        batch.Elements.push_back({.IndexBuffer = &_indices, .IndexCount = 3});
+        batch.Element = {.IndexBuffer = &_indices, .IndexCount = 3};
         _policies[0] = {_world.AddMeshBatch(primitive, std::move(batch)), PassParticipation::DepthAndColor, "fixture"};
         _processor = make_unique<DepthPassProcessor>(_world, *_resources.Assets, _resources.Pipelines, _policies,
                                                     MaterialTagFilter{&_resources.MaterialTags, _resources.OpaqueTag, "opaque"});

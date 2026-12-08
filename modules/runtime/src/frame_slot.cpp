@@ -21,7 +21,6 @@ void MeshPassFrameDrawList::SetSortMode(MeshPassSortMode mode) noexcept {
 MeshPassFrameDrawList::MeshPassFrameDrawList(MeshPassFrameDrawList&& other) noexcept
     : VisibleCommands(std::move(other.VisibleCommands)),
       DynamicContext(std::move(other.DynamicContext)),
-      IndirectDraws(std::move(other.IndirectDraws)),
       _scratchCommands(std::move(other._scratchCommands)) {
     DynamicContext.BindVisibleCommands(VisibleCommands);
 }
@@ -30,7 +29,6 @@ MeshPassFrameDrawList& MeshPassFrameDrawList::operator=(MeshPassFrameDrawList&& 
     if (this != &other) {
         VisibleCommands = std::move(other.VisibleCommands);
         DynamicContext = std::move(other.DynamicContext);
-        IndirectDraws = std::move(other.IndirectDraws);
         _scratchCommands = std::move(other._scratchCommands);
         DynamicContext.BindVisibleCommands(VisibleCommands);
     }
@@ -93,7 +91,6 @@ bool MeshPassFrameDrawList::Submit(gpu::GraphicsCommandEncoder& encoder, const M
 void MeshPassFrameDrawList::Clear() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.Clear");
     VisibleCommands.clear();
-    IndirectDraws.Clear();
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.ClearDynamic");
         DynamicContext.Clear();

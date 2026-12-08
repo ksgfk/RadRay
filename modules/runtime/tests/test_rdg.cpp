@@ -9,7 +9,6 @@
 #include <radray/runtime/rdg.h>
 #include <radray/runtime/render_graph_pipeline.h>
 #include <radray/runtime/scene.h>
-#include <radray/runtime/geometry_buffer_pool.h>
 #include <radray/runtime/gpu_resource.h>
 
 #include "test_fakes.h"
@@ -1013,102 +1012,33 @@ TEST_F(RDGExecutionTest, CombinesRepeatedReadOnlyBufferAccessesAndRestoresBounda
     EXPECT_EQ(barriers[1].After, BufferStates{BufferState::Common});
 }
 
-TEST(RenderGraphFramePipeline, ExtractedGeometryUsesPageDeclaredWhileEmpty) {
-    class LateGeometryPipeline final : public RenderGraphFramePipeline {
-    public:
-        LateGeometryPipeline(DeviceContext& context, IndexBufferPool& pool) : RenderGraphFramePipeline(context, 1), _pool(pool) {}
-        void Wait(FrameSlot&) noexcept override {}
-        std::optional<IndexBufferSubAllocation> Geometry;
-
-    private:
-        void ExtractFrameData(FrameSlot&) noexcept override {}
-        void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
-            const auto color = graph.CreateTexture(ColorDescriptor());
-            auto pass = graph.AddRasterPass("late geometry", MeshPassId{0}, +[](const MeshPassId& id, RDGRasterPassContext& ctx) noexcept { return SubmitMeshDrawCommands(ctx.GetEncoder(), ctx.GetVisibleCommands(id)); });
-            pass.UseMeshPass({0}).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).NeverCull();
-            _pool.AddPassReadAccess(graph, pass);
-        }
-        void ExtractMeshPass(MeshPassId, FrameSlot&, MeshPassFrameDrawList& list) noexcept override {
-            Geometry = _pool.Allocate(3);
-            ASSERT_TRUE(Geometry);
-            _command.Pipeline = &_pipeline;
-            _command.IndexBuffer = Geometry->GetIndexBufferView();
-            _command.IndexCount = Geometry->GetIndexCount();
-            list.VisibleCommands.push_back({.CachedCommand = &_command});
-        }
-        bool SubmitFrame(FrameSlot&, RDGSubmitPlan&) noexcept override { return true; }
-        IndexBufferPool& _pool;
-        FakePipeline _pipeline;
-        MeshDrawCommand _command;
-    };
-
-    Probe trace;
-    auto device = make_shared<ProbeDevice>(trace);
-    DeviceContext context{device, &device->Queue};
-    auto pool = IndexBufferPool::Create(*device, {.PageIndexCapacity = 3});
-    ASSERT_TRUE(pool);
-    auto first = pool->Allocate(3);
-    auto middle = pool->Allocate(3);
-    auto last = pool->Allocate(3);
-    ASSERT_TRUE(first && middle && last);
-    auto removed = middle->GetGpuBuffer();
-    middle.reset();
-    ASSERT_EQ(pool->TrimEmptyPages(), 1u);
-    auto owner = last->GetGpuBuffer();
-    owner->CommitSubmittedState(BufferState::CopyDestination);
-    last.reset();
-    auto pipeline = make_unique<LateGeometryPipeline>(context, *pool);
-    auto* observed = pipeline.get();
-    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
-    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
-    scheduler->WaitIdle();
-    ASSERT_TRUE(observed->Geometry);
-    EXPECT_EQ(observed->Geometry->GetGpuBuffer(), owner);
-    vector<BarrierBufferDescriptor> transitions;
-    for (const auto& barrier : trace.Barriers) {
-        const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier);
-        if (buffer) {
-            EXPECT_NE(buffer->Target, removed->GetBuffer());
-            if (buffer->Target == owner->GetBuffer()) transitions.push_back(*buffer);
-        }
-    }
-    ASSERT_EQ(transitions.size(), 2u);
-    EXPECT_EQ(transitions[0].Before, BufferStates{BufferState::CopyDestination});
-    EXPECT_EQ(transitions[0].After, BufferStates{BufferState::Index});
-    EXPECT_EQ(transitions[1].Before, transitions[0].After);
-    EXPECT_EQ(transitions[1].After, BufferStates{BufferState::Common});
-}
-
-TEST_F(RDGExecutionTest, GeometryPoolsShareUploadBoundaryAcrossUploadOnlyAndDrawFrames) {
-    const array layouts{VertexBufferLayout{0, 12, VertexStepMode::Vertex}};
-    const array attributes{VertexInputAttribute{0, 0, "POSITION", 0, VertexFormat::FLOAT32X3}};
-    auto vertices = VertexBufferPool::Create(*_device, {.VertexStride = 12, .PageVertexCapacity = 3, .AdditionalUsage = BufferUse::Resource, .Layouts = layouts, .Attributes = attributes});
-    auto indices = IndexBufferPool::Create(*_device, {.PageIndexCapacity = 3});
-    ASSERT_TRUE(vertices && indices);
-    auto v = vertices->Allocate(3);
-    auto i = indices->Allocate(3);
-    ASSERT_TRUE(v && i);
+TEST_F(RDGExecutionTest, PersistentBuffersShareUploadBoundaryAcrossUploadOnlyAndDrawFrames) {
+    auto vbOwner = GpuBuffer::Create(*_device, {.Size = 36, .Usage = BufferUse::Vertex | BufferUse::Resource}).Unwrap();
+    auto ibOwner = GpuBuffer::Create(*_device, {.Size = 12, .Usage = BufferUse::Index}).Unwrap();
     const array<byte, 36> vertexBytes{byte{42}};
     const array<uint32_t, 3> indexBytes{0, 1, 2};
     bool draw = false;
     _setup = [&](RDGBuilder& graph) {
         if (!draw) {
-            const auto vb = graph.ImportPersistentOwned(v->GetGpuBuffer());
-            const auto ib = graph.ImportPersistentOwned(i->GetGpuBuffer());
-            graph.UploadBuffer(vb, v->GetByteOffset(), RDGUploadSource::BorrowedBytes(vertexBytes));
-            graph.UploadBuffer(ib, i->GetByteOffset(), RDGUploadSource::BorrowedBytes(std::as_bytes(std::span{indexBytes})));
+            const auto vb = graph.ImportPersistentOwned(vbOwner);
+            const auto ib = graph.ImportPersistentOwned(ibOwner);
+            graph.UploadBuffer(vb, 0, RDGUploadSource::BorrowedBytes(vertexBytes));
+            graph.UploadBuffer(ib, 0, RDGUploadSource::BorrowedBytes(std::as_bytes(std::span{indexBytes})));
             graph.MarkOutput(vb);
             graph.MarkOutput(ib);
             return;
         }
         const auto color = graph.CreateTexture(ColorDescriptor());
+        const auto vb = graph.ImportPersistentOwned(vbOwner);
+        const auto ib = graph.ImportPersistentOwned(ibOwner);
         {
             struct PassData {};
-            auto pass = graph.AddRasterPass("pooled geometry", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
+            auto pass = graph.AddRasterPass("persistent geometry", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
 
-            pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store).NeverCull();
-            vertices->AddPassReadAccess(graph, pass, BufferState::Vertex | BufferState::ShaderRead);
-            indices->AddPassReadAccess(graph, pass);
+            pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
+                .ReadBuffer(vb, BufferState::Vertex | BufferState::ShaderRead)
+                .ReadBuffer(ib, BufferState::Index)
+                .NeverCull();
         };
     };
     RunGraph();
@@ -1116,17 +1046,17 @@ TEST_F(RDGExecutionTest, GeometryPoolsShareUploadBoundaryAcrossUploadOnlyAndDraw
     draw = true;
     _trace.Barriers.clear();
     RunGraph();
-    uint32_t pooledTransitions = 0;
+    uint32_t transitions = 0;
     for (const auto& barrier : _trace.Barriers) {
         if (const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier)) {
-            if (buffer->Target == v->GetBuffer()) {
+            if (buffer->Target == vbOwner->GetBuffer()) {
                 EXPECT_TRUE(buffer->Before == BufferState::Common || buffer->After == BufferState::Common);
                 EXPECT_TRUE(buffer->Before == (BufferState::Vertex | BufferState::ShaderRead) || buffer->After == (BufferState::Vertex | BufferState::ShaderRead));
             }
-            ++pooledTransitions;
+            ++transitions;
         }
     }
-    EXPECT_EQ(pooledTransitions, 4u);
+    EXPECT_EQ(transitions, 4u);
     _scheduler->WaitIdle();
 }
 
@@ -2319,7 +2249,7 @@ TEST(RenderGraphFramePipeline, ExplicitSceneInputsCoexistWithCustomRdgPassAndMay
         MeshBatch batch;
         batch.VertexInput = &input;
         batch.Material = scene.AddMaterial({});
-        batch.Elements.push_back({.IndexBuffer = &indices, .IndexStride = 4, .IndexCount = 3});
+        batch.Element = {.IndexBuffer = &indices, .IndexStride = 4, .IndexCount = 3};
         EXPECT_TRUE(scene.AddMeshBatch(primitive, std::move(batch)).IsValid());
         return primitive;
     };
@@ -3917,75 +3847,6 @@ TEST(RDGTransientPool, EvictsUnusedResourcesAndViewsAfterEightFramesAndBucketsBu
     EXPECT_EQ(bigger.Buffer->GetDesc().Size, k514MiB);
 }
 
-TEST(RDG, IndirectGeneratorPrepareLayoutFailureStopsPrepareBeforeWrite) {
-    struct ArgsGen {
-        MeshPassId Pass{};
-        uint64_t MaxBytes{0};
-        uint32_t* WriteCalls{nullptr};
-    };
-    const MeshPassId passId{0};
-    FakePipeline pipeline;
-    FakeBuffer indices{128, BufferUse::Index};
-
-    const auto runBadCase = [&](VisibleMeshDrawCommand badVisible) {
-        Probe trace;
-        auto device = make_shared<ProbeDevice>(trace);
-        DeviceContext context{device, &device->Queue};
-        auto scheduler = FrameScheduler::Create(context, make_unique<CallbackPipeline>(), 1).Unwrap();
-        RDGTransientResourcePool pool{*device};
-        StagingBufferPool staging{*device, 256};
-        DynamicBufferArena uploads{*device, 256};
-
-        uint32_t writeCalls = 0;
-        auto& slot = scheduler->BeginFrame();
-        RDGBuilder graph{slot};
-        const auto color = graph.CreateTexture(ColorDescriptor());
-        const uint64_t maxBytes = sizeof(DrawIndexedIndirectArguments);
-        const auto argsBuf = graph.CreateDynamicBuffer(
-            RDGDynamicBufferDescriptor{.MaxSize = maxBytes, .Usage = BufferUse::Indirect},
-            RDGUploadSource::Generated(
-                maxBytes,
-                ArgsGen{passId, maxBytes, &writeCalls},
-                +[](const ArgsGen& data, RDGUploadWriteContext&) noexcept {
-                    ++(*data.WriteCalls);
-                    return true;
-                },
-                +[](ArgsGen& data, RDGUploadPrepareContext& ctx) noexcept -> uint64_t {
-                    auto& list = ctx.GetPassDrawList(data.Pass);
-                    list.IndirectDraws.Clear();
-                    MeshPassIndirectDrawCounts counts{};
-                    if (!CountMeshPassIndirectDraws(list.VisibleCommands, counts)) return data.MaxBytes + 1;
-                    return uint64_t{counts.IndexedArgumentCount} * sizeof(DrawIndexedIndirectArguments);
-                }));
-        graph.AddRasterPass("mdi bad", uint32_t{0}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; })
-            .UseMeshPass(passId)
-            .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-            .ReadBuffer(argsBuf, BufferState::Indirect)
-            .NeverCull();
-        auto compiled = graph.Compile();
-        ASSERT_TRUE(compiled);
-
-        slot.GetPassDrawList(passId).VisibleCommands.push_back(badVisible);
-        pool.BeginFrame();
-        staging.BeginFrame();
-        uploads.BeginFrame();
-        EXPECT_FALSE(compiled->Prepare(slot, pool, staging, uploads));
-        EXPECT_EQ(writeCalls, 0u);
-        scheduler->WaitIdle();
-    };
-
-    // 1. 默认构造空 CachedCommand。
-    runBadCase(VisibleMeshDrawCommand{});
-
-    // 2. ValidElementMask = 0b0101 但缺失 ExtraElements。
-    MeshDrawCommand badMask{};
-    badMask.Pipeline = &pipeline;
-    badMask.IndexBuffer = {&indices, 0, 4};
-    badMask.IndexCount = 3;
-    badMask.ValidElementMask = 5;
-    runBadCase(VisibleMeshDrawCommand{.CachedCommand = &badMask});
-}
-
 TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMaxCount) {
     class FallbackPipeline final : public RenderGraphFramePipeline {
     public:
@@ -4067,100 +3928,6 @@ TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMa
             EXPECT_FALSE(alloc.Usage.HasFlag(BufferUse::Indirect));
         }
     }
-}
-
-TEST(RDG, BatchLevelIndirectFallbackSplitsZeroAndNonZeroFirstInstanceBatches) {
-    struct ArgsGen {
-        MeshPassId Pass{};
-        uint64_t MaxBytes{0};
-    };
-    class BatchFallbackPipeline final : public RenderGraphFramePipeline {
-    public:
-        BatchFallbackPipeline(DeviceContext& device, const MeshDrawCommand& cmd0, const MeshDrawCommand& cmd1)
-            : RenderGraphFramePipeline(device, 1, 1024), _cmd0(cmd0), _cmd1(cmd1) {}
-        void Wait(FrameSlot&) noexcept override {}
-
-        uint32_t DirectDraws{0};
-        uint32_t IndirectBatches{0};
-        uint32_t IndirectDrawCount{0};
-
-    private:
-        void ExtractFrameData(FrameSlot&) noexcept override {}
-        void ExtractMeshPass(MeshPassId, FrameSlot&, MeshPassFrameDrawList& drawList) noexcept override {
-            drawList.VisibleCommands.push_back({.SortKey = 0, .CachedCommand = &_cmd0, .FirstInstance = 0, .InstanceCount = 1});
-            drawList.VisibleCommands.push_back({.SortKey = 1, .CachedCommand = &_cmd0, .FirstInstance = 0, .InstanceCount = 1});
-            drawList.VisibleCommands.push_back({.SortKey = 2, .CachedCommand = &_cmd1, .FirstInstance = 1, .InstanceCount = 1});
-        }
-        void SetupGraph(RDGBuilder& graph, FrameSlot& slot) noexcept override {
-            const uint64_t maxBytes = 4 * sizeof(DrawIndexedIndirectArguments);
-            const auto args = graph.CreateDynamicBuffer(
-                RDGDynamicBufferDescriptor{.MaxSize = maxBytes, .Usage = BufferUse::Indirect},
-                RDGUploadSource::Generated(
-                    maxBytes,
-                    ArgsGen{{0}, maxBytes},
-                    +[](const ArgsGen&, RDGUploadWriteContext&) noexcept { return true; },
-                    +[](ArgsGen& data, RDGUploadPrepareContext& ctx) noexcept -> uint64_t {
-                        auto& list = ctx.GetPassDrawList(data.Pass);
-                        list.IndirectDraws.Clear();
-                        MeshPassIndirectDrawCounts counts{};
-                        if (!CountMeshPassIndirectDraws(list.VisibleCommands, counts)) return data.MaxBytes + 1;
-                        return uint64_t{counts.IndexedArgumentCount} * sizeof(DrawIndexedIndirectArguments);
-                    }));
-            const auto color = graph.CreateTexture(ColorDescriptor());
-            struct PassData {
-                BatchFallbackPipeline* Self;
-                FrameSlot* Slot;
-                RDGBufferHandle Args;
-            };
-            graph.AddRasterPass("batch fallback", PassData{this, &slot, args}, +[](const PassData& data, RDGRasterPassContext& ctx) noexcept {
-                auto& list = data.Slot->GetPassDrawList({0});
-                if (!BuildMeshPassIndirectDraws(list.VisibleCommands, list.IndirectDraws)) return false;
-                const auto slice = ctx.ResolveBuffer(data.Args);
-                const bool ok = SubmitMeshPassIndirectDraws(
-                    ctx.GetEncoder(), list.VisibleCommands, list.IndirectDraws, slice, {}, data.Slot->GetDevice().GetCapabilities());
-                auto& enc = static_cast<RecordingEncoder&>(ctx.GetEncoder());
-                data.Self->DirectDraws = static_cast<uint32_t>(enc.Draws.size());
-                data.Self->IndirectBatches = static_cast<uint32_t>(enc.IndexedIndirectDraws.size());
-                for (const auto& draw : enc.IndexedIndirectDraws) data.Self->IndirectDrawCount += draw.Count;
-                return ok;
-            })
-                .UseMeshPass({0})
-                .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-                .ReadBuffer(args, BufferState::Indirect)
-                .NeverCull();
-        }
-        bool SubmitFrame(FrameSlot&, RDGSubmitPlan&) noexcept override { return true; }
-
-        const MeshDrawCommand& _cmd0;
-        const MeshDrawCommand& _cmd1;
-    };
-
-    FakePipeline pipelineObj;
-    FakeBuffer indices{128, BufferUse::Index};
-    MeshDrawCommand cmd0{};
-    cmd0.Pipeline = &pipelineObj;
-    cmd0.IndexBuffer = {&indices, 0, 4};
-    cmd0.IndexCount = 3;
-    cmd0.StencilReference = 0;
-
-    MeshDrawCommand cmd1 = cmd0;
-    cmd1.StencilReference = 1;
-
-    Probe trace;
-    auto device = make_shared<ProbeDevice>(trace);
-    device->Capabilities.Features.IndirectDraw = true;
-    device->Capabilities.Features.IndirectFirstInstance = false;
-    device->Capabilities.Limits.MaxDrawIndirectCount = 16;
-    DeviceContext context{device, &device->Queue};
-    auto pipeOwner = make_unique<BatchFallbackPipeline>(context, cmd0, cmd1);
-    auto* pipe = pipeOwner.get();
-    auto scheduler = FrameScheduler::Create(context, std::move(pipeOwner), 1).Unwrap();
-    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
-    scheduler->WaitIdle();
-
-    EXPECT_EQ(pipe->IndirectBatches, 1u);
-    EXPECT_EQ(pipe->IndirectDrawCount, 2u);
-    EXPECT_EQ(pipe->DirectDraws, 1u);
 }
 
 TEST(RDG, AccessTableSlotBucketsDistinguishHighBitBufferFromTextureZeroAndRespectThresholds) {
@@ -4456,4 +4223,100 @@ TEST(RDG, Sparse1024CopyPassesReadingHighIndexBufferDoNotAllocateBuckets) {
     measurePeakBytes(true, peakHigh);
     EXPECT_GT(peakLow, 0u);
     EXPECT_EQ(peakHigh, peakLow);
+}
+
+TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    {
+        RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
+        FakeBuffer src{32, BufferUse::CopySource};
+        FakeBuffer dst{32, BufferUse::CopyDestination};
+        const auto s = graph.ImportBuffer(&src, BufferState::Common);
+        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        graph.CopyBuffer(s, 0, d, 0, 16);
+        graph.CopyBuffer(s, 0, d, 0, 0);
+        graph.MarkOutput(d);
+        EXPECT_TRUE(graph.Compile());
+        scheduler->RunFrame();
+    }
+    {
+        RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
+        FakeBuffer both{32, BufferUse::CopySource | BufferUse::CopyDestination};
+        const auto h = graph.ImportBuffer(&both, BufferState::Common);
+        graph.CopyBuffer(h, 0, h, 16, 16);
+        EXPECT_FALSE(graph.Compile());
+        scheduler->RunFrame();
+    }
+    {
+        RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
+        FakeBuffer src{32, BufferUse::CopySource};
+        FakeBuffer dst{32, BufferUse::CopyDestination};
+        const auto s = graph.ImportBuffer(&src, BufferState::Common);
+        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        graph.CopyBuffer(s, 2, d, 0, 16);
+        EXPECT_FALSE(graph.Compile());
+        scheduler->RunFrame();
+    }
+    {
+        RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
+        FakeBuffer dst{32, BufferUse::CopyDestination};
+        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        const array<BufferRange, 1> ranges{BufferRange{0, 20}};
+        const array<RDGBufferUploadDestination, 1> dests{RDGBufferUploadDestination{d, ranges}};
+        const array<byte, 16> small{};
+        graph.UploadBuffers(dests, RDGUploadSource::BorrowedBytes(small));
+        EXPECT_FALSE(graph.Compile());
+        scheduler->RunFrame();
+    }
+    {
+        RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
+        FakeBuffer a{64, BufferUse::CopyDestination};
+        FakeBuffer b{64, BufferUse::CopyDestination};
+        const auto ha = graph.ImportBuffer(&a, BufferState::Common);
+        const auto hb = graph.ImportBuffer(&b, BufferState::Common);
+        const array<BufferRange, 2> rangesA{BufferRange{0, 16}, BufferRange{32, 16}};
+        const array<BufferRange, 1> rangesB{BufferRange{8, 16}};
+        const array<RDGBufferUploadDestination, 2> dests{
+            RDGBufferUploadDestination{ha, rangesA},
+            RDGBufferUploadDestination{hb, rangesB},
+        };
+        const array<byte, 48> payload{};
+        graph.UploadBuffers(dests, RDGUploadSource::BorrowedBytes(payload));
+        graph.MarkOutput(ha);
+        graph.MarkOutput(hb);
+        EXPECT_TRUE(graph.Compile());
+        scheduler->RunFrame();
+    }
+}
+
+TEST_F(RDGExecutionTest, ScatterUploadBuffersAndCopyBufferEmitExpectedCopiesAndBarriers) {
+    auto a = GpuBuffer::Create(*_device, {.Size = 64, .Usage = BufferUse::CopySource | BufferUse::Vertex}).Unwrap();
+    auto b = GpuBuffer::Create(*_device, {.Size = 64, .Usage = BufferUse::CopySource | BufferUse::Vertex}).Unwrap();
+    auto c = GpuBuffer::Create(*_device, {.Size = 64, .Usage = BufferUse::Vertex}).Unwrap();
+    array<byte, 48> payload{};
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = byte{static_cast<uint8_t>(i + 1)};
+    const array<BufferRange, 2> rangesA{BufferRange{0, 16}, BufferRange{32, 16}};
+    const array<BufferRange, 1> rangesB{BufferRange{16, 16}};
+    const array<byte, 16> overlapPatch{byte{0xEE}};
+    _setup = [&](RDGBuilder& graph) {
+        const auto ha = graph.ImportPersistentOwned(a);
+        const auto hb = graph.ImportPersistentOwned(b);
+        const auto hc = graph.ImportPersistentOwned(c);
+        const array<RDGBufferUploadDestination, 2> dests{
+            RDGBufferUploadDestination{ha, rangesA},
+            RDGBufferUploadDestination{hb, rangesB},
+        };
+        graph.UploadBuffers(dests, RDGUploadSource::BorrowedBytes(payload));
+        graph.UploadBuffer(ha, 0, RDGUploadSource::BorrowedBytes(overlapPatch));
+        graph.CopyBuffer(ha, 0, hc, 0, 64);
+        graph.MarkOutput(hb);
+        graph.MarkOutput(hc);
+    };
+    RunGraph();
+    EXPECT_EQ(_trace.Copies, 5u);
+    EXPECT_EQ(a->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(b->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(c->GetSubmittedState(), BufferStates{BufferState::Common});
+    _scheduler->WaitIdle();
 }

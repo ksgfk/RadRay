@@ -66,13 +66,21 @@ struct RDGUserPass {
     std::optional<Rect> RenderArea{};
 };
 
+struct RDGScatterRange {
+    uint32_t BufferIndex{0};
+    gpu::BufferRange Range{};
+};
+
 struct RDGUpload {
     RDGUploadSource Source;
-    RDGAccess Access;
+    RDGAccess Access{};
     uint64_t UploadOffset{0};
     uint64_t SourceRowPitch{0};
     gpu::TextureRegion2D Region{};
     uint32_t SourceRowsPerImage{0};
+    std::pmr::vector<RDGAccess> ScatterAccesses;
+    std::pmr::vector<RDGScatterRange> ScatterRanges;
+    uint64_t TotalBytes{0};
 };
 
 struct RDGPass {
@@ -242,11 +250,19 @@ const RDGUserPass& User(const RDGData& data, const RDGPass& pass) noexcept { ret
 RDGUpload& Upload(RDGData& data, const RDGPass& pass) noexcept { return data.Uploads[pass.Payload]; }
 const RDGUpload& Upload(const RDGData& data, const RDGPass& pass) noexcept { return data.Uploads[pass.Payload]; }
 std::span<const RDGAccess> Accesses(const RDGData& data, const RDGPass& pass) noexcept {
-    if (IsUpload(pass)) return {&Upload(data, pass).Access, 1};
+    if (IsUpload(pass)) {
+        const auto& upload = Upload(data, pass);
+        return upload.ScatterAccesses.empty() ? std::span<const RDGAccess>{&upload.Access, 1}
+                                              : std::span<const RDGAccess>{upload.ScatterAccesses};
+    }
     return User(data, pass).AccessTable.Accesses;
 }
 std::string_view PassName(const RDGData& data, const RDGPass& pass) noexcept {
-    if (IsUpload(pass)) return Upload(data, pass).Access.Texture ? "UploadTexture" : "UploadBuffer";
+    if (IsUpload(pass)) {
+        const auto& upload = Upload(data, pass);
+        if (!upload.ScatterRanges.empty()) return "UploadBuffers";
+        return upload.Access.Texture ? "UploadTexture" : "UploadBuffer";
+    }
     return User(data, pass).Name;
 }
 RDGPreparedUpload& Prepared(RDGExecution& execution, const RDGPass& pass) noexcept { return execution.PreparedUploads[pass.PreparedUpload]; }
@@ -1051,18 +1067,51 @@ void RDGStateTracker::PrepareBarriers(StagingBufferPool& staging, DynamicBufferA
                         stamp = groupIndex;
                         continue;
                     }
-                    uint64_t begin = Upload(_data, pass).UploadOffset, end = begin + preparedUploads[pass.PreparedUpload].ActualSize, subresource = 0;
+                    const auto& upload = Upload(_data, pass);
+                    auto& barriers = stamp == groupIndex ? preparedUploads[pass.PreparedUpload].Barriers : group.Barriers;
+                    if (!upload.ScatterRanges.empty()) {
+                        auto& ranges = writtenRanges[{static_cast<uint32_t>(AccessIndex(_data, access)), 0}];
+                        bool overlap = false;
+                        for (const auto& item : upload.ScatterRanges) {
+                            if (item.BufferIndex != access.Index) continue;
+                            const uint64_t begin = item.Range.Offset;
+                            const uint64_t end = begin + item.Range.Size;
+                            auto next = ranges.lower_bound(begin);
+                            if (next != ranges.end() && next->first < end) overlap = true;
+                            if (next != ranges.begin() && std::prev(next)->second > begin) overlap = true;
+                            if (overlap) break;
+                        }
+                        if (stamp != groupIndex || overlap) {
+                            TransitionBuffer(access.Index, gpu::BufferStates{access.State}, true, barriers);
+                        }
+                        if (overlap) ranges.clear();
+                        for (const auto& item : upload.ScatterRanges) {
+                            if (item.BufferIndex != access.Index) continue;
+                            uint64_t begin = item.Range.Offset;
+                            uint64_t end = begin + item.Range.Size;
+                            auto it = ranges.lower_bound(begin);
+                            if (it != ranges.begin() && std::prev(it)->second >= begin) --it;
+                            while (it != ranges.end() && it->first <= end) {
+                                begin = std::min(begin, it->first);
+                                end = std::max(end, it->second);
+                                it = ranges.erase(it);
+                            }
+                            ranges.emplace(begin, end);
+                        }
+                        stamp = groupIndex;
+                        continue;
+                    }
+                    uint64_t begin = upload.UploadOffset, end = begin + preparedUploads[pass.PreparedUpload].ActualSize, subresource = 0;
                     if (access.Texture) {
-                        const auto width = std::max(1u, _data.Textures[access.Index].Desc.Width >> Upload(_data, pass).Region.MipLevel);
-                        begin = uint64_t{Upload(_data, pass).Region.Y} * width + Upload(_data, pass).Region.X;
-                        end = begin + uint64_t{Upload(_data, pass).Region.Height - 1} * width + Upload(_data, pass).Region.Width;
-                        subresource = (uint64_t{Upload(_data, pass).Region.ArrayLayer} << 32) | Upload(_data, pass).Region.MipLevel;
+                        const auto width = std::max(1u, _data.Textures[access.Index].Desc.Width >> upload.Region.MipLevel);
+                        begin = uint64_t{upload.Region.Y} * width + upload.Region.X;
+                        end = begin + uint64_t{upload.Region.Height - 1} * width + upload.Region.Width;
+                        subresource = (uint64_t{upload.Region.ArrayLayer} << 32) | upload.Region.MipLevel;
                     }
                     auto& ranges = writtenRanges[{static_cast<uint32_t>(AccessIndex(_data, access)), subresource}];
                     auto next = ranges.lower_bound(begin);
                     bool overlap = next != ranges.end() && next->first < end;
                     if (next != ranges.begin()) overlap |= std::prev(next)->second > begin;
-                    auto& barriers = stamp == groupIndex ? preparedUploads[pass.PreparedUpload].Barriers : group.Barriers;
                     if (stamp != groupIndex || overlap) {
                         if (access.Texture)
                             TransitionTexture(access.Index, static_cast<gpu::TextureState>(access.State), true, barriers);
@@ -1648,6 +1697,50 @@ RDGBufferHandle RDGBuilder::CreateDynamicBuffer(const RDGDynamicBufferDescriptor
     return handle;
 }
 
+RDGPassHandle RDGBuilder::CopyBuffer(RDGBufferHandle src, uint64_t srcOffset, RDGBufferHandle dst, uint64_t dstOffset, uint64_t size) {
+    RequireOpen(_data);
+    if (src.Index >= _data.Buffers.size() || dst.Index >= _data.Buffers.size() || src == dst) {
+        Fail(_data, "invalid buffer copy handles");
+        return {};
+    }
+    const auto& srcDesc = _data.Buffers[src.Index].Desc;
+    const auto& dstDesc = _data.Buffers[dst.Index].Desc;
+    const uint64_t alignment = std::max(uint64_t{1}, _data.Constraints.BufferCopyAlignment);
+    if (!srcDesc.Usage.HasFlag(gpu::BufferUse::CopySource) ||
+        !dstDesc.Usage.HasFlag(gpu::BufferUse::CopyDestination) ||
+        srcOffset % alignment || dstOffset % alignment ||
+        srcOffset > srcDesc.Size || size > srcDesc.Size - srcOffset ||
+        dstOffset > dstDesc.Size || size > dstDesc.Size - dstOffset) {
+        Fail(_data, "invalid buffer copy range, alignment or usage");
+        return {};
+    }
+    if (!size) return {};
+    struct Copy {
+        RDGBufferHandle Src;
+        RDGBufferHandle Dst;
+        uint64_t SrcOffset;
+        uint64_t DstOffset;
+        uint64_t Size;
+    };
+    auto pass = AddCopyPass(
+        "CopyBuffer",
+        Copy{src, dst, srcOffset, dstOffset, size},
+        +[](const Copy& copy, RDGCopyPassContext& ctx) noexcept {
+            const auto from = ctx.ResolveBuffer(copy.Src);
+            const auto to = ctx.ResolveBuffer(copy.Dst);
+            if (!from.Buffer || !to.Buffer ||
+                copy.SrcOffset > from.Size || copy.Size > from.Size - copy.SrcOffset ||
+                copy.DstOffset > to.Size || copy.Size > to.Size - copy.DstOffset) {
+                return false;
+            }
+            auto& cmd = ctx.GetCommandBuffer();
+            cmd.CopyBufferToBuffer(to.Buffer.Get(), to.Offset + copy.DstOffset, from.Buffer.Get(), from.Offset + copy.SrcOffset, copy.Size);
+            return cmd.IsValid();
+        });
+    pass.ReadBuffer(src).WriteBuffer(dst);
+    return pass.GetHandle();
+}
+
 RDGPassHandle RDGBuilder::UploadBuffer(RDGBufferHandle dst, uint64_t offset, RDGUploadSource source) {
     RequireOpen(_data);
     if (dst.Index >= _data.Buffers.size()) {
@@ -1665,8 +1758,66 @@ RDGPassHandle RDGBuilder::UploadBuffer(RDGBufferHandle dst, uint64_t offset, RDG
     if (!source.GetMaxSize() && !resource.Dynamic) return {};
     const bool host = desc.Usage.HasFlag(gpu::BufferUse::MapWrite);
     const auto payload = static_cast<uint32_t>(_data.Uploads.size());
-    _data.Uploads.push_back({std::move(source), {false, dst.Index, static_cast<uint32_t>(host ? gpu::BufferState::HostWrite : gpu::BufferState::CopyDestination), false, true, true}, offset});
+    _data.Uploads.push_back({std::move(source), {false, dst.Index, static_cast<uint32_t>(host ? gpu::BufferState::HostWrite : gpu::BufferState::CopyDestination), false, true, true}, offset, 0, {}, 0, std::pmr::vector<RDGAccess>{&_data.MemoryResource}, std::pmr::vector<RDGScatterRange>{&_data.MemoryResource}, 0});
     return {AddNode(_data, host ? RDGPassKind::HostWrite : RDGPassKind::Upload, payload)};
+}
+
+RDGPassHandle RDGBuilder::UploadBuffers(std::span<const RDGBufferUploadDestination> destinations, RDGUploadSource source) {
+    RequireOpen(_data);
+    const uint64_t alignment = std::max(uint64_t{1}, _data.Constraints.BufferCopyAlignment);
+    size_t rangeCount = 0;
+    uint64_t totalBytes = 0;
+    for (const auto& dest : destinations) {
+        if (dest.Buffer.Index >= _data.Buffers.size()) {
+            Fail(_data, "invalid scatter upload destination");
+            return {};
+        }
+        const auto& resource = _data.Buffers[dest.Buffer.Index];
+        const auto& desc = resource.Desc;
+        if (resource.Dynamic || desc.Memory != gpu::MemoryType::DeviceLocal || !desc.Usage.HasFlag(gpu::BufferUse::CopyDestination)) {
+            Fail(_data, "scatter upload requires device-local CopyDestination buffers");
+            return {};
+        }
+        for (const auto& range : dest.Ranges) {
+            if (range.Offset % alignment || range.Offset > desc.Size || range.Size > desc.Size - range.Offset) {
+                Fail(_data, "invalid scatter upload range or alignment");
+                return {};
+            }
+            if (!range.Size) continue;
+            if (range.Size > std::numeric_limits<uint64_t>::max() - totalBytes) {
+                Fail(_data, "scatter upload byte count overflow");
+                return {};
+            }
+            totalBytes += range.Size;
+            ++rangeCount;
+        }
+    }
+    if (totalBytes > source.GetMaxSize()) {
+        Fail(_data, "scatter upload source is smaller than destination ranges");
+        return {};
+    }
+    if (!totalBytes) return {};
+    std::pmr::vector<RDGAccess> scatterAccesses{&_data.MemoryResource};
+    std::pmr::vector<RDGScatterRange> scatterRanges{&_data.MemoryResource};
+    scatterAccesses.reserve(destinations.size());
+    scatterRanges.reserve(rangeCount);
+    for (const auto& dest : destinations) {
+        bool hasNonEmpty = false;
+        for (const auto& range : dest.Ranges) {
+            if (!range.Size) continue;
+            hasNonEmpty = true;
+            scatterRanges.push_back({dest.Buffer.Index, range});
+        }
+        if (!hasNonEmpty) continue;
+        const bool seen = std::any_of(scatterAccesses.begin(), scatterAccesses.end(),
+                                      [&](const RDGAccess& existing) { return existing.Index == dest.Buffer.Index; });
+        if (!seen) {
+            scatterAccesses.push_back({false, dest.Buffer.Index, static_cast<uint32_t>(gpu::BufferState::CopyDestination), false, true, true});
+        }
+    }
+    const auto payload = static_cast<uint32_t>(_data.Uploads.size());
+    _data.Uploads.push_back({std::move(source), {}, 0, 0, {}, 0, std::move(scatterAccesses), std::move(scatterRanges), totalBytes});
+    return {AddNode(_data, RDGPassKind::Upload, payload)};
 }
 
 RDGPassHandle RDGBuilder::UploadTexture(RDGTextureHandle dst, const gpu::TextureRegion2D& region, RDGTextureUploadSource source) {
@@ -1692,7 +1843,7 @@ RDGPassHandle RDGBuilder::UploadTexture(RDGTextureHandle dst, const gpu::Texture
         return {};
     }
     const auto payload = static_cast<uint32_t>(_data.Uploads.size());
-    _data.Uploads.push_back({std::move(source.Source), {true, dst.Index, static_cast<uint32_t>(gpu::TextureState::CopyDestination), false, true, true}, 0, pitch, region, imageRows});
+    _data.Uploads.push_back({std::move(source.Source), {true, dst.Index, static_cast<uint32_t>(gpu::TextureState::CopyDestination), false, true, true}, 0, pitch, region, imageRows, std::pmr::vector<RDGAccess>{&_data.MemoryResource}, std::pmr::vector<RDGScatterRange>{&_data.MemoryResource}, 0});
     return {AddNode(_data, RDGPassKind::Upload, payload)};
 }
 
@@ -2054,13 +2205,30 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
             if (pass.Kind != RDGPassKind::Upload && pass.Kind != RDGPassKind::HostWrite) continue;
             pass.PreparedUpload = static_cast<uint32_t>(execution.PreparedUploads.size());
             execution.PreparedUploads.push_back({.Barriers = std::pmr::vector<gpu::ResourceBarrierDescriptor>{&_data.MemoryResource}});
+            const auto& upload = Upload(_data, pass);
             Prepared(execution, pass).ActualSize = Upload(_data, pass).Source.PrepareLayout(layout);
-            if (Prepared(execution, pass).ActualSize > Upload(_data, pass).Source.GetMaxSize()) return false;
+            if (Prepared(execution, pass).ActualSize > upload.Source.GetMaxSize()) return false;
+            if (!upload.ScatterRanges.empty()) {
+                const auto actual = Prepared(execution, pass).ActualSize;
+                if (actual != upload.TotalBytes && actual != 0) return false;
+                if (!actual) {
+                    for (const auto& dstAccess : upload.ScatterAccesses) {
+                        const auto& resource = _data.Buffers[dstAccess.Index];
+                        if (!resource.Imported || resource.InitialState == gpu::BufferState::Undefined) return false;
+                    }
+                }
+                const uint64_t alignment = std::max(uint64_t{1}, constraints.BufferCopyAlignment);
+                for (const auto& item : upload.ScatterRanges) {
+                    const auto bufSize = sizes[item.BufferIndex];
+                    if (item.Range.Offset % alignment || item.Range.Offset > bufSize || item.Range.Size > bufSize - item.Range.Offset) return false;
+                }
+                continue;
+            }
             const auto& access = Accesses(_data, pass).front();
             if (access.Texture) {
-                if (Prepared(execution, pass).ActualSize != Upload(_data, pass).Source.GetMaxSize()) return false;
+                if (Prepared(execution, pass).ActualSize != upload.Source.GetMaxSize()) return false;
                 // 来源覆盖量包含行 padding；实际有效量只计算像素。
-                const auto& region = Upload(_data, pass).Region;
+                const auto& region = upload.Region;
                 const auto block = gpu::GetTextureFormatBlockInfo(_data.Textures[access.Index].Desc.Format);
                 Prepared(execution, pass).ActualSize = uint64_t{block.Columns(region.Width)} * block.Rows(region.Height) * region.Depth * block.BytesPerBlock;
             }
@@ -2070,8 +2238,8 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
                     sizes[access.Index] = Prepared(execution, pass).ActualSize;
                 else if (!Prepared(execution, pass).ActualSize && (!resource.Imported || resource.InitialState == gpu::BufferState::Undefined))
                     return false;
-                if (Upload(_data, pass).UploadOffset > sizes[access.Index] || Prepared(execution, pass).ActualSize > sizes[access.Index] - Upload(_data, pass).UploadOffset) return false;
-                if (pass.Kind == RDGPassKind::Upload && Upload(_data, pass).UploadOffset % std::max(uint64_t{1}, constraints.BufferCopyAlignment)) return false;
+                if (upload.UploadOffset > sizes[access.Index] || Prepared(execution, pass).ActualSize > sizes[access.Index] - upload.UploadOffset) return false;
+                if (pass.Kind == RDGPassKind::Upload && upload.UploadOffset % std::max(uint64_t{1}, constraints.BufferCopyAlignment)) return false;
             }
         }
     }
@@ -2281,13 +2449,24 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
                     result = User(_data, pass).CopyExecute.Get()(User(_data, pass).Callback.Get(), context);
                 } else if (Prepared(execution, pass).ActualSize) {
                     if (!Prepared(execution, pass).Barriers.empty()) command.ResourceBarrier(Prepared(execution, pass).Barriers);
-                    const auto& access = Accesses(_data, pass).front();
-                    if (access.Texture) {
-                        const auto& r = Upload(_data, pass).Region;
-                        result = command.CopyBufferToTextureRegion({Prepared(execution, pass).Staging.Buffer.Get(), execution.States.GetTexture(access.Index).Resource.Get(), {Prepared(execution, pass).Staging.Offset, Prepared(execution, pass).StagingPitch, r}});
+                    const auto& upload = Upload(_data, pass);
+                    if (!upload.ScatterRanges.empty()) {
+                        uint64_t stagingOffset = Prepared(execution, pass).Staging.Offset;
+                        auto* stagingBuffer = Prepared(execution, pass).Staging.Buffer.Get();
+                        for (const auto& item : upload.ScatterRanges) {
+                            const auto target = execution.Slices[item.BufferIndex];
+                            command.CopyBufferToBuffer(target.Buffer.Get(), target.Offset + item.Range.Offset, stagingBuffer, stagingOffset, item.Range.Size);
+                            stagingOffset += item.Range.Size;
+                        }
                     } else {
-                        const auto target = execution.Slices[access.Index];
-                        command.CopyBufferToBuffer(target.Buffer.Get(), target.Offset + Upload(_data, pass).UploadOffset, Prepared(execution, pass).Staging.Buffer.Get(), Prepared(execution, pass).Staging.Offset, Prepared(execution, pass).ActualSize);
+                        const auto& access = Accesses(_data, pass).front();
+                        if (access.Texture) {
+                            const auto& r = upload.Region;
+                            result = command.CopyBufferToTextureRegion({Prepared(execution, pass).Staging.Buffer.Get(), execution.States.GetTexture(access.Index).Resource.Get(), {Prepared(execution, pass).Staging.Offset, Prepared(execution, pass).StagingPitch, r}});
+                        } else {
+                            const auto target = execution.Slices[access.Index];
+                            command.CopyBufferToBuffer(target.Buffer.Get(), target.Offset + upload.UploadOffset, Prepared(execution, pass).Staging.Buffer.Get(), Prepared(execution, pass).Staging.Offset, Prepared(execution, pass).ActualSize);
+                        }
                     }
                 }
                 endPass(index);

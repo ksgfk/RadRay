@@ -40,7 +40,6 @@ public:
 
     vector<VisibleMeshDrawCommand> VisibleCommands;
     DynamicMeshPassDrawListContext DynamicContext;
-    PreparedMeshPassIndirectDraws IndirectDraws;
 
 private:
     vector<VisibleMeshDrawCommand> _scratchCommands;

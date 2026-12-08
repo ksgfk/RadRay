@@ -94,14 +94,15 @@ bool GpuResources::Initialize(gpu::GpuBackend backend, const std::filesystem::pa
     return true;
 }
 
-bool GpuResources::PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices) {
+bool GpuResources::PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices, uint32_t maxInstances) {
     // Scene 可以引用尚未写入的 Device 缓冲；字节由首帧 RDG 的 Staging Copy 上传。
     VertexBuffer = Device->GetDevice().CreateBuffer({.Size = vertices.size(), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Vertex | gpu::BufferUse::CopyDestination});
     IndexBuffer = Device->GetDevice().CreateBuffer({.Size = indices.size_bytes(), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Index | gpu::BufferUse::CopyDestination});
+    InstanceBuffer = Device->GetDevice().CreateBuffer({.Size = uint64_t{std::max(1u, maxInstances)} * sizeof(InstanceData), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Vertex | gpu::BufferUse::CopyDestination});
     PendingVertexBytes.assign(vertices.begin(), vertices.end());
     const auto indexBytes = std::as_bytes(indices);
     PendingIndexBytes.assign(indexBytes.begin(), indexBytes.end());
-    return VertexBuffer && IndexBuffer;
+    return VertexBuffer && IndexBuffer && InstanceBuffer;
 }
 
 bool GpuFrameResources::Initialize(const GpuResources& shared) {
