@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <radray/nullable.h>
 #include <radray/types.h>
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 
 namespace radray::gpu::nvapi {
 

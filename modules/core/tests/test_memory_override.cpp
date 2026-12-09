@@ -5,9 +5,10 @@
 #include <radray/memory.h>
 #include <radray/dynamic_library.h>
 #include <radray/file.h>
-#ifdef _WIN32
-#include <radray/platform/win32_headers.h>
-#elif defined(__linux__)
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/win32_headers.h>
+#elif defined(RADRAY_PLATFORM_LINUX)
 #include <unistd.h>
 #include <fstream>
 #endif
@@ -34,10 +35,10 @@ TEST(MimallocOwnershipTest, OnlyExplicitAllocatorsUsePrivateHeap) {
     AlignedFree(aligned);
     resource.deallocate(pmr, 128);
 }
-#if defined(_WIN32) || defined(__linux__)
+#if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
 namespace {
 uint64_t VirtualBytes() {
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     MEMORY_BASIC_INFORMATION region{};
     uintptr_t addr = 0;
     uint64_t bytes = 0;

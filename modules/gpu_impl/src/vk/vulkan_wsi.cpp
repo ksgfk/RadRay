@@ -8,7 +8,7 @@
 #include <radray/platform.h>
 
 #ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <vulkan/vulkan_win32.h>
 #endif
 #ifdef RADRAY_ENABLE_XCB

@@ -2,23 +2,23 @@
 
 #include <limits>
 
+#include <radray/platform.h>
 #include <radray/utility.h>
 
-#ifdef __clang__
+#ifdef RADRAY_COMPILER_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #endif
 #define VOLK_IMPLEMENTATION
 #include <volk.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic pop
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #pragma clang diagnostic ignored "-Wunused-variable"
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(push)
 #pragma warning(disable : 4100)
 #pragma warning(disable : 4189)
@@ -27,10 +27,9 @@
 #endif
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic pop
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(pop)
 #endif
 

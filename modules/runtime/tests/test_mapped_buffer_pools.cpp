@@ -8,8 +8,9 @@
 
 #include "test_fakes.h"
 
-using namespace radray;
-using namespace radray::gpu;
+namespace radray::mapped_buffer_pool_tests {
+
+using namespace gpu;
 
 namespace {
 
@@ -324,3 +325,5 @@ TEST(MappedBufferPools, FailedDeviceAllocationRetriesOnlyWithFallbackPolicy) {
     EXPECT_TRUE(strict->GetMemoryProperties().IsDeviceLocal);
     EXPECT_EQ(strict->GetSubmittedState(), BufferState::HostWrite);
 }
+
+}  // namespace radray::mapped_buffer_pool_tests

@@ -14,7 +14,7 @@
 #include "../src/vk/vulkan_wsi.h"
 #if defined(RADRAY_PLATFORM_WINDOWS)
 #include <radray/gpu_impl/rhi_validation.h>
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #endif
 
 namespace radray::gpu {

@@ -3,12 +3,12 @@
 namespace radray::gpu {
 namespace {
 
-constexpr uint32_t Size = 4;
+constexpr uint32_t kTextureViewSize = 4;
 
 class TextureViewTest : public test::BackendTest {
 protected:
     unique_ptr<Texture> CreateTexture(TextureFormat format, TextureUses usage, TextureDimension dim = TextureDimension::Dim2D, uint32_t layers = 1) {
-        return GetDevice().CreateTexture({.Dim = dim, .Width = Size, .Height = Size, .DepthOrArraySize = layers, .MipLevels = 1, .SampleCount = 1,
+        return GetDevice().CreateTexture({.Dim = dim, .Width = kTextureViewSize, .Height = kTextureViewSize, .DepthOrArraySize = layers, .MipLevels = 1, .SampleCount = 1,
                                           .Format = format, .Usage = usage})
             .Unwrap();
     }
@@ -22,7 +22,7 @@ protected:
         auto recording = test::BeginRecording(GetDevice());
         auto& commands = *recording.Commands;
         const RenderPassColorAttachment attachment{&view, LoadAction::Clear, StoreAction::Store, {color}};
-        auto encoder = commands.BeginRenderPass({.Colors = std::span{&attachment, 1}, .Width = Size, .Height = Size}).Unwrap();
+        auto encoder = commands.BeginRenderPass({.Colors = std::span{&attachment, 1}, .Width = kTextureViewSize, .Height = kTextureViewSize}).Unwrap();
         commands.EndRenderPass(std::move(encoder));
         test::SubmitAndWait(GetDevice(), recording);
     }
@@ -73,7 +73,7 @@ TEST_P(TextureViewTest, SrgbViewEncodesIntoUnormTexture) {
 
     // Linear 0.5 encodes to sRGB 188.
     const auto texels = test::ReadTexture(GetDevice(), *texture, TextureState::RenderTarget);
-    ASSERT_EQ(texels.size(), Size * Size * 4);
+    ASSERT_EQ(texels.size(), kTextureViewSize * kTextureViewSize * 4);
     for (size_t i = 0; i < texels.size(); i += 4) {
         for (size_t c = 0; c < 3; ++c) EXPECT_NEAR(static_cast<int>(texels[i + c]), 188, 1) << "byte " << i + c;
         EXPECT_EQ(static_cast<int>(texels[i + 3]), 255);
@@ -90,8 +90,8 @@ TEST_P(TextureViewTest, LayerViewWritesOnlyItsLayer) {
     Clear(*first, {1.0f, 0.0f, 0.0f, 1.0f});
     Clear(*second, {0.0f, 0.0f, 1.0f, 1.0f});
 
-    const auto red = vector<uint32_t>(Size * Size, 0xff0000ff);
-    const auto blue = vector<uint32_t>(Size * Size, 0xffff0000);
+    const auto red = vector<uint32_t>(kTextureViewSize * kTextureViewSize, 0xff0000ff);
+    const auto blue = vector<uint32_t>(kTextureViewSize * kTextureViewSize, 0xffff0000);
     EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureState::RenderTarget, 0)), red);
     EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureState::RenderTarget, 1)), blue);
 }

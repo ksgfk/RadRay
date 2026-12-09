@@ -1,5 +1,7 @@
 #include <radray/shader/shader_compiler_contract.h>
 
+#include "compiler_test_utils.h"
+
 #include <cstring>
 #include <algorithm>
 
@@ -18,15 +20,6 @@ vector<byte> MakeEnvelope(ShaderTarget target) {
     envelope.Bytecode = {sizeof(envelope), 4};
     envelope.GpuArtifact = kArtifact;
     vector<byte> blob(envelope.TotalSize, byte{0});
-    EncodeShaderMetadataEnvelope(envelope, std::span<byte>{blob}.first(152));
-    return blob;
-}
-
-template <typename Mutate>
-vector<byte> PatchEnvelope(vector<byte> blob, Mutate&& mutate) {
-    WireMetadataEnvelope envelope{};
-    DecodeShaderMetadataEnvelope(std::span<const byte>{blob}.first(152), envelope);
-    mutate(envelope);
     EncodeShaderMetadataEnvelope(envelope, std::span<byte>{blob}.first(152));
     return blob;
 }
@@ -234,7 +227,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsTruncatedHeader) {
 }
 
 TEST(RadRayShaderContract, EnvelopeRejectsWrongMagic) {
-    const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
         envelope.Magic = kShaderDiscoveryWireMagic;
     });
 
@@ -243,7 +236,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsWrongMagic) {
 
 TEST(RadRayShaderContract, EnvelopeRejectsOtherSchemaVersions) {
     for (const uint16_t schema : {uint16_t{7}, uint16_t{9}, uint16_t{kShaderMetadataSchemaVersion + 1}}) {
-        const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::DXIL), [schema](WireMetadataEnvelope& envelope) {
+        const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [schema](WireMetadataEnvelope& envelope) {
             envelope.SchemaVersion = schema;
         });
 
@@ -270,7 +263,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsTotalSizeDifferentFromBlob) {
 }
 
 TEST(RadRayShaderContract, EnvelopeRejectsRangeOutsideBlob) {
-    const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
         envelope.Bytecode.Offset = envelope.TotalSize - 1;
     });
 
@@ -278,7 +271,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsRangeOutsideBlob) {
 }
 
 TEST(RadRayShaderContract, EnvelopeRejectsEmptyBytecode) {
-    const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
         envelope.Bytecode.Size = 0;
     });
 
@@ -286,7 +279,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsEmptyBytecode) {
 }
 
 TEST(RadRayShaderContract, EnvelopeRejectsRootSignatureOnSpirv) {
-    const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::SPIRV), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::SPIRV), [](WireMetadataEnvelope& envelope) {
         envelope.RootSignature = envelope.Bytecode;
     });
 
@@ -294,7 +287,7 @@ TEST(RadRayShaderContract, EnvelopeRejectsRootSignatureOnSpirv) {
 }
 
 TEST(RadRayShaderContract, EnvelopeRejectsSamplerRecordsOnDxil) {
-    const auto blob = PatchEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
         envelope.SamplerRecords = envelope.Bytecode;
     });
 

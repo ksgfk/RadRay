@@ -2,6 +2,7 @@
 #include <radray/shader/shader_artifact.h>
 #include <radray/gpu/types.h>
 
+#include "compiler_test_utils.h"
 #include "layout_test_data.h"
 
 #include <cstring>
@@ -143,15 +144,6 @@ DiagnosticResult<ShaderArtifactView> Decode(const SyntheticArtifact& artifact) {
     return DecodeShaderArtifact(artifact.Encode(), SyntheticOptions(artifact.Target));
 }
 
-template <typename Mutate>
-vector<byte> PatchEnvelope(vector<byte> blob, Mutate&& mutate) {
-    WireMetadataEnvelope envelope{};
-    DecodeShaderMetadataEnvelope(std::span<const byte>{blob}.first(152), envelope);
-    mutate(envelope);
-    EncodeShaderMetadataEnvelope(envelope, std::span<byte>{blob}.first(152));
-    return blob;
-}
-
 // Real compiler output, generated ahead of time by tools/compile_test_shaders.py. The decoder is
 // trusted with the envelope's own GPU artifact hash because these tests check decoding, not identity.
 DiagnosticResult<ShaderArtifactView> DecodeFixture(std::string_view name, ShaderTarget target) {
@@ -206,7 +198,7 @@ TEST(RadRayShaderArtifact, RejectsTruncatedBlob) {
 }
 
 TEST(RadRayShaderArtifact, RejectsRetiredSchema) {
-    const auto blob = PatchEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) { envelope.SchemaVersion = 8; });
+    const auto blob = test::PatchMetadataEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) { envelope.SchemaVersion = 8; });
 
     const auto decoded = DecodeShaderArtifact(blob, SyntheticOptions(ShaderTarget::DXIL));
 
@@ -256,7 +248,7 @@ TEST(RadRayShaderArtifact, ZeroExpectedToolchainIdentitySkipsCheck) {
 }
 
 TEST(RadRayShaderArtifact, RejectsSectionInsideHeader) {
-    const auto blob = PatchEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) {
         envelope.EntryRecords.Offset = 0;
     });
 
@@ -264,7 +256,7 @@ TEST(RadRayShaderArtifact, RejectsSectionInsideHeader) {
 }
 
 TEST(RadRayShaderArtifact, RejectsOverlappingSections) {
-    const auto blob = PatchEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) {
+    const auto blob = test::PatchMetadataEnvelope(MakeArtifact().Encode(), [](WireMetadataEnvelope& envelope) {
         envelope.VertexInputRecords = {envelope.Bytecode.Offset, envelope.Bytecode.Size};
     });
 
@@ -571,7 +563,7 @@ TEST(RadRayShaderArtifact, RejectsPayloadOwnerOnNonCBuffer) {
 }
 
 TEST(RadRayShaderArtifact, ArtifactAndLayoutAgreeOnMatrixArrayAndInvalidTypeGraphs) {
-    auto layout = test::MatrixLayout();
+    auto layout = radray::test::MatrixLayout();
     auto check = [&](bool expected) {
         auto artifact = MakeArtifact();
         for (const auto& t : layout.Types) {

@@ -17,7 +17,7 @@
 #include <radray/types.h>
 #include <radray/window/input.h>
 #include <radray/window/native_window.h>
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 
 namespace radray {
 

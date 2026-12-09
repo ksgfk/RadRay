@@ -13,8 +13,6 @@
 #include <type_traits>
 #include <utility>
 #include <array>
-#include <directx/d3d12.h>
-#include <directx/d3d12sdklayers.h>
 
 #include <radray/nullable.h>
 #include <radray/types.h>
@@ -26,6 +24,8 @@
 #include <radray/gpu/types.h>
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu_impl/sampler_cache.h>
+#include <directx/d3d12.h>
+#include <directx/d3d12sdklayers.h>
 
 namespace radray::gpu {
 class LowLatencyExtension;

@@ -1,7 +1,7 @@
 #include "win32_window.h"
 
 #include <radray/basic_math.h>
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <radray/text_encoding.h>
 #include <radray/logger.h>
 #include <imm.h>
@@ -11,11 +11,6 @@
 #include <limits>
 #include <optional>
 #include <ranges>
-
-// make windows happy :)
-#ifdef DELETE
-#undef DELETE
-#endif
 
 namespace radray {
 
@@ -37,17 +32,19 @@ static UINT_PTR GetModalLoopTimerId() noexcept {
 }
 
 static auto _FmtWin32ErrMessage(DWORD errCode) {
-    void* buffer = nullptr;
-    ::FormatMessage(
+    wchar_t* buffer = nullptr;
+    const auto size = ::FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         nullptr,
         errCode,
         MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-        (LPTSTR)&buffer,
+        reinterpret_cast<LPWSTR>(&buffer),
         0, nullptr);
-    auto msg = radray::format("{} (code = 0x{:x}).", static_cast<char*>(buffer), errCode);
+    if (!size) return radray::format("code = 0x{:x}", errCode);
+    const auto message = ToMultiByte({buffer, size});
     ::LocalFree(buffer);
-    return msg;
+    if (!message) return radray::format("code = 0x{:x}", errCode);
+    return radray::format("{} (code = 0x{:x}).", *message, errCode);
 }
 
 static auto _FmtWin32LastErrMessage() {
@@ -446,28 +443,28 @@ sigslot::signal<NativeWindow*>& Win32EventPump::EventModalLoopTick() noexcept {
 static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
         case WM_CREATE: {
-            auto cs = std::bit_cast<CREATESTRUCT*>(lParam);
+            auto cs = std::bit_cast<CREATESTRUCTW*>(lParam);
             auto window = std::bit_cast<Win32Window*>(cs->lpCreateParams);
-            ::SetProp(hWnd, RADRAY_WIN32_WINDOW_PROP, window);
+            ::SetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP, window);
             return 0;
         }
         case WM_NCHITTEST: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && window->InputPassthrough) {
                 return HTTRANSPARENT;
             }
-            return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
+            return ::DefWindowProcW(hWnd, uMsg, wParam, lParam);
         }
         case WM_MOUSEACTIVATE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && !window->FocusOnClick) {
                 return MA_NOACTIVATE;
             }
-            return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
+            return ::DefWindowProcW(hWnd, uMsg, wParam, lParam);
         }
         case WM_ENTERSIZEMOVE:
         case WM_ENTERMENULOOP: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 ++window->InModalLoop;
                 if (window->InModalLoop == 1) {
@@ -480,23 +477,23 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_TIMER: {
             if (wParam == GetModalLoopTimerId()) {
-                auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+                auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
                 if (window != nullptr && window->EventPump != nullptr) {
                     window->EventPump->EventModalLoopTick()(window);
                 }
                 return 0;
             }
-            return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
+            return ::DefWindowProcW(hWnd, uMsg, wParam, lParam);
         }
         case WM_SIZING: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 EmitWindowPosChanged(window, false);
             }
             return 0;
         }
         case WM_WINDOWPOSCHANGED: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 EmitWindowPosChanged(window, false);
             }
@@ -504,7 +501,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_EXITSIZEMOVE:
         case WM_EXITMENULOOP: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 if (window->InModalLoop > 0) {
                     --window->InModalLoop;
@@ -538,7 +535,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         case WM_SIZE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 if (static_cast<UINT>(wParam) == SIZE_MINIMIZED) {
                     window->InModalLoop = 0;
@@ -550,14 +547,14 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         case WM_MOVE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 EmitWindowPosChanged(window, false);
             }
             return 0;
         }
         case WM_SETCURSOR: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && LOWORD(lParam) == HTCLIENT) {
                 window->SetCursor(window->Cursor);
                 return TRUE;
@@ -567,28 +564,28 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         case WM_DPICHANGED: {
             const auto* rect = reinterpret_cast<const RECT*>(lParam);
             ::SetWindowPos(hWnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) window->EmitEvent({.Type = Win32WindowEvent::Kind::DisplayChanged});
             return 0;
         }
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && (uMsg == WM_DISPLAYCHANGE || wParam == SPI_SETWORKAREA)) window->EmitEvent({.Type = Win32WindowEvent::Kind::DisplayChanged});
             break;
         }
         case WM_CAPTURECHANGED: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && reinterpret_cast<HWND>(lParam) != hWnd) window->EmitEvent({.Type = Win32WindowEvent::Kind::CaptureLost});
             break;
         }
         case WM_MOUSEHWHEEL: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) window->EmitEvent({.Type = Win32WindowEvent::Kind::Scroll, .ScrollX = -float(GET_WHEEL_DELTA_WPARAM(wParam)) / float(WHEEL_DELTA)});
             return 0;
         }
         case WM_MOUSEWHEEL: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Wheel, .X = delta});
@@ -598,7 +595,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_CHAR:
         case WM_SYSCHAR: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window && wParam > 0) {
                 if (IsHighSurrogate(wParam)) {
                     window->HighSurrogate = static_cast<wchar_t>(wParam);
@@ -623,7 +620,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             if (wParam == UNICODE_NOCHAR) {
                 return TRUE;
             }
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 window->HighSurrogate = 0;
                 EmitTextInputCodepoint(window, static_cast<uint32_t>(wParam));
@@ -631,14 +628,14 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         case WM_SETFOCUS: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Focus, .X = 1});
             }
             return 0;
         }
         case WM_KILLFOCUS: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 window->HighSurrogate = 0;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Focus, .X = 0});
@@ -646,16 +643,16 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         case WM_DESTROY: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 if (window->EventPump != nullptr) window->EventPump->Unregister(window);
                 window->Hwnd = nullptr;
             }
-            ::RemoveProp(hWnd, RADRAY_WIN32_WINDOW_PROP);
+            ::RemovePropW(hWnd, RADRAY_WIN32_WINDOW_PROP);
             return 0;
         }
         case WM_CLOSE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 window->CloseRequested = true;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Close});
@@ -664,7 +661,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 KeyCode code = MapWin32VKToKeyCode(wParam, lParam);
                 Action action = ((lParam & (1 << 30)) == 0) ? Action::PRESSED : Action::REPEATED;
@@ -674,7 +671,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
         }
         case WM_KEYUP:
         case WM_SYSKEYUP: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 KeyCode code = MapWin32VKToKeyCode(wParam, lParam);
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Keyboard, .Key = code, .InputAction = Action::RELEASED});
@@ -693,7 +690,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
                 x = static_cast<short>(LOWORD(lp));
                 y = static_cast<short>(HIWORD(lp));
             };
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 int x = 0, y = 0;
                 extractMousePos(lParam, x, y);
@@ -722,7 +719,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
                 if (wParam & MK_XBUTTON2) return MouseButton::BUTTON_5;
                 return MouseButton::UNKNOWN;
             };
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 if (!window->TrackingMouseLeave) {
                     TRACKMOUSEEVENT trackMouseEvent{};
@@ -741,7 +738,7 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         case WM_MOUSELEAVE: {
-            auto window = std::bit_cast<Win32Window*>(::GetProp(hWnd, RADRAY_WIN32_WINDOW_PROP));
+            auto window = std::bit_cast<Win32Window*>(::GetPropW(hWnd, RADRAY_WIN32_WINDOW_PROP));
             if (window) {
                 window->TrackingMouseLeave = false;
                 window->EmitEvent({.Type = Win32WindowEvent::Kind::Leave});
@@ -749,10 +746,10 @@ static LRESULT CALLBACK _RadrayWin32WindowProc(HWND hWnd, UINT uMsg, WPARAM wPar
             return 0;
         }
         default: {
-            return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
+            return ::DefWindowProcW(hWnd, uMsg, wParam, lParam);
         }
     }
-    return ::DefWindowProc(hWnd, uMsg, wParam, lParam);
+    return ::DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
 static UINT _GetDpiForWindow(HWND hwnd) noexcept {
@@ -792,7 +789,7 @@ WndClassRAII::WndClassRAII(ATOM clazz, HINSTANCE hInstance, std::wstring_view cl
 
 WndClassRAII::~WndClassRAII() noexcept {
     if (_clazz) {
-        ::UnregisterClass(_name.c_str(), _hInstance);
+        ::UnregisterClassW(_name.c_str(), _hInstance);
         _clazz = 0;
     }
 }
@@ -813,7 +810,7 @@ void Win32Window::GlobalInit() noexcept {
     HMODULE hInstance;
     {
         LPCWSTR moduleAddr = std::bit_cast<LPCWSTR>(&_RadrayWin32WindowProc);
-        if (::GetModuleHandleEx(
+        if (::GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 moduleAddr,
                 &hInstance) == 0) {
@@ -822,7 +819,7 @@ void Win32Window::GlobalInit() noexcept {
             return;
         }
     }
-    WNDCLASSEX wce{};
+    WNDCLASSEXW wce{};
     wce.cbSize = sizeof(wce);
     wce.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     wce.lpfnWndProc = _RadrayWin32WindowProc;
@@ -830,11 +827,11 @@ void Win32Window::GlobalInit() noexcept {
     wce.cbWndExtra = 0;
     wce.hInstance = hInstance;
     wce.hIcon = nullptr;
-    wce.hCursor = ::LoadCursor(nullptr, IDC_ARROW);
+    wce.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     wce.hbrBackground = nullptr;
     wce.lpszMenuName = nullptr;
     wce.lpszClassName = RADRAY_WIN32_WNDCLASS_NAME;
-    ATOM clazz = ::RegisterClassEx(&wce);
+    ATOM clazz = ::RegisterClassExW(&wce);
     if (!clazz) {
         auto fmtErr = _FmtWin32LastErrMessage();
         RADRAY_ABORT("RegisterClassEx failed: {}", fmtErr);
@@ -887,7 +884,7 @@ Nullable<unique_ptr<Win32Window>> Win32Window::Create(const Win32WindowCreateDes
         RADRAY_ERR_LOG("failed to convert window title to UTF-16");
         return nullptr;
     }
-    HWND hwnd = ::CreateWindowEx(
+    HWND hwnd = ::CreateWindowExW(
         exStyle,
         g_wndClass->GetName().c_str(),
         title->c_str(),
@@ -1016,8 +1013,8 @@ void Win32Window::SetSize(int width, int height) noexcept {
     }
     EventBeforeSurfaceChange()();
     RECT rc{0, 0, width, height};
-    DWORD style = ::GetWindowLong(Hwnd, GWL_STYLE);
-    DWORD exStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
+    DWORD style = ::GetWindowLongW(Hwnd, GWL_STYLE);
+    DWORD exStyle = ::GetWindowLongW(Hwnd, GWL_EXSTYLE);
     AdjustWindowRectForWindowDpi(Hwnd, &rc, style, exStyle);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
@@ -1038,8 +1035,8 @@ void Win32Window::SetPosition(int x, int y) noexcept {
     }
     EventBeforeSurfaceChange()();
     RECT rc{x, y, x, y};
-    DWORD style = ::GetWindowLong(Hwnd, GWL_STYLE);
-    DWORD exStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
+    DWORD style = ::GetWindowLongW(Hwnd, GWL_STYLE);
+    DWORD exStyle = ::GetWindowLongW(Hwnd, GWL_EXSTYLE);
     AdjustWindowRectForWindowDpi(Hwnd, &rc, style, exStyle);
     ::SetWindowPos(Hwnd, nullptr, rc.left, rc.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
 }
@@ -1228,14 +1225,14 @@ bool Win32Window::EnterFullscreen() {
     Monitor = ::MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (!::GetMonitorInfo(Monitor, &mi)) return false;
+    if (!::GetMonitorInfoW(Monitor, &mi)) return false;
 
     RECT rc{};
     ::GetWindowRect(Hwnd, &rc);
     WindowedRect = rc;
-    WindowedStyle = ::GetWindowLong(Hwnd, GWL_STYLE);
-    WindowedExStyle = ::GetWindowLong(Hwnd, GWL_EXSTYLE);
-    ::SetWindowLong(Hwnd, GWL_STYLE, WindowedStyle & ~(WS_OVERLAPPEDWINDOW));
+    WindowedStyle = ::GetWindowLongW(Hwnd, GWL_STYLE);
+    WindowedExStyle = ::GetWindowLongW(Hwnd, GWL_EXSTYLE);
+    ::SetWindowLongW(Hwnd, GWL_STYLE, WindowedStyle & ~(WS_OVERLAPPEDWINDOW));
     ::SetWindowPos(
         Hwnd, HWND_TOP,
         mi.rcMonitor.left, mi.rcMonitor.top,
@@ -1248,8 +1245,8 @@ bool Win32Window::EnterFullscreen() {
 
 bool Win32Window::ExitFullscreen() {
     if (!IsFullscreen) return false;
-    ::SetWindowLong(Hwnd, GWL_STYLE, WindowedStyle);
-    ::SetWindowLong(Hwnd, GWL_EXSTYLE, WindowedExStyle);
+    ::SetWindowLongW(Hwnd, GWL_STYLE, WindowedStyle);
+    ::SetWindowLongW(Hwnd, GWL_EXSTYLE, WindowedExStyle);
     RECT rc = WindowedRect.load();
     ::SetWindowPos(
         Hwnd, nullptr,

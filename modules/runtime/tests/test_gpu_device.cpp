@@ -8,7 +8,7 @@
 #include <radray/gpu/swap_chain.h>
 #include <radray/platform.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <radray/scope_guard.h>
 #endif
 

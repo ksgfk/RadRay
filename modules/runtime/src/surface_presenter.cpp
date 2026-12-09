@@ -25,16 +25,15 @@
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #endif
 #ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <string_view>
 #endif
 
 namespace radray {
-namespace {
+namespace detail::surface_presenter {
 using Code = gpu::SwapChainResultCode;
-using Clock = std::chrono::steady_clock;
 
 template <class T>
 class SmallRing {
@@ -88,6 +87,11 @@ private:
     size_t _head{0};
     size_t _count{0};
 };
+}  // namespace detail::surface_presenter
+
+namespace {
+using Code = gpu::SwapChainResultCode;
+using Clock = std::chrono::steady_clock;
 
 Clock::time_point FrameWaitDeadline(uint64_t timeoutMs) noexcept {
     const auto now = Clock::now();
@@ -209,6 +213,18 @@ std::optional<gpu::DisplayDescriptor> QuerySurfaceDisplay(const gpu::NativeSurfa
 #endif
 
 #ifdef RADRAY_ENABLE_D3D12
+// MODE_CHANGED 已消耗本次准入，WAS_STILL_DRAWING 可沿用准入重试。
+constexpr bool ConsumesAdmission(gpu::SwapChainPresentResult result) noexcept {
+    return result.Status == Code::Ok || result.NativeStatusCode == DXGI_STATUS_OCCLUDED || result.NativeStatusCode == DXGI_STATUS_MODE_CHANGED;
+}
+static_assert(ConsumesAdmission({Code::OutOfDate, DXGI_STATUS_MODE_CHANGED}));
+static_assert(ConsumesAdmission({Code::NotReady, DXGI_STATUS_OCCLUDED}));
+static_assert(!ConsumesAdmission({Code::NotReady, DXGI_ERROR_WAS_STILL_DRAWING}));
+#endif
+}  // namespace
+
+namespace detail::surface_presenter {
+#ifdef RADRAY_ENABLE_D3D12
 struct D3D12ChainState {
     gpu::d3d12::SwapChainD3D12* Native;
     gpu::CommandQueue* Queue;
@@ -305,14 +321,6 @@ Code D3D12ChainState::Resize(const gpu::SwapChainDescriptor& requested) noexcept
     active.Vsync = requested.Vsync;
     return Code::Ok;
 }
-
-// MODE_CHANGED 已消耗本次准入，WAS_STILL_DRAWING 可沿用准入重试。
-constexpr bool ConsumesAdmission(gpu::SwapChainPresentResult result) noexcept {
-    return result.Status == Code::Ok || result.NativeStatusCode == DXGI_STATUS_OCCLUDED || result.NativeStatusCode == DXGI_STATUS_MODE_CHANGED;
-}
-static_assert(ConsumesAdmission({Code::OutOfDate, DXGI_STATUS_MODE_CHANGED}));
-static_assert(ConsumesAdmission({Code::NotReady, DXGI_STATUS_OCCLUDED}));
-static_assert(!ConsumesAdmission({Code::NotReady, DXGI_ERROR_WAS_STILL_DRAWING}));
 
 gpu::SwapChainPresentResult D3D12ChainState::FinishPresent(gpu::SwapChainPresentResult result) noexcept {
     // Direct 队列严格按提交序执行；不在稳态每帧额外 Submit Signal，延迟至 Drain() 时按需排空队尾。
@@ -549,7 +557,7 @@ struct DefaultBackBufferView {
     gpu::TextureViewDescriptor Desc{};
 };
 
-}  // namespace
+}  // namespace detail::surface_presenter
 
 struct SurfacePacer::SharedState {
     std::mutex Mutex;
@@ -596,7 +604,7 @@ struct SurfacePacer::SharedState {
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
     Nullable<gpu::vulkan::SwapChainVulkan*> Chain{nullptr};
-    SmallRing<uint64_t> SuccessfulIds;
+    detail::surface_presenter::SmallRing<uint64_t> SuccessfulIds;
     bool ActiveVkWaiter{};
 #endif
 
@@ -755,6 +763,15 @@ SurfacePacingStatus SurfacePacer::Wait(const SurfacePacingRequest& request, bool
 
 class SurfacePresenter::State {
 public:
+    using DefaultBackBufferView = detail::surface_presenter::DefaultBackBufferView;
+    using Generation = detail::surface_presenter::Generation;
+#ifdef RADRAY_ENABLE_D3D12
+    using D3D12ChainState = detail::surface_presenter::D3D12ChainState;
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+    using VulkanChainState = detail::surface_presenter::VulkanChainState;
+#endif
+
     State(DeviceContext& device, FrameScheduler& scheduler, const gpu::NativeSurfaceHandle& surface)
         : Device(device), Scheduler(scheduler), Surface(surface), Vulkan(device.GetDevice().GetBackend() == gpu::GpuBackend::Vulkan),
           SlotUses(scheduler.GetSlotCount()), AcquireValues(Vulkan ? scheduler.GetSlotCount() : 0) {}
@@ -1281,7 +1298,7 @@ SurfacePacingStatus SurfacePresenter::WaitForPacing(const SurfaceFrameRequest& r
     const auto deadline = request.WaitTimeoutMs ? std::optional{FrameWaitDeadline(request.WaitTimeoutMs)} : std::nullopt;
     auto status = Code::Ok;
 #ifdef RADRAY_ENABLE_D3D12
-    if (auto* dx = std::get_if<D3D12ChainState>(&state.Active.Native)) {
+    if (auto* dx = std::get_if<detail::surface_presenter::D3D12ChainState>(&state.Active.Native)) {
         if (!state.SurfaceLost) status = dx->CheckDrawable(*state.Active.Chain);
     }
 #endif
@@ -1314,7 +1331,7 @@ SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& r
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto status = Code::Ok;
 #ifdef RADRAY_ENABLE_D3D12
-        if (auto* dx = std::get_if<D3D12ChainState>(&state.Active.Native); dx && !state.SurfaceLost)
+        if (auto* dx = std::get_if<detail::surface_presenter::D3D12ChainState>(&state.Active.Native); dx && !state.SurfaceLost)
             status = dx->CheckDrawable(*state.Active.Chain);
 #endif
         if (status == Code::Ok && attempt == 0) {

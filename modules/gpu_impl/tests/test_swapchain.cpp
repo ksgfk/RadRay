@@ -5,13 +5,13 @@
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/platform.h>
 #include <radray/scope_guard.h>
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include <radray/win32_headers.h>
+#include <dxgi.h>
+#endif
 #if defined(RADRAY_ENABLE_D3D12)
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
 #include <wrl/implements.h>
-#endif
-#if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
-#include <dxgi.h>
 #endif
 
 #if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_TEST_LINUX_WINDOW)

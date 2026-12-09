@@ -5,13 +5,13 @@
 #include <stdexcept>
 
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <objbase.h>
 #elif defined(RADRAY_PLATFORM_LINUX)
 #include <cerrno>
 #include <sys/types.h>
 #include <sys/random.h>
-#elif defined(RADRAY_PLATFORM_APPLE) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#elif defined(RADRAY_PLATFORM_APPLE) || defined(RADRAY_PLATFORM_BSD)
 #include <cstdlib>
 #else
 #include <random>
@@ -137,7 +137,7 @@ void FillRandomBytes(Guid::ByteArray& bytes) {
         }
         offset += static_cast<size_t>(count);
     }
-#elif defined(RADRAY_PLATFORM_APPLE) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#elif defined(RADRAY_PLATFORM_APPLE) || defined(RADRAY_PLATFORM_BSD)
     ::arc4random_buf(bytes.data(), bytes.size());
 #else
     std::random_device randomDevice;

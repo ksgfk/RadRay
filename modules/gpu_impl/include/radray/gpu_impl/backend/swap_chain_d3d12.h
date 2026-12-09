@@ -10,8 +10,8 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/win32_headers.h>
 #include <dxgi1_6.h>
-#include <radray/platform/win32_headers.h>
 #include <radray/gpu_impl/backend/d3d12_helper.h>
 #include <radray/gpu_impl/backend/d3d12_impl.h>
 

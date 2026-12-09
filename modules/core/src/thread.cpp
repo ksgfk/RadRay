@@ -4,7 +4,7 @@
 #include <radray/text_encoding.h>
 
 #ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #else
 #include <pthread.h>
 #endif

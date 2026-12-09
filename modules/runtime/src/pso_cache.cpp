@@ -9,7 +9,7 @@
 #include <radray/runtime/shader_asset.h>
 
 namespace radray {
-namespace {
+namespace detail::pso_cache {
 struct PipelineOwner {
     shared_ptr<GpuPipelineLayout> Layout;
     unique_ptr<gpu::PipelineState> State;
@@ -21,10 +21,14 @@ struct CacheEntry {
     uint32_t Revision;
     PipelineOwner Owner;
 };
-}
+}  // namespace detail::pso_cache
 
 class PsoCache::Impl {
 public:
+    using PipelineOwner = detail::pso_cache::PipelineOwner;
+    template <class Key>
+    using CacheEntry = detail::pso_cache::CacheEntry<Key>;
+
     gpu::Device& Device;
     const AssetManager& Assets;
     PipelineLayoutRegistry& Layouts;

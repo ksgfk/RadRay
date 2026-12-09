@@ -69,6 +69,7 @@ endif()
 target_link_libraries(radraywindow PUBLIC
     radraycore)
 radray_default_compile_flags(radraywindow)
+radray_enable_unity_build(radraywindow)
 radray_optimize_flags_library(radraywindow)
 radray_set_build_path(radraywindow)
 

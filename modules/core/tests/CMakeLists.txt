@@ -1,3 +1,7 @@
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+add_test(NAME PlatformHeaders.Hygiene
+    COMMAND Python3::Interpreter "${RADRAY_SOURCE_ROOT}/tools/lint_platform_headers.py")
+
 # test_inline_vector.cpp 替换全局 operator new/delete，不能和其它用例共享进程映像。
 set(radray_core_test_sources
     test_allocator.cpp

@@ -10,6 +10,7 @@ target_include_directories(radraygpu PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(radraygpu PUBLIC RadRay::core)
 radray_default_compile_flags(radraygpu)
+radray_enable_unity_build(radraygpu)
 radray_optimize_flags_library(radraygpu)
 radray_set_build_path(radraygpu)
 

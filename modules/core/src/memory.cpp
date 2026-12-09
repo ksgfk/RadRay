@@ -12,7 +12,7 @@
 #ifdef RADRAY_ENABLE_MIMALLOC
 #include <mimalloc.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 static int ConfigureAllocator() noexcept {
     if (reinterpret_cast<HMODULE>(&__ImageBase) != GetModuleHandleW(nullptr))

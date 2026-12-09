@@ -21,6 +21,16 @@ inline constexpr uint32_t kVertexBit = 1u << static_cast<uint8_t>(shader::Shader
 inline constexpr uint32_t kPixelBit = 1u << static_cast<uint8_t>(shader::ShaderStage::Pixel);
 inline constexpr uint32_t kComputeBit = 1u << static_cast<uint8_t>(shader::ShaderStage::Compute);
 
+template <typename Mutate>
+vector<byte> PatchMetadataEnvelope(vector<byte> blob, Mutate&& mutate) {
+    WireMetadataEnvelope envelope{};
+    const auto header = std::span<byte>{blob}.first(sizeof(envelope));
+    DecodeShaderMetadataEnvelope(header, envelope);
+    mutate(envelope);
+    EncodeShaderMetadataEnvelope(envelope, header);
+    return blob;
+}
+
 inline vector<byte> ToBytes(std::string_view text) {
     const auto* data = reinterpret_cast<const byte*>(text.data());
     return {data, data + text.size()};

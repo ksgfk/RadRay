@@ -20,7 +20,7 @@
 #include <radray/scope_guard.h>
 #include <radray/platform.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #endif
 #if defined(RADRAY_TEST_LINUX_WINDOW)
 #include <radray/window/native_window.h>
@@ -31,7 +31,7 @@
 
 namespace radray {
 // Keep the public class-key consistent across translation units (including the MSVC ABI).
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(RADRAY_COMPILER_MSVC)
 #pragma warning(push)
 #pragma warning(error : 4099)
 #else
@@ -39,7 +39,7 @@ namespace radray {
 #pragma GCC diagnostic error "-Wmismatched-tags"
 #endif
 class RDGBackBufferImportDescriptor;
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(RADRAY_COMPILER_MSVC)
 #pragma warning(pop)
 #else
 #pragma GCC diagnostic pop

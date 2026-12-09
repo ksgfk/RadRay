@@ -54,6 +54,7 @@ if (RADRAY_ENABLE_MIMALLOC)
     endif()
 endif()
 radray_default_compile_flags(radraycore)
+radray_enable_unity_build(radraycore)
 radray_optimize_flags_library(radraycore)
 radray_set_build_path(radraycore)
 

@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <radray/platform.h>
 #include <radray/scope_guard.h>
 
 extern char** environ;
@@ -32,7 +33,7 @@ bool Transfer(int fd, void* data, size_t size, bool writing) noexcept {
 }
 
 bool MakePipe(int (&ends)[2]) noexcept {
-#ifdef __linux__
+#ifdef RADRAY_PLATFORM_LINUX
     if (pipe2(ends, O_CLOEXEC) != 0) return false;
 #else
     if (pipe(ends) != 0) return false;
@@ -44,7 +45,7 @@ bool MakePipe(int (&ends)[2]) noexcept {
             close(fd);
             fd = high;
         }
-#ifndef __linux__
+#ifndef RADRAY_PLATFORM_LINUX
         if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return false;
 #endif
     }

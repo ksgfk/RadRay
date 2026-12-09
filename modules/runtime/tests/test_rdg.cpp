@@ -14,9 +14,10 @@
 #include "test_fakes.h"
 #include <radray/gpu_impl/rhi_validation.h>
 
-using namespace radray;
+namespace radray::rdg_tests {
+
 using namespace radray::test;
-using namespace radray::gpu;
+using namespace gpu;
 
 namespace {
 
@@ -4320,3 +4321,5 @@ TEST_F(RDGExecutionTest, ScatterUploadBuffersAndCopyBufferEmitExpectedCopiesAndB
     EXPECT_EQ(c->GetSubmittedState(), BufferStates{BufferState::Common});
     _scheduler->WaitIdle();
 }
+
+}  // namespace radray::rdg_tests

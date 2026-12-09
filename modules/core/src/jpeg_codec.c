@@ -41,13 +41,13 @@ static int fail(RadRayJpegState* state, const char* message) {
     return 0;
 }
 
-static void on_error(j_common_ptr info) {
+static void on_jpeg_error(j_common_ptr info) {
     RadRayJpegState* state = info->client_data;
     info->err->format_message(info, state->Error);
     longjmp(state->Decoder->Jump, 1);
 }
 
-static void on_warning(j_common_ptr info) {
+static void on_jpeg_warning(j_common_ptr info) {
     RadRayJpegState* state = info->client_data;
     if (state->Warning[0] == '\0') {
         info->err->format_message(info, state->Warning);
@@ -69,8 +69,8 @@ int radray_jpeg_read_header(RadRayJpegState* state, int64_t add_alpha) {
     }
     state->Decoder = decoder;
     decoder->Info.err = jpeg_std_error(&decoder->ErrorManager);
-    decoder->ErrorManager.error_exit = on_error;
-    decoder->ErrorManager.output_message = on_warning;
+    decoder->ErrorManager.error_exit = on_jpeg_error;
+    decoder->ErrorManager.output_message = on_jpeg_warning;
     decoder->Info.client_data = state;
     if (setjmp(decoder->Jump) != 0) {
         return 0;

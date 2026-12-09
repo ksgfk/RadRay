@@ -8,7 +8,7 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <wrl.h>
 #include <dxgi1_6.h>
 #include <directx/d3dx12.h>

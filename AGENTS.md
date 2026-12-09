@@ -6,6 +6,7 @@ C++20 实时渲染器，D3D12 + Vulkan 后端。格式化与静态检查分别�
 
 - `.h` 与 `.cpp` 同名配对；除模板、`constexpr` 与 `= default` 成员外，普通函数与访问器定义在 `.cpp`（含显式/隐式 `inline`）。偏离命名或配对须先征得用户同意。
 - 头文件须自包含（`#pragma once`），遵循 Google C++ Style Guide 前置声明规则；保留 CMake `PRIVATE` 第三方依赖的私有可见性。
+- C++ 平台与编译器宏以 `radray/platform.h` 为唯一门控；`<windows.h>` 仅通过 `radray/win32_headers.h` 引入且须排在所有 Windows/DirectX SDK 头之前，Win32 字符串/窗口 API 显式调用 `*W` 后缀版本。
 - 普通 STL 容器用 `radray/types.h` 别名，PMR 直接用 `std::pmr`；协程用 `radray/coroutine.h` 别名（禁用 `exec::`/`stdexec::`）；整数边界用 `std::numeric_limits`。
 - 可空指针用 `Nullable<T>`，裸指针表示非空；Debug 判断用 `RADRAY_IS_DEBUG`；格式化用 `fmt`；标志枚举用 `enum_flags.h`。
 - 性能插桩只用 `radray/profiler.h` 宏，不直接 include `tracy/*`（仅 `gpu_impl` GPU 时间戳例外）。

@@ -6,7 +6,7 @@
 #include <utility>
 
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #elif defined(RADRAY_PLATFORM_POSIX)
 #include <unistd.h>
 #include <fcntl.h>

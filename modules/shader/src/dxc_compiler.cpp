@@ -6,7 +6,7 @@
 #include <radray/shader/shader_compiler_contract.h>
 
 #ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <objidl.h>
 #include <unknwn.h>
 #endif

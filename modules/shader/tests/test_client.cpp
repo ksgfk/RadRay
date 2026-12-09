@@ -11,9 +11,9 @@
 #include <radray/gpu/types.h>
 #include <radray/platform.h>
 #ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #endif
-#ifdef __linux__
+#ifdef RADRAY_PLATFORM_LINUX
 #include <csignal>
 #include <fstream>
 #endif
@@ -66,7 +66,7 @@ DiscoveryResult Discover(const Client& client, std::string_view source, std::spa
 
 TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvAndPreservesHostState) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
-#ifdef __linux__
+#ifdef RADRAY_PLATFORM_LINUX
     struct sigaction before[3]{};
     constexpr int signals[]{SIGSEGV, SIGBUS, SIGFPE};
     for (size_t i = 0; i < 3; ++i) ASSERT_EQ(sigaction(signals[i], nullptr, &before[i]), 0);
@@ -172,7 +172,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     invalid.Stages[0].Bytecode = invalid.Stages[0].Bytecode.first(8);
     EXPECT_FALSE(client.ImportSpirv(invalid).Succeeded());
     EXPECT_TRUE(client.IsAvailable());
-#ifdef __linux__
+#ifdef RADRAY_PLATFORM_LINUX
     std::ifstream processMaps{"/proc/self/maps"};
     ASSERT_TRUE(processMaps);
     for (std::string mapping; std::getline(processMaps, mapping);)

@@ -11,26 +11,25 @@
 #include <span>
 
 #include <radray/enum_flags.h>
+#include <radray/platform.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <volk.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(push, 1)
 #endif
 #include <vk_mem_alloc.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic pop
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(pop)
 #endif
 

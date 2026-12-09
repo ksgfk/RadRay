@@ -7,7 +7,7 @@
 #include <gtest/gtest.h>
 
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #endif
 
 namespace radray::gpu {

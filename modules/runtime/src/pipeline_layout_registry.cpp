@@ -55,7 +55,9 @@ size_t HashBindings(std::span<const gpu::BindingDescriptor> bindings) {
 bool SamePush(const gpu::PushConstantDescriptor& a, const gpu::PushConstantDescriptor& b) {
     return a.PushId == b.PushId && a.Size == b.Size && a.Stages == b.Stages && a.D3D12 == b.D3D12 && a.Vulkan == b.Vulkan;
 }
+}  // namespace
 
+namespace detail::pipeline_layout_registry {
 template <class T>
 class WeakLayoutIndex {
 public:
@@ -92,7 +94,7 @@ private:
     size_t _size{0};
     size_t _sweepThreshold{64};
 };
-}  // namespace
+}  // namespace detail::pipeline_layout_registry
 
 class PipelineLayoutRegistry::Impl {
 public:
@@ -103,8 +105,8 @@ public:
         vector<gpu::BindingDescriptor> Key;
         unique_ptr<gpu::BindingGroupLayout> Object;
     };
-    WeakLayoutIndex<GroupEntry> Groups;
-    WeakLayoutIndex<GpuPipelineLayout> Layouts;
+    detail::pipeline_layout_registry::WeakLayoutIndex<GroupEntry> Groups;
+    detail::pipeline_layout_registry::WeakLayoutIndex<GpuPipelineLayout> Layouts;
 };
 
 PipelineLayoutRegistry::PipelineLayoutRegistry(gpu::Device& device) : _impl(make_unique<Impl>(device)) {}

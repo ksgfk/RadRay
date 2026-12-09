@@ -1,7 +1,8 @@
 #include <radray/memory.h>
+#include <radray/platform.h>
 #include <mimalloc.h>
 
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
 #define FIXTURE_EXPORT __declspec(dllexport)
 #else
 #define FIXTURE_EXPORT __attribute__((visibility("default")))

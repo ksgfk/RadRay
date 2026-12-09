@@ -7,7 +7,7 @@
 #include <radray/runtime/readback_queue.h>
 #include <radray/runtime/texture_asset.h>
 
-namespace radray {
+namespace radray::rdg_upload_tests {
 namespace {
 
 using namespace gpu;
@@ -810,4 +810,4 @@ TEST_P(TextureUploadGpuTest, ExternalSubmissionPublishesStateForTileUpdateAndSam
 INSTANTIATE_TEST_SUITE_P(Backends, TextureUploadGpuTest, testing::ValuesIn(gpu::test::AllBackends), gpu::test::BackendParamName);
 
 }  // namespace
-}  // namespace radray
+}  // namespace radray::rdg_upload_tests

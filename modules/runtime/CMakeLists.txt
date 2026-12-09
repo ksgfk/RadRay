@@ -10,6 +10,7 @@ target_include_directories(radrayruntime PUBLIC
 target_link_libraries(radrayruntime PUBLIC RadRay::gpu_impl RadRay::shader
     PRIVATE $<$<PLATFORM_ID:Windows>:dxgi;user32>)
 radray_default_compile_flags(radrayruntime)
+radray_enable_unity_build(radrayruntime)
 radray_optimize_flags_library(radrayruntime)
 radray_set_build_path(radrayruntime)
 

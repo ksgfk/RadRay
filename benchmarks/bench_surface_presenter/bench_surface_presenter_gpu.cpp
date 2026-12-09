@@ -28,7 +28,7 @@
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
 #endif
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #endif
 
 namespace radray {
