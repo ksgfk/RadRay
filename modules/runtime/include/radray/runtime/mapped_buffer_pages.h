@@ -70,6 +70,9 @@ private:
     gpu::BufferUses _usage;
     IdlePagePolicy _idlePagePolicy;
     vector<Page> _pages;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _allocationCount{}, _pageCreates{}, _pageEvictions{};
+#endif
 };
 
 }  // namespace detail

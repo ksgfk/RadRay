@@ -1,9 +1,12 @@
 #include <radray/runtime/pso_cache.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include <radray/runtime/asset_manager.h>
+#include <radray/profiler.h>
 #include <radray/runtime/frame_slot.h>
 #include <radray/runtime/pipeline_layout_registry.h>
 #include <radray/runtime/shader_asset.h>
@@ -35,6 +38,9 @@ public:
     Nullable<gpu::PipelineCache*> Native;
     map<UntypedAssetHandle, vector<CacheEntry<GraphicsPsoKey>>> Graphics;
     map<UntypedAssetHandle, vector<CacheEntry<ComputePsoKey>>> Compute;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t GraphicsHits{}, GraphicsMisses{}, GraphicsCreates{}, ComputeHits{}, ComputeMisses{}, ComputeCreates{}, Retired{};
+#endif
 
     template <class State, class Key, class Create>
     Nullable<State*> Acquire(map<UntypedAssetHandle, vector<CacheEntry<Key>>>& entries, const Key& key, Create create) {
@@ -44,8 +50,24 @@ public:
         const auto revision = Assets.GetRevision(id);
         if (const auto bucket = entries.find(id); bucket != entries.end()) {
             for (auto& entry : bucket->second) {
-                if (entry.Revision == revision && entry.Description == key) return static_cast<State*>(entry.Owner.State.get());
+                if (entry.Revision == revision && entry.Description == key) {
+                    if constexpr (std::is_same_v<Key, GraphicsPsoKey>) {
+                        RADRAY_PROFILE_COUNTER_INC(GraphicsHits);
+                        RADRAY_PROFILE_PLOT("RadRay.PsoCache.Graphics.Hits", static_cast<int64_t>(GraphicsHits));
+                    } else {
+                        RADRAY_PROFILE_COUNTER_INC(ComputeHits);
+                        RADRAY_PROFILE_PLOT("RadRay.PsoCache.Compute.Hits", static_cast<int64_t>(ComputeHits));
+                    }
+                    return static_cast<State*>(entry.Owner.State.get());
+                }
             }
+        }
+        if constexpr (std::is_same_v<Key, GraphicsPsoKey>) {
+            RADRAY_PROFILE_COUNTER_INC(GraphicsMisses);
+            RADRAY_PROFILE_PLOT("RadRay.PsoCache.Graphics.Misses", static_cast<int64_t>(GraphicsMisses));
+        } else {
+            RADRAY_PROFILE_COUNTER_INC(ComputeMisses);
+            RADRAY_PROFILE_PLOT("RadRay.PsoCache.Compute.Misses", static_cast<int64_t>(ComputeMisses));
         }
         auto layout = key.ExplicitLayout;
         if (!layout) layout = Layouts.Acquire(shader->GetLayoutDesc()).Release();
@@ -54,6 +76,25 @@ public:
         if (!state) return nullptr;
         auto* result = state.Get();
         entries[id].push_back({key, revision, {std::move(layout), state.Release()}});
+        if constexpr (std::is_same_v<Key, GraphicsPsoKey>) {
+            RADRAY_PROFILE_COUNTER_INC(GraphicsCreates);
+            RADRAY_PROFILE_PLOT("RadRay.PsoCache.Graphics.Creates", static_cast<int64_t>(GraphicsCreates));
+        } else {
+            RADRAY_PROFILE_COUNTER_INC(ComputeCreates);
+            RADRAY_PROFILE_PLOT("RadRay.PsoCache.Compute.Creates", static_cast<int64_t>(ComputeCreates));
+        }
+#ifdef RADRAY_ENABLE_PROFILER
+        size_t total = 0;
+        for (const auto& [asset, bucket] : Graphics) {
+            (void)asset;
+            total += bucket.size();
+        }
+        for (const auto& [asset, bucket] : Compute) {
+            (void)asset;
+            total += bucket.size();
+        }
+        RADRAY_PROFILE_PLOT("RadRay.PsoCache.Entries", static_cast<int64_t>(total));
+#endif
         return result;
     }
 
@@ -64,11 +105,13 @@ public:
             std::erase_if(it->second, [&](auto& entry) {
                 if (entry.Revision == revision) return false;
                 slot.Emplace<PipelineOwner>(std::move(entry.Owner));
+                RADRAY_PROFILE_COUNTER_INC(Retired);
                 return true;
             });
             if (it->second.empty()) it = entries.erase(it);
             else ++it;
         }
+        RADRAY_PROFILE_PLOT("RadRay.PsoCache.Retired", static_cast<int64_t>(Retired));
     }
 };
 

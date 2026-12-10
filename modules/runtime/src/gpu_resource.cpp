@@ -1,4 +1,5 @@
 #include <radray/runtime/gpu_resource.h>
+#include <radray/profiler.h>
 
 #include <algorithm>
 #include <limits>
@@ -132,15 +133,29 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
     const auto range = gpu::NormalizeSubresourceRange(desc, canonical.Range);
     if (!range) return nullptr;
     canonical.Range = *range;
-    if (_defaultView && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
-        _defaultView->GetDesc().Range == canonical.Range) return _defaultView.get();
     std::lock_guard lock{_viewMutex};
-    for (const auto& [existing, view] : _viewCache) {
-        if (existing == canonical) return view.get();
+    if (_defaultView && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
+        _defaultView->GetDesc().Range == canonical.Range) {
+        RADRAY_PROFILE_COUNTER_INC(_viewHits);
+        RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Hits", static_cast<int64_t>(_viewHits));
+        return _defaultView.get();
     }
+    for (const auto& [existing, view] : _viewCache) {
+        if (existing == canonical) {
+            RADRAY_PROFILE_COUNTER_INC(_viewHits);
+            RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Hits", static_cast<int64_t>(_viewHits));
+            return view.get();
+        }
+    }
+    RADRAY_PROFILE_COUNTER_INC(_viewMisses);
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Misses", static_cast<int64_t>(_viewMisses));
     auto view = device.CreateTextureView({_texture.get(), canonical.Dim, canonical.Format, canonical.Range, canonical.Usage});
     if (!view) return nullptr;
-    return _viewCache.emplace_back(canonical, view.Release()).second.get();
+    auto* result = _viewCache.emplace_back(canonical, view.Release()).second.get();
+    RADRAY_PROFILE_COUNTER_INC(_viewCreates);
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Creates", static_cast<int64_t>(_viewCreates));
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Entries", static_cast<int64_t>(_viewCache.size()));
+    return result;
 }
 const GpuTextureDescriptor& GpuTexture::GetDesc() const noexcept { return _desc; }
 

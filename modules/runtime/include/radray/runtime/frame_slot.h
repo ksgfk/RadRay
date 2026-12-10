@@ -183,6 +183,9 @@ private:
     Nullable<Object*> _objects{nullptr};
     vector<MeshPassFrameDrawList> _passDrawLists;
     size_t _nextCommandIndex{0};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _commandBufferCreates{0}, _commandBufferReuses{0};
+#endif
     const uint32_t _index;
     Nullable<FrameScheduler*> _scheduler{nullptr};
     std::optional<gpu::FenceSignalDescriptor> _standaloneCompletion;

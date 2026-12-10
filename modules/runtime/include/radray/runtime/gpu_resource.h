@@ -103,6 +103,9 @@ private:
     unique_ptr<gpu::TextureView> _defaultView;
     std::mutex _viewMutex;
     vector<std::pair<GpuTextureViewKey, unique_ptr<gpu::TextureView>>> _viewCache;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _viewHits{0}, _viewMisses{0}, _viewCreates{0};
+#endif
     gpu::TextureState _submittedState{gpu::TextureState::Undefined};
 };
 

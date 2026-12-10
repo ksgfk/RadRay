@@ -184,6 +184,7 @@ void Scene::SyncCachedMeshDrawCommands(std::span<const MeshPassRegistration> pas
     RADRAY_PROFILE_PLOT("RadRay.Scene.DirtyBatches", static_cast<int64_t>(_dirtyCount));
     for (const auto handle : _dirtyBatches) {
         if (!IsBatchDirty(handle)) continue;
+        RADRAY_PROFILE_COUNTER_INC(_cachedCommandRebuilds);
         InvalidateBatchCachedCommands(handle.GetIndex());
         const auto& batch = _meshes.Get(handle._handle);
         const auto primitive = _batchOwners[handle.GetIndex()];
@@ -194,8 +195,24 @@ void Scene::SyncCachedMeshDrawCommands(std::span<const MeshPassRegistration> pas
         }
         _batchDirty[handle.GetIndex()] = false;
     }
+#ifdef RADRAY_ENABLE_PROFILER
+    const size_t rebuiltThisSync = std::min<size_t>(_meshes.Count(), _dirtyCount);
+#endif
     _dirtyBatches.clear();
     _dirtyCount = 0;
+#ifdef RADRAY_ENABLE_PROFILER
+    size_t commands = 0, vertexBindings = 0, payloads = 0;
+    for (const auto& cache : _cachedDrawLists) {
+        commands += cache.GetCommands().size();
+        vertexBindings += cache.GetBindings().GetVertexBufferCount();
+        payloads += cache.GetBindings().GetPayloadCount();
+    }
+    RADRAY_PROFILE_PLOT("RadRay.Scene.Cache.Commands", static_cast<int64_t>(commands));
+    RADRAY_PROFILE_PLOT("RadRay.Scene.Cache.VertexBindings", static_cast<int64_t>(vertexBindings));
+    RADRAY_PROFILE_PLOT("RadRay.Scene.Cache.Payloads", static_cast<int64_t>(payloads));
+    RADRAY_PROFILE_PLOT("RadRay.Scene.Cache.Rebuilds", static_cast<int64_t>(_cachedCommandRebuilds));
+    RADRAY_PROFILE_PLOT("RadRay.Scene.Cache.UnchangedBatches", static_cast<int64_t>(_meshes.Count() - rebuiltThisSync));
+#endif
 }
 
 bool Scene::GatherVisibleBatch(MeshPassSortMode sortMode,

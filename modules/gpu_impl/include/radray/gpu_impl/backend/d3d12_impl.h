@@ -5,6 +5,7 @@
 #include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -248,6 +249,9 @@ private:
     D3D12_DESCRIPTOR_HEAP_TYPE _type{};
     UINT _basicSize = 0;
     UINT _freePageKeepCount = 1;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _allocations{0}, _pageCreates{0}, _pageReleases{0};
+#endif
 };
 
 static_assert(is_allocator<CpuDescriptorAllocator, CpuDescriptorAllocator::Allocation>, "CpuDescriptorAllocator is not an allocator");
@@ -288,6 +292,7 @@ private:
     FirstFitAllocator _allocator;
     std::mutex _mutex;
 #ifdef RADRAY_ENABLE_PROFILER
+    UINT _capacity{};
     UINT _liveDescriptors{};
     UINT _peakDescriptors{};
 #endif
@@ -421,6 +426,9 @@ public:
     unique_ptr<GpuDescriptorAllocator> GpuResHeap;
     unique_ptr<GpuDescriptorAllocator> GpuSamplerHeap;
     SamplerTablesD3D12 SamplerTables;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t SamplerTableHits{0}, SamplerTableMisses{0}, SamplerTableCreates{0}, SamplerTableReleases{0}, SamplerTableOwnerRefs{0};
+#endif
     std::atomic<uint64_t> NextBindingId{1};
     std::mutex SamplerTableMutex;
     SamplerCache SamplerCache;
@@ -959,6 +967,9 @@ public:
     mutable std::mutex Mutex;
     bool Live{true};
     uint64_t Adapter, Driver;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t PipelineLoadAttempts{}, PipelineLoadHits{}, PipelineStores{};
+#endif
 };
 
 class GraphicsPsoD3D12 final : public GraphicsPipelineState {

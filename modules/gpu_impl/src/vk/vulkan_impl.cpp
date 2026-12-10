@@ -475,6 +475,18 @@ std::optional<DescriptorSetAllocatorVulkan::Allocation> DescriptorSetAllocatorVu
             &set);
         if (vr == VK_SUCCESS) {
             ++page.AllocatedSetCount;
+            RADRAY_PROFILE_COUNTER_INC(_allocations);
+            RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Allocations", static_cast<int64_t>(_allocations));
+            RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Pages", static_cast<int64_t>(_pages.size()));
+#ifdef RADRAY_ENABLE_PROFILER
+            uint64_t allocated = 0, capacity = 0;
+            for (const auto& item : _pages) {
+                allocated += item->AllocatedSetCount;
+                capacity += item->Capacity;
+            }
+            RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", static_cast<int64_t>(allocated));
+            RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Capacity", static_cast<int64_t>(capacity));
+#endif
             return Allocation{&page, page.Pool, set};
         }
         if (vr == VK_ERROR_OUT_OF_POOL_MEMORY || vr == VK_ERROR_FRAGMENTED_POOL) {
@@ -530,6 +542,8 @@ std::optional<DescriptorSetAllocatorVulkan::Allocation> DescriptorSetAllocatorVu
         vr != VK_SUCCESS) {
         if (!_device->MarkDeviceLost(vr, "vkAllocateDescriptorSets")) RADRAY_ERR_LOG("vkAllocateDescriptorSets failed: {}", vr);
         _device->DestroyNative(pool, _device->Ftb.vkDestroyDescriptorPool);
+        RADRAY_PROFILE_COUNTER_INC(_failedPageAllocations);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.FailedPageAllocations", static_cast<int64_t>(_failedPageAllocations));
         return std::nullopt;
     }
 
@@ -540,6 +554,20 @@ std::optional<DescriptorSetAllocatorVulkan::Allocation> DescriptorSetAllocatorVu
     page->Capacity = pageCapacity;
     page->AllocatedSetCount = 1;
     _pages.push_back(std::move(page));
+    RADRAY_PROFILE_COUNTER_INC(_pageCreates);
+    RADRAY_PROFILE_COUNTER_INC(_allocations);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.PageCreates", static_cast<int64_t>(_pageCreates));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Allocations", static_cast<int64_t>(_allocations));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Pages", static_cast<int64_t>(_pages.size()));
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t allocated = 0, capacity = 0;
+    for (const auto& item : _pages) {
+        allocated += item->AllocatedSetCount;
+        capacity += item->Capacity;
+    }
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", static_cast<int64_t>(allocated));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Capacity", static_cast<int64_t>(capacity));
+#endif
     return Allocation{pagePtr, pool, set};
 }
 
@@ -560,6 +588,11 @@ void DescriptorSetAllocatorVulkan::Destroy(Allocation allocation) noexcept {
     RADRAY_ASSERT(page.AllocatedSetCount != 0);
     --page.AllocatedSetCount;
     page.AllocationFailed = false;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t allocated = 0;
+    for (const auto& item : _pages) allocated += item->AllocatedSetCount;
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", static_cast<int64_t>(allocated));
+#endif
 }
 
 void DescriptorSetAllocatorVulkan::Clear() noexcept {
@@ -568,6 +601,9 @@ void DescriptorSetAllocatorVulkan::Clear() noexcept {
         _device->DestroyNative(page->Pool, _device->Ftb.vkDestroyDescriptorPool);
     }
     _pages.clear();
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Pages", 0);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", 0);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Capacity", 0);
     _device = nullptr;
 }
 
@@ -675,6 +711,8 @@ IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::Acquire(const Render
 IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::AcquireLocked(const RenderPassExecutionKeyVulkan& key, std::string_view name) {
     auto found = _passes.find(key);
     if (found == _passes.end()) {
+        RADRAY_PROFILE_COUNTER_INC(_passMisses);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassMisses", static_cast<int64_t>(_passMisses));
         while (_passes.size() >= _budget.RenderPasses && !_idlePasses.empty()) ErasePass(_idlePasses.front());
         if (_passes.size() >= _budget.RenderPasses) return {};
         auto native = CreatePass(key);
@@ -684,6 +722,12 @@ IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::AcquireLocked(const 
         entry->Key = key;
         entry->Native = native;
         found = _passes.emplace(key, std::move(entry)).first;
+        RADRAY_PROFILE_COUNTER_INC(_passCreates);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassCreates", static_cast<int64_t>(_passCreates));
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.Passes", static_cast<int64_t>(_passes.size()));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_passHits);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassHits", static_cast<int64_t>(_passHits));
     }
     auto* entry = found->second.get();
     if (!name.empty() && entry->Name.empty()) {
@@ -695,6 +739,8 @@ IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::AcquireLocked(const 
         entry->Idle.reset();
     }
     ++entry->Uses;
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassEntries", static_cast<int64_t>(_passes.size()));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdlePasses", static_cast<int64_t>(_idlePasses.size()));
     auto owner = IntrusivePtr<NativeRenderPassVulkan>::Adopt(entry);
     return owner;
 }
@@ -705,6 +751,8 @@ IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::Acquire(const Frame
 IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::AcquireLocked(const FramebufferKeyVulkan& key, VkRenderPass pass, std::span<const VkImageView> views, std::string_view name) {
     auto found = _framebuffers.find(key);
     if (found == _framebuffers.end()) {
+        RADRAY_PROFILE_COUNTER_INC(_framebufferMisses);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferMisses", static_cast<int64_t>(_framebufferMisses));
         while (_framebuffers.size() >= _budget.Framebuffers && !_idleFramebuffers.empty()) EraseFramebuffer(_idleFramebuffers.front());
         if (_framebuffers.size() >= _budget.Framebuffers) return {};
         RADRAY_PROFILE_SCOPE_N("VulkanRenderPassCache::CreateFramebuffer");
@@ -748,7 +796,13 @@ IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::AcquireLocked(const
         entry->Native = native;
         auto* ptr = entry.get();
         found = _framebuffers.emplace(key, std::move(entry)).first;
+        RADRAY_PROFILE_COUNTER_INC(_framebufferCreates);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferCreates", static_cast<int64_t>(_framebufferCreates));
         for (auto id : key.Views) _byView[id].insert(ptr);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.Framebuffers", static_cast<int64_t>(_framebuffers.size()));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_framebufferHits);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferHits", static_cast<int64_t>(_framebufferHits));
     }
     auto* entry = found->second.get();
     if (!name.empty() && entry->Name.empty()) {
@@ -760,6 +814,8 @@ IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::AcquireLocked(const
         entry->Idle.reset();
     }
     ++entry->Uses;
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferEntries", static_cast<int64_t>(_framebuffers.size()));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdleFramebuffers", static_cast<int64_t>(_idleFramebuffers.size()));
     auto owner = IntrusivePtr<NativeFramebufferVulkan>::Adopt(entry);
     return owner;
 }
@@ -789,6 +845,7 @@ void VulkanRenderPassCache::Release(NativeRenderPassVulkan* entry) noexcept {
         _idlePasses.push_back(entry);
         entry->Idle = std::prev(_idlePasses.end());
     }
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdlePasses", static_cast<int64_t>(_idlePasses.size()));
     TrimLocked();
 }
 void VulkanRenderPassCache::Release(NativeFramebufferVulkan* entry) noexcept {
@@ -798,6 +855,7 @@ void VulkanRenderPassCache::Release(NativeFramebufferVulkan* entry) noexcept {
         _idleFramebuffers.push_back(entry);
         entry->Idle = std::prev(_idleFramebuffers.end());
     }
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdleFramebuffers", static_cast<int64_t>(_idleFramebuffers.size()));
     TrimLocked();
 }
 void NativeRenderPassVulkan::Retain() noexcept { Cache->AddRef(this); }
@@ -809,6 +867,9 @@ void VulkanRenderPassCache::ErasePass(NativeRenderPassVulkan* entry) {
     if (entry->Idle) _idlePasses.erase(*entry->Idle);
     _device->DestroyNative(entry->Native, _device->Ftb.vkDestroyRenderPass);
     _passes.erase(entry->Key);
+    RADRAY_PROFILE_COUNTER_INC(_passEvictions);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassEvictions", static_cast<int64_t>(_passEvictions));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.Passes", static_cast<int64_t>(_passes.size()));
 }
 void VulkanRenderPassCache::EraseFramebuffer(NativeFramebufferVulkan* entry) {
     if (entry->Uses) RADRAY_ABORT("cannot destroy a view with command framebuffer references");
@@ -820,6 +881,9 @@ void VulkanRenderPassCache::EraseFramebuffer(NativeFramebufferVulkan* entry) {
     if (entry->Idle) _idleFramebuffers.erase(*entry->Idle);
     _device->DestroyNative(entry->Native, _device->Ftb.vkDestroyFramebuffer);
     _framebuffers.erase(entry->Key);
+    RADRAY_PROFILE_COUNTER_INC(_framebufferEvictions);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferEvictions", static_cast<int64_t>(_framebufferEvictions));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.Framebuffers", static_cast<int64_t>(_framebuffers.size()));
 }
 void VulkanRenderPassCache::InvalidateView(uint64_t id) {
     std::lock_guard lock{_mutex};
@@ -1859,6 +1923,7 @@ vector<byte> PipelineCacheVulkan::GetData() const noexcept {
     vector<byte> bytes(size);
     if (Device.Ftb.vkGetPipelineCacheData(Device.Device, Cache, &size, bytes.data()) != VK_SUCCESS) return {};
     bytes.resize(size);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.PipelineCache.SerializedBytes", static_cast<int64_t>(bytes.size()));
     return bytes;
 }
 
@@ -2102,6 +2167,10 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
     auto* cache = static_cast<PipelineCacheVulkan*>(desc.Cache.Get());
     std::unique_lock<std::mutex> lock;
     if (cache) lock = std::unique_lock{cache->Mutex};
+    if (cache) {
+        RADRAY_PROFILE_COUNTER_INC(cache->GraphicsPipelineCalls);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.PipelineCache.GraphicsCalls", static_cast<int64_t>(cache->GraphicsPipelineCalls));
+    }
     if (auto vr = Ftb.vkCreateGraphicsPipelines(Device, cache ? cache->Cache : VK_NULL_HANDLE, 1, &createInfo, this->GetAllocationCallbacks(), &pipeline);
         vr != VK_SUCCESS) {
         if (!MarkDeviceLost(vr, "CreateGraphicsPipelineState")) RADRAY_ERR_LOG("vkCreateGraphicsPipelines failed: {}", vr);
@@ -2129,6 +2198,10 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceVulkan::CreateComputePipelineSt
     auto* cache = static_cast<PipelineCacheVulkan*>(desc.Cache.Get());
     std::unique_lock<std::mutex> lock;
     if (cache) lock = std::unique_lock{cache->Mutex};
+    if (cache) {
+        RADRAY_PROFILE_COUNTER_INC(cache->ComputePipelineCalls);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.PipelineCache.ComputeCalls", static_cast<int64_t>(cache->ComputePipelineCalls));
+    }
     if (auto vr = Ftb.vkCreateComputePipelines(Device, cache ? cache->Cache : VK_NULL_HANDLE, 1, &createInfo, this->GetAllocationCallbacks(), &pipeline);
         vr != VK_SUCCESS) {
         if (!MarkDeviceLost(vr, "CreateComputePipelineState")) RADRAY_ERR_LOG("vkCreateComputePipelines failed: {}", vr);
@@ -2141,14 +2214,21 @@ Nullable<SamplerVulkan*> DeviceVulkan::GetOrCreateSamplerInternal(
     const SamplerDescriptor& state) noexcept {
     std::lock_guard lock{SamplerMutex};
     if (const auto it = SamplerCache.find(state); it != SamplerCache.end()) {
+        RADRAY_PROFILE_COUNTER_INC(SamplerCacheHits);
+        RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Hits", static_cast<int64_t>(SamplerCacheHits));
         return it->second.get();
     }
+    RADRAY_PROFILE_COUNTER_INC(SamplerCacheMisses);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Misses", static_cast<int64_t>(SamplerCacheMisses));
     auto sampler = CreateSamplerInternal(state);
     if (!sampler.HasValue()) {
         return nullptr;
     }
     SamplerVulkan* result = sampler.Get();
     SamplerCache.emplace(state, sampler.Release());
+    RADRAY_PROFILE_COUNTER_INC(SamplerCacheCreates);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Creates", static_cast<int64_t>(SamplerCacheCreates));
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Entries", static_cast<int64_t>(SamplerCache.size()));
     return result;
 }
 
@@ -2275,6 +2355,7 @@ void DeviceVulkan::DestroyImpl() noexcept {
     RenderPassCache.reset();
     DescriptorSetAllocator.Clear();
     SamplerCache.clear();
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Entries", 0);
     Vma.reset();
     for (auto&& i : Queues) {
         i.clear();

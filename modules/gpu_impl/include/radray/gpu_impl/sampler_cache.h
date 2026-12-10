@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 
@@ -38,6 +39,9 @@ private:
     std::mutex _mutex;
     Device* _device;
     unordered_map<SamplerDescriptor, unique_ptr<Sampler>> _cache;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _hits{0}, _misses{0}, _creates{0};
+#endif
 };
 
 }  // namespace radray::gpu

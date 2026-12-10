@@ -149,6 +149,9 @@ private:
     DeviceVulkan* _device;
     std::mutex _mutex;
     vector<unique_ptr<Page>> _pages;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _allocations{0}, _pageCreates{0}, _failedPageAllocations{0};
+#endif
 };
 
 static_assert(
@@ -290,6 +293,11 @@ private:
     unordered_map<uint64_t, uint32_t> _viewCommandUses;
     list<NativeRenderPassVulkan*> _idlePasses;
     list<NativeFramebufferVulkan*> _idleFramebuffers;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _passHits{0}, _passMisses{0}, _passCreates{0};
+    uint64_t _framebufferHits{0}, _framebufferMisses{0}, _framebufferCreates{0};
+    uint64_t _passEvictions{0}, _framebufferEvictions{0};
+#endif
 };
 
 class DeviceVulkan final : public Device {
@@ -409,6 +417,9 @@ public:
     DescriptorSetAllocatorVulkan DescriptorSetAllocator;
     std::mutex SamplerMutex;
     unordered_map<SamplerDescriptor, unique_ptr<SamplerVulkan>> SamplerCache;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t SamplerCacheHits{0}, SamplerCacheMisses{0}, SamplerCacheCreates{0};
+#endif
     DeviceFeaturesVulkan SupportedFeatures;
     DeviceFeaturesVulkan EnabledFeatures;
     VkPhysicalDeviceProperties Properties;
@@ -1042,6 +1053,9 @@ public:
     DeviceVulkan& Device;
     VkPipelineCache Cache;
     mutable std::mutex Mutex;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t GraphicsPipelineCalls{}, ComputePipelineCalls{};
+#endif
 };
 
 class GraphicsPipelineVulkan final : public GraphicsPipelineState {

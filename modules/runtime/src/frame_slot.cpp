@@ -184,6 +184,12 @@ Nullable<gpu::CommandBuffer*> FrameSlot::AcquireCommandBuffer() {
             return nullptr;
         }
         _commands.push_back(command.Release());
+        RADRAY_PROFILE_COUNTER_INC(_commandBufferCreates);
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Creates", static_cast<int64_t>(_commandBufferCreates));
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Count", static_cast<int64_t>(_commands.size()));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_commandBufferReuses);
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Reuses", static_cast<int64_t>(_commandBufferReuses));
     }
     return _commands[_nextCommandIndex++].get();
 }

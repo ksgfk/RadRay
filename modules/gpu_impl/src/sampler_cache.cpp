@@ -1,6 +1,7 @@
 #include <radray/gpu_impl/sampler_cache.h>
 
 #include <radray/hash.h>
+#include <radray/profiler.h>
 
 std::size_t std::hash<radray::gpu::SamplerDescriptor>::operator()(
     const radray::gpu::SamplerDescriptor& desc) const noexcept {
@@ -39,14 +40,21 @@ Nullable<Sampler*> SamplerCache::GetOrCreate(
         return nullptr;
     }
     if (const auto it = _cache.find(desc); it != _cache.end()) {
+        RADRAY_PROFILE_COUNTER_INC(_hits);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Hits", static_cast<int64_t>(_hits));
         return it->second.get();
     }
+    RADRAY_PROFILE_COUNTER_INC(_misses);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Misses", static_cast<int64_t>(_misses));
     auto sampler = _device->CreateSampler(desc);
     if (!sampler.HasValue()) {
         return nullptr;
     }
     Sampler* result = sampler.Get();
     _cache.emplace(desc, sampler.Release());
+    RADRAY_PROFILE_COUNTER_INC(_creates);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Creates", static_cast<int64_t>(_creates));
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Entries", static_cast<int64_t>(_cache.size()));
     return result;
 }
 
@@ -59,6 +67,7 @@ void SamplerCache::Clear() noexcept {
         }
     }
     _cache.clear();
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Entries", 0);
     _device = nullptr;
 }
 

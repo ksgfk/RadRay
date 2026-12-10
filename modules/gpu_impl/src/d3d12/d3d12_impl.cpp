@@ -371,6 +371,18 @@ std::optional<CpuDescriptorAllocator::Allocation> CpuDescriptorAllocator::Alloca
                 continue;
             }
             page.Used += request;
+            RADRAY_PROFILE_COUNTER_INC(_allocations);
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Allocations", static_cast<int64_t>(_allocations));
+#ifdef RADRAY_ENABLE_PROFILER
+            uint64_t live = 0, capacity = 0;
+            for (const auto& item : _pages) {
+                live += item->Used;
+                capacity += item->Capacity;
+            }
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Live", static_cast<int64_t>(live));
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Pages", static_cast<int64_t>(_pages.size()));
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Capacity", static_cast<int64_t>(capacity));
+#endif
             _hint = pageIndex;
             return std::make_optional(Allocation{
                 .Heap = page.Heap.get(),
@@ -420,6 +432,20 @@ std::optional<CpuDescriptorAllocator::Allocation> CpuDescriptorAllocator::Alloca
         return std::nullopt;
     }
     page.Used += request;
+    RADRAY_PROFILE_COUNTER_INC(_allocations);
+    RADRAY_PROFILE_COUNTER_INC(_pageCreates);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Allocations", static_cast<int64_t>(_allocations));
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.PageCreates", static_cast<int64_t>(_pageCreates));
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t live = 0, capacity = 0;
+    for (const auto& item : _pages) {
+        live += item->Used;
+        capacity += item->Capacity;
+    }
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Live", static_cast<int64_t>(live));
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Pages", static_cast<int64_t>(_pages.size()));
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Capacity", static_cast<int64_t>(capacity));
+#endif
     return std::make_optional(Allocation{
         .Heap = page.Heap.get(),
         .Start = static_cast<UINT>(offset),
@@ -439,6 +465,13 @@ void CpuDescriptorAllocator::Destroy(CpuDescriptorAllocator::Allocation view) no
     RADRAY_ASSERT(page->Heap.get() == view.Heap);
     page->Allocator->FreeAllocation(view.VirtualAlloc);
     page->Used -= static_cast<size_t>(view.Length);
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t live = 0;
+    for (const auto& item : _pages) {
+        live += item->Used;
+    }
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Live", static_cast<int64_t>(live));
+#endif
     if (page->Used == 0) {
         TryReleaseFreePages();
     }
@@ -471,6 +504,16 @@ void CpuDescriptorAllocator::TryReleaseFreePages() noexcept {
             }
         }
         _pages.pop_back();
+        RADRAY_PROFILE_COUNTER_INC(_pageReleases);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.PageReleases", static_cast<int64_t>(_pageReleases));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Pages", static_cast<int64_t>(_pages.size()));
+#ifdef RADRAY_ENABLE_PROFILER
+        size_t capacity = 0;
+        for (const auto& page : _pages) {
+            capacity += page->Capacity;
+        }
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.CpuDescriptors.Capacity", static_cast<int64_t>(capacity));
+#endif
         if (_hint >= _pages.size()) {
             _hint = 0;
         }
@@ -483,7 +526,11 @@ GpuDescriptorAllocator::GpuDescriptorAllocator(
     D3D12_DESCRIPTOR_HEAP_TYPE type,
     UINT size) noexcept
     : _device(device),
-      _allocator(size) {
+      _allocator(size)
+#ifdef RADRAY_ENABLE_PROFILER
+      , _capacity(size)
+#endif
+{
     _heap = make_unique<DescriptorHeap>(
         _device,
         D3D12_DESCRIPTOR_HEAP_DESC{
@@ -510,6 +557,13 @@ std::optional<GpuDescriptorAllocator::Allocation> GpuDescriptorAllocator::Alloca
             RADRAY_PROFILE_PLOT("RadRay.D3D12.ResourceHeap.PeakDescriptors", static_cast<int64_t>(_peakDescriptors));
         }
     }
+    if (_heap->GetHeapType() == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerHeap.LiveDescriptors", static_cast<int64_t>(_liveDescriptors));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerHeap.Capacity", static_cast<int64_t>(_capacity));
+    } else {
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.ResourceHeap.LiveDescriptors", static_cast<int64_t>(_liveDescriptors));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.ResourceHeap.Capacity", static_cast<int64_t>(_capacity));
+    }
 #endif
     return std::make_optional(GpuDescriptorAllocator::Allocation{_heap.get(), static_cast<UINT>(v.Start), count, v});
 }
@@ -520,6 +574,11 @@ void GpuDescriptorAllocator::Destroy(GpuDescriptorAllocator::Allocation allocati
 #ifdef RADRAY_ENABLE_PROFILER
     RADRAY_ASSERT(_liveDescriptors >= allocation.Length);
     _liveDescriptors -= allocation.Length;
+    if (_heap->GetHeapType() == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerHeap.LiveDescriptors", static_cast<int64_t>(_liveDescriptors));
+    } else {
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.ResourceHeap.LiveDescriptors", static_cast<int64_t>(_liveDescriptors));
+    }
 #endif
 }
 
@@ -2041,7 +2100,14 @@ void ShaderParameterSetD3D12::ReleaseSamplerTableLocked(DescriptorTableStorageD3
     if (!storage.SharedTable) return;
     auto entry = *storage.SharedTable;
     storage.SharedTable.reset();
-    if (--entry->second.Owners == 0) Device->SamplerTables.erase(entry);
+    RADRAY_PROFILE_COUNTER_DEC(Device->SamplerTableOwnerRefs);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.OwnerRefs", static_cast<int64_t>(Device->SamplerTableOwnerRefs));
+    if (--entry->second.Owners == 0) {
+        Device->SamplerTables.erase(entry);
+        RADRAY_PROFILE_COUNTER_INC(Device->SamplerTableReleases);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Releases", static_cast<int64_t>(Device->SamplerTableReleases));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Entries", static_cast<int64_t>(Device->SamplerTables.size()));
+    }
 }
 
 bool ShaderParameterSetD3D12::FlushSamplerTable(DescriptorTableStorageD3D12& storage) noexcept {
@@ -2051,6 +2117,8 @@ bool ShaderParameterSetD3D12::FlushSamplerTable(DescriptorTableStorageD3D12& sto
     auto& cache = Device->SamplerTables;
     auto entry = cache.find(storage.SamplerIds);
     if (entry == cache.end()) {
+        RADRAY_PROFILE_COUNTER_INC(Device->SamplerTableMisses);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Misses", static_cast<int64_t>(Device->SamplerTableMisses));
         auto* heap = Device->GpuSamplerHeap.get();
         const auto count = static_cast<uint32_t>(storage.SamplerIds.size());
         const auto allocation = heap->Allocate(count);
@@ -2064,8 +2132,16 @@ bool ShaderParameterSetD3D12::FlushSamplerTable(DescriptorTableStorageD3D12& sto
             if (i < count) ++i;
         }
         entry = cache.emplace(storage.SamplerIds, SamplerTableD3D12{std::move(descriptors)}).first;
+        RADRAY_PROFILE_COUNTER_INC(Device->SamplerTableCreates);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Creates", static_cast<int64_t>(Device->SamplerTableCreates));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Entries", static_cast<int64_t>(cache.size()));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(Device->SamplerTableHits);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.Hits", static_cast<int64_t>(Device->SamplerTableHits));
     }
     ++entry->second.Owners;
+    RADRAY_PROFILE_COUNTER_INC(Device->SamplerTableOwnerRefs);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerTables.OwnerRefs", static_cast<int64_t>(Device->SamplerTableOwnerRefs));
     storage.SharedTable = entry;
     return true;
 }
@@ -2155,6 +2231,7 @@ vector<byte> PipelineCacheD3D12::GetData() const noexcept {
     if (FAILED(Library->Serialize(blob, size))) return {};
     const LibraryHeader header{.Adapter = Adapter, .Driver = Driver, .Size = size, .Checksum = HashData64(blob, size)};
     std::memcpy(bytes.data(), &header, sizeof(header));
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.SerializedBytes", static_cast<int64_t>(bytes.size()));
     return bytes;
 }
 
@@ -2373,6 +2450,10 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
             cache->Library->LoadPipeline(name.c_str(), &streamDesc, IID_PPV_ARGS(pso.GetAddressOf()));
         else
             cache->Library->LoadGraphicsPipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        RADRAY_PROFILE_COUNTER_INC(cache->PipelineLoadAttempts);
+        if (pso) RADRAY_PROFILE_COUNTER_INC(cache->PipelineLoadHits);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.LoadAttempts", static_cast<int64_t>(cache->PipelineLoadAttempts));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.LoadHits", static_cast<int64_t>(cache->PipelineLoadHits));
     }
     if (!pso) {
         HRESULT hr;
@@ -2387,7 +2468,11 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineS
             if (!MarkDeviceLost(hr, "CreateGraphicsPipelineState")) RADRAY_ERR_LOG("ID3D12Device::CreateGraphicsPipelineState failed: {} {}", GetErrorName(hr), hr);
             return nullptr;
         }
-        if (!name.empty()) cache->Library->StorePipeline(name.c_str(), pso.Get());
+        if (!name.empty()) {
+            cache->Library->StorePipeline(name.c_str(), pso.Get());
+            RADRAY_PROFILE_COUNTER_INC(cache->PipelineStores);
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.Stores", static_cast<int64_t>(cache->PipelineStores));
+        }
     }
     auto result = make_unique<GraphicsPsoD3D12>(
         this,
@@ -2414,13 +2499,21 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceD3D12::CreateComputePipelineSta
         name = *ToWideChar("c" + layout.ToHex() + HashData128(rawPsoDesc.CS.pShaderBytecode, rawPsoDesc.CS.BytecodeLength).ToHex());
         cacheLock = std::unique_lock{cache->Mutex};
         cache->Library->LoadComputePipeline(name.c_str(), &rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
+        RADRAY_PROFILE_COUNTER_INC(cache->PipelineLoadAttempts);
+        if (pso) RADRAY_PROFILE_COUNTER_INC(cache->PipelineLoadHits);
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.LoadAttempts", static_cast<int64_t>(cache->PipelineLoadAttempts));
+        RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.LoadHits", static_cast<int64_t>(cache->PipelineLoadHits));
     }
     if (!pso) {
         if (HRESULT hr = Device->CreateComputePipelineState(&rawPsoDesc, IID_PPV_ARGS(pso.GetAddressOf())); FAILED(hr)) {
             if (!MarkDeviceLost(hr, "CreateComputePipelineState")) RADRAY_ERR_LOG("ID3D12Device::CreateComputePipelineState failed: {} {}", GetErrorName(hr), hr);
             return nullptr;
         }
-        if (!name.empty()) cache->Library->StorePipeline(name.c_str(), pso.Get());
+        if (!name.empty()) {
+            cache->Library->StorePipeline(name.c_str(), pso.Get());
+            RADRAY_PROFILE_COUNTER_INC(cache->PipelineStores);
+            RADRAY_PROFILE_PLOT("RadRay.D3D12.PipelineLibrary.Stores", static_cast<int64_t>(cache->PipelineStores));
+        }
     }
     return make_unique<ComputePsoD3D12>(
         this,

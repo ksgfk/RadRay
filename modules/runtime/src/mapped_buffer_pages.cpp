@@ -18,11 +18,24 @@ void MappedBufferPages::BeginFrame() noexcept {
         page.Cursor = page.DirtyBegin = page.DirtyEnd = 0;
         page.Reads = {};
     }
+#ifdef RADRAY_ENABLE_PROFILER
+    const auto oldSize = _pages.size();
+#endif
     std::erase_if(_pages, [](const Page& page) { return page.IdleFrames >= 8; });
+    RADRAY_PROFILE_COUNTER_ADD(_pageEvictions, oldSize - _pages.size());
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Pages", static_cast<int64_t>(_pages.size()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.CapacityBytes", static_cast<int64_t>(GetCapacity()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", static_cast<int64_t>(GetUsedBytes()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.PageCreates", static_cast<int64_t>(_pageCreates));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.PageEvictions", static_cast<int64_t>(_pageEvictions));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Allocations", static_cast<int64_t>(_allocationCount));
 }
 
 void MappedBufferPages::Clear() noexcept {
     _pages.clear();
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Pages", 0);
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.CapacityBytes", 0);
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", 0);
 }
 
 std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryType memory, uint64_t size, uint64_t alignment,
@@ -46,7 +59,12 @@ std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryT
     bool hasBasePage = false;
     for (auto& page : _pages) {
         if (page.Memory != memory) continue;
-        if (auto result = allocate(page)) return result;
+        if (auto result = allocate(page)) {
+            RADRAY_PROFILE_COUNTER_INC(_allocationCount);
+            RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Allocations", static_cast<int64_t>(_allocationCount));
+            RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", static_cast<int64_t>(GetUsedBytes()));
+            return result;
+        }
         hasBasePage |= page.IsBasePage;
     }
     const auto maximum = _device.GetCapabilities().Limits.MaxBufferSize;
@@ -64,7 +82,15 @@ std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryT
     if (!data) return std::nullopt;
     const bool isBasePage = _idlePagePolicy == IdlePagePolicy::KeepOneStandardPagePerMemoryType && !hasBasePage && capacity == standardCapacity;
     _pages.push_back({buffer.Release(), data, capacity, memory, isBasePage});
-    return allocate(_pages.back());
+    RADRAY_PROFILE_COUNTER_INC(_pageCreates);
+    auto result = allocate(_pages.back());
+    if (result) RADRAY_PROFILE_COUNTER_INC(_allocationCount);
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.PageCreates", static_cast<int64_t>(_pageCreates));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Pages", static_cast<int64_t>(_pages.size()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.CapacityBytes", static_cast<int64_t>(GetCapacity()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", static_cast<int64_t>(GetUsedBytes()));
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Allocations", static_cast<int64_t>(_allocationCount));
+    return result;
 }
 
 bool MappedBufferPages::Flush() noexcept {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
@@ -106,6 +107,9 @@ private:
     vector<MeshPassRegistration> _registeredPasses;
     uint32_t _dirtyCount{0};
     uint32_t _reservedBatches{0};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _cachedCommandRebuilds{0};
+#endif
     bool _initializedCache{false};
 };
 

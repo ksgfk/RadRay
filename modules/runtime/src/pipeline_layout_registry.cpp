@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <radray/hash.h>
 #include <radray/logger.h>
+#include <radray/profiler.h>
 #include <radray/gpu/types.h>
 #include <radray/runtime/gpu_pipeline_layout.h>
 #include <radray/shader/shader_layout.h>
@@ -89,6 +90,8 @@ public:
         _sweepThreshold = std::max<size_t>(64, 2 * _size);
     }
 
+    size_t Size() const noexcept { return _size; }
+
 private:
     unordered_map<size_t, vector<weak_ptr<T>>> _buckets;
     size_t _size{0};
@@ -101,6 +104,9 @@ public:
     explicit Impl(gpu::Device& device) : Device(device), Backend(device.GetBackend()) {}
     gpu::Device& Device;
     gpu::GpuBackend Backend;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t GroupHits{}, GroupMisses{}, GroupCreates{}, LayoutHits{}, LayoutMisses{}, LayoutCreates{};
+#endif
     struct GroupEntry {
         vector<gpu::BindingDescriptor> Key;
         unique_ptr<gpu::BindingGroupLayout> Object;
@@ -139,11 +145,14 @@ Nullable<shared_ptr<GpuPipelineLayout>> PipelineLayoutRegistry::Acquire(const sh
         std::sort(key.begin(), key.end(), [](const auto& a, const auto& b) { return a.BindingId < b.BindingId; });
         const size_t hash = HashBindings(key);
         auto entry = _impl->Groups.Find(hash, [&](const Impl::GroupEntry& cached) { return cached.Key == key; });
+        if (entry) RADRAY_PROFILE_COUNTER_INC(_impl->GroupHits);
+        else RADRAY_PROFILE_COUNTER_INC(_impl->GroupMisses);
         if (!entry) {
             auto created = _impl->Device.CreateBindingGroupLayout({key});
             if (!created) return nullptr;
             entry = make_shared<Impl::GroupEntry>(std::move(key), created.Release());
             _impl->Groups.Insert(hash, entry);
+            RADRAY_PROFILE_COUNTER_INC(_impl->GroupCreates);
         }
         auto* layout = entry->Object.get();
         groups.push_back({group.GroupSlot, layout});
@@ -184,11 +193,32 @@ Nullable<shared_ptr<GpuPipelineLayout>> PipelineLayoutRegistry::Acquire(const sh
                    return a.GroupSlot == b.GroupSlot && a.Layout == b.Layout;
                }) && std::ranges::equal(native.PushConstants, pushes, SamePush);
     });
-    if (cached) return cached;
+    if (cached) {
+        RADRAY_PROFILE_COUNTER_INC(_impl->LayoutHits);
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupHits", static_cast<int64_t>(_impl->GroupHits));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupMisses", static_cast<int64_t>(_impl->GroupMisses));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupCreates", static_cast<int64_t>(_impl->GroupCreates));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutHits", static_cast<int64_t>(_impl->LayoutHits));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutMisses", static_cast<int64_t>(_impl->LayoutMisses));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutCreates", static_cast<int64_t>(_impl->LayoutCreates));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupEntries", static_cast<int64_t>(_impl->Groups.Size()));
+        RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutEntries", static_cast<int64_t>(_impl->Layouts.Size()));
+        return cached;
+    }
+    RADRAY_PROFILE_COUNTER_INC(_impl->LayoutMisses);
     auto created = _impl->Device.CreatePipelineLayout({groups, pushes});
     if (!created) return nullptr;
     auto result = make_shared<GpuPipelineLayout>(GpuPipelineLayout::ConstructionKey{}, std::move(owners), created.Release());
     _impl->Layouts.Insert(layoutHash, result);
+    RADRAY_PROFILE_COUNTER_INC(_impl->LayoutCreates);
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupHits", static_cast<int64_t>(_impl->GroupHits));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupMisses", static_cast<int64_t>(_impl->GroupMisses));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupCreates", static_cast<int64_t>(_impl->GroupCreates));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutHits", static_cast<int64_t>(_impl->LayoutHits));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutMisses", static_cast<int64_t>(_impl->LayoutMisses));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutCreates", static_cast<int64_t>(_impl->LayoutCreates));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.GroupEntries", static_cast<int64_t>(_impl->Groups.Size()));
+    RADRAY_PROFILE_PLOT("RadRay.PipelineLayoutRegistry.LayoutEntries", static_cast<int64_t>(_impl->Layouts.Size()));
     return result;
 }
 

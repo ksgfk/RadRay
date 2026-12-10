@@ -66,6 +66,9 @@ private:
     unordered_map<gpu::BindingGroupLayout*, Group> _groups;
     vector<TransientParameterBinding> _scratch;
     size_t _windowIndex{0};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _bindingHits{0}, _bindingMisses{0}, _setCreates{0}, _previousSetReuses{0}, _setReuses{0};
+#endif
 };
 
 std::optional<UploadAllocation> AllocateDynamicUniform(DynamicBufferArena& arena, std::span<const byte> bytes);

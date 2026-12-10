@@ -9,6 +9,7 @@
 #include <variant>
 
 #include <radray/hash.h>
+#include <radray/profiler.h>
 #ifdef RADRAY_ENABLE_D3D12
 #include <radray/gpu_impl/backend/d3d12_impl.h>
 #endif
@@ -56,6 +57,11 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializ
         auto set = _device.CreateShaderParameterSet({group.Layout.get()});
         if (!set) return nullptr;
         group.Sets.push_back({set.Release(), {}, {}});
+        RADRAY_PROFILE_COUNTER_INC(_setCreates);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Creates", static_cast<int64_t>(_setCreates));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_setReuses);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Reuses", static_cast<int64_t>(_setReuses));
     }
     auto& slot = group.Sets[group.Used++];
     if (slot.Previous) {
@@ -112,6 +118,8 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
             const auto& entry = group.Entries[entryIdx];
             if (entry.Hash == hash && entry.Count == activeBindings.size() &&
                 (entry.Count == 0 || std::equal(activeBindings.begin(), activeBindings.end(), group.KeyBindings.data() + entry.Offset))) {
+                RADRAY_PROFILE_COUNTER_INC(_bindingHits);
+                RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingHits", static_cast<int64_t>(_bindingHits));
                 return entry.Set;
             }
         }
@@ -129,6 +137,8 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
                 !std::equal(activeBindings.begin(), activeBindings.end(), previous.Identities.begin(), [](const auto& b, uint64_t id) { return Identity(b) == id; })) continue;
             previous.Previous.reset();
             set = previous.Set.get();
+            RADRAY_PROFILE_COUNTER_INC(_previousSetReuses);
+            RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.PreviousSetReuses", static_cast<int64_t>(_previousSetReuses));
             auto& next = group.Sets[group.Used++];
             if (&previous != &next) {
                 if (next.Previous) group.PreviousEntries[*next.Previous].Index = entry.Index;
@@ -138,6 +148,8 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
         }
     }
     if (!set) {
+        RADRAY_PROFILE_COUNTER_INC(_bindingMisses);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingMisses", static_cast<int64_t>(_bindingMisses));
         set = AcquireUninitialized(group);
         if (!set) return nullptr;
         const bool written = std::all_of(activeBindings.begin(), activeBindings.end(), [&](const auto& b) { return set->Set(b.BindingId, b.ArrayElement, b.Value); });
@@ -181,8 +193,14 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
 
 void TransientParameterSetPool::BeginFrame() noexcept {
     _scratch.clear();
+#ifdef RADRAY_ENABLE_PROFILER
+    size_t sets = 0, groups = 0;
+#endif
     for (auto it = _groups.begin(); it != _groups.end();) {
         auto& group = it->second;
+#ifdef RADRAY_ENABLE_PROFILER
+        ++groups;
+#endif
         if (_retain) {
             for (auto& slot : group.Sets) {
                 if (slot.Previous) slot.Set->ResetBindingsForReuse();
@@ -204,9 +222,21 @@ void TransientParameterSetPool::BeginFrame() noexcept {
         group.Used = 0;
         const auto peak = *std::max_element(group.Peaks.begin(), group.Peaks.end());
         group.Sets.resize(peak);
+#ifdef RADRAY_ENABLE_PROFILER
+        sets += group.Sets.size();
+#endif
         if (!peak) it = _groups.erase(it);
         else ++it;
     }
+#ifdef RADRAY_ENABLE_PROFILER
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Groups", static_cast<int64_t>(groups));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Sets", static_cast<int64_t>(sets));
+#endif
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingHits", static_cast<int64_t>(_bindingHits));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingMisses", static_cast<int64_t>(_bindingMisses));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Creates", static_cast<int64_t>(_setCreates));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Reuses", static_cast<int64_t>(_setReuses));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.PreviousSetReuses", static_cast<int64_t>(_previousSetReuses));
     ++_windowIndex;
 }
 

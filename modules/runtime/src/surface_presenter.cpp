@@ -364,6 +364,9 @@ struct VulkanChainState {
     uint64_t LastId{};
     bool UsePresentWait{};
     bool HadQueuedPresent{};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t FenceReuses{}, FenceCreates{}, FenceEvictions{};
+#endif
 
     Code Update(const gpu::SwapChainDescriptor& requested, bool usePresentWait, bool deferExtent) noexcept;
     VkResult AcquirePresentFence(VkFence& fence) noexcept;
@@ -411,7 +414,11 @@ VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
         if (vr == VK_SUCCESS) {
             FreeFences.pop_back();
             fence = candidate;
+            RADRAY_PROFILE_COUNTER_INC(FenceReuses);
+            RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Reuses", static_cast<int64_t>(FenceReuses));
         }
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", static_cast<int64_t>(FreeFences.size()));
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", static_cast<int64_t>(PendingFences.Size()));
         return vr;
     }
     while (!PendingFences.Empty()) {
@@ -427,17 +434,32 @@ VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
                 return reset;
             }
             fence = candidate;
+            RADRAY_PROFILE_COUNTER_INC(FenceReuses);
+            RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Reuses", static_cast<int64_t>(FenceReuses));
             // 稳态下在途围栏数未超过缓存上限时，单次探测即可返回，避免多余驱动查询。
-            if (PendingFences.Size() < kMaxCachedPresentFences) return VK_SUCCESS;
+            if (PendingFences.Size() < kMaxCachedPresentFences) {
+                RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", static_cast<int64_t>(FreeFences.size()));
+                RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", static_cast<int64_t>(PendingFences.Size()));
+                return VK_SUCCESS;
+            }
         } else if (FreeFences.size() < kMaxCachedPresentFences) {
             FreeFences.push_back(candidate);
         } else {
             device.DestroyNative(candidate, device.Ftb.vkDestroyFence);
+            RADRAY_PROFILE_COUNTER_INC(FenceEvictions);
+            RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Evictions", static_cast<int64_t>(FenceEvictions));
         }
     }
     if (fence != VK_NULL_HANDLE) return VK_SUCCESS;
     const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-    return device.Ftb.vkCreateFence(device.Device, &info, device.GetAllocationCallbacks(), &fence);
+    const auto created = device.Ftb.vkCreateFence(device.Device, &info, device.GetAllocationCallbacks(), &fence);
+    if (created == VK_SUCCESS) {
+        RADRAY_PROFILE_COUNTER_INC(FenceCreates);
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Creates", static_cast<int64_t>(FenceCreates));
+    }
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", static_cast<int64_t>(FreeFences.size()));
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", static_cast<int64_t>(PendingFences.Size()));
+    return created;
 }
 
 bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
@@ -513,6 +535,8 @@ void VulkanChainState::Drain() noexcept {
     PendingFences.Clear();
     for (auto fence : FreeFences) device.DestroyNative(fence, device.Ftb.vkDestroyFence);
     FreeFences.clear();
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", 0);
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", 0);
     HadQueuedPresent = false;
 }
 
@@ -805,6 +829,9 @@ public:
     vector<uint64_t> AcquireValues;
     size_t AcquireIndex{};
     uint32_t ImageIndex{};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t BackBufferViewHits{}, BackBufferViewMisses{}, BackBufferViewCreates{}, AcquireSemaphoreCreates{};
+#endif
 
     Code SelectAcquireSemaphore(const std::optional<Clock::time_point>& deadline) noexcept;
     void CollectRetired() noexcept;
@@ -856,6 +883,7 @@ public:
         CollectRetired();
         DefaultViews.clear();
         Views.clear();
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Entries", 0);
     }
 
     Code Configure(const SurfaceFrameRequest& request, bool force) noexcept {
@@ -951,21 +979,31 @@ public:
         if (self.ImageIndex < self.DefaultViews.size()) {
             const auto& fast = self.DefaultViews[self.ImageIndex];
             if (fast.View && fast.Target == desc.Target && fast.Desc.Range == desc.Range &&
-                fast.Desc.Dim == desc.Dim && fast.Desc.Format == desc.Format && fast.Desc.Usage == desc.Usage)
+                fast.Desc.Dim == desc.Dim && fast.Desc.Format == desc.Format && fast.Desc.Usage == desc.Usage) {
+                RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewHits);
+                RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Hits", static_cast<int64_t>(self.BackBufferViewHits));
                 return fast.View;
+            }
         }
         for (const auto& owner : self.Views) {
             const auto d = owner->GetDesc();
             if (d.Target == desc.Target && d.Range == desc.Range && d.Dim == desc.Dim && d.Format == desc.Format && d.Usage == desc.Usage) {
                 if (self.ImageIndex < self.DefaultViews.size() && !self.DefaultViews[self.ImageIndex].View)
                     self.DefaultViews[self.ImageIndex] = {desc.Target, owner.get(), desc};
+                RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewHits);
+                RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Hits", static_cast<int64_t>(self.BackBufferViewHits));
                 return owner.get();
             }
         }
         auto view = self.Device.GetDevice().CreateTextureView(desc);
+        RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewMisses);
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Misses", static_cast<int64_t>(self.BackBufferViewMisses));
         if (!view) return nullptr;
         self.Views.push_back(view.Release());
         auto* raw = self.Views.back().get();
+        RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewCreates);
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Creates", static_cast<int64_t>(self.BackBufferViewCreates));
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Entries", static_cast<int64_t>(self.Views.size()));
         if (self.ImageIndex < self.DefaultViews.size() && !self.DefaultViews[self.ImageIndex].View)
             self.DefaultViews[self.ImageIndex] = {desc.Target, raw, desc};
         return raw;
@@ -1079,6 +1117,9 @@ bool SurfacePresenter::State::AllocateSemaphores(vector<unique_ptr<gpu::VulkanBi
         semaphores.push_back(semaphore.Release());
     }
     result = std::move(semaphores);
+    RADRAY_PROFILE_COUNTER_ADD(AcquireSemaphoreCreates, count);
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.AcquireSemaphores.Creates", static_cast<int64_t>(AcquireSemaphoreCreates));
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.AcquireSemaphores.Count", static_cast<int64_t>(result.size()));
     return true;
 }
 
@@ -1135,11 +1176,13 @@ Code SurfacePresenter::State::Replace(gpu::SwapChainDescriptor desc, [[maybe_unu
 #ifdef RADRAY_ENABLE_VULKAN
     if (Vulkan && completion) {
         auto* vk = dynamic_cast<gpu::vulkan::SwapChainVulkan*>(native.Get());
+        if (!AcquireSemaphores.empty()) RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.AcquireSemaphores.Reuses", static_cast<int64_t>(AcquireSemaphores.size()));
         if (vk && (!AcquireSemaphores.empty() || AllocateSemaphores(AcquireSemaphores, static_cast<uint32_t>(AcquireValues.size())))) {
             auto& state = Active.Native.emplace<VulkanChainState>(vk);
             state.UsePresentWait = usePresentWait;
             if (state.CreateReleaseSemaphores(Device.GetDevice())) {
                 const auto count = Active.Chain->GetBackBufferCount();
+                RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.ReleaseSemaphores.Count", static_cast<int64_t>(state.ReleaseSemaphores.size()));
                 std::lock_guard lock(Pacing->Mutex);
                 Pacing->Chain = vk;
                 PresentedImages.assign(count, 0);

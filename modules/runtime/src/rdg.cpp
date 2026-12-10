@@ -1183,6 +1183,10 @@ public:
     vector<TextureEntry> Textures;
     vector<BufferEntry> Buffers;
     vector<ViewEntry> Views;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t TextureHits{}, TextureMisses{}, TextureCreates{}, BufferHits{}, BufferMisses{}, BufferCreates{};
+    uint64_t ViewHits{}, ViewMisses{}, ViewCreates{}, Evictions{};
+#endif
 };
 
 RDGTransientResourcePool::RDGTransientResourcePool(gpu::Device& device) noexcept : _impl(make_unique<Impl>(device)) {}
@@ -1191,9 +1195,16 @@ RDGTransientResourcePool::~RDGTransientResourcePool() noexcept = default;
 void RDGTransientResourcePool::BeginFrame(uint64_t frameId, uint64_t oldestInFlight) noexcept {
     _impl->FrameId = frameId;
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.BeginFrame");
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", static_cast<int64_t>(_impl->Textures.size()));
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", static_cast<int64_t>(_impl->Buffers.size()));
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Views", static_cast<int64_t>(_impl->Views.size()));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureHits", static_cast<int64_t>(_impl->TextureHits));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureMisses", static_cast<int64_t>(_impl->TextureMisses));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureCreates", static_cast<int64_t>(_impl->TextureCreates));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferHits", static_cast<int64_t>(_impl->BufferHits));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferMisses", static_cast<int64_t>(_impl->BufferMisses));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferCreates", static_cast<int64_t>(_impl->BufferCreates));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewHits", static_cast<int64_t>(_impl->ViewHits));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewMisses", static_cast<int64_t>(_impl->ViewMisses));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewCreates", static_cast<int64_t>(_impl->ViewCreates));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Evictions", static_cast<int64_t>(_impl->Evictions));
     for (size_t i = 0; i < _impl->Textures.size();) {
         auto& entry = _impl->Textures[i];
         if (entry.Used) {
@@ -1202,10 +1213,15 @@ void RDGTransientResourcePool::BeginFrame(uint64_t frameId, uint64_t oldestInFli
             ++i;
         } else if (++entry.UnusedFrames >= 8 && entry.LastSubmittedFrameId < oldestInFlight) {
             gpu::Texture* target = entry.Resource.get();
+#ifdef RADRAY_ENABLE_PROFILER
+            const auto viewCount = _impl->Views.size();
+#endif
             std::erase_if(_impl->Views, [target](const Impl::ViewEntry& view) {
                 return view.Desc.Target == target;
             });
+            RADRAY_PROFILE_COUNTER_ADD(_impl->Evictions, viewCount - _impl->Views.size());
             _impl->Textures.erase(_impl->Textures.begin() + static_cast<ptrdiff_t>(i));
+            RADRAY_PROFILE_COUNTER_INC(_impl->Evictions);
         } else {
             ++i;
         }
@@ -1218,10 +1234,15 @@ void RDGTransientResourcePool::BeginFrame(uint64_t frameId, uint64_t oldestInFli
             ++i;
         } else if (++entry.UnusedFrames >= 8 && entry.LastSubmittedFrameId < oldestInFlight) {
             _impl->Buffers.erase(_impl->Buffers.begin() + static_cast<ptrdiff_t>(i));
+            RADRAY_PROFILE_COUNTER_INC(_impl->Evictions);
         } else {
             ++i;
         }
     }
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", static_cast<int64_t>(_impl->Textures.size()));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", static_cast<int64_t>(_impl->Buffers.size()));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Views", static_cast<int64_t>(_impl->Views.size()));
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Evictions", static_cast<int64_t>(_impl->Evictions));
 }
 
 void RDGTransientResourcePool::Clear() noexcept {
@@ -1229,22 +1250,31 @@ void RDGTransientResourcePool::Clear() noexcept {
     _impl->Views.clear();
     _impl->Textures.clear();
     _impl->Buffers.clear();
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", 0);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", 0);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Views", 0);
 }
 
 RDGTransientTextureAllocation RDGTransientResourcePool::AcquireTexture(const gpu::TextureDescriptor& desc) {
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.AcquireTexture");
     for (auto& entry : _impl->Textures) {
         if (!entry.Used && SameDescriptor(entry.Desc, desc)) {
+            RADRAY_PROFILE_COUNTER_INC(_impl->TextureHits);
+            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureHits", static_cast<int64_t>(_impl->TextureHits));
             entry.Used = true;
             entry.UnusedFrames = 0;
             return {entry.Resource.get(), entry.State};
         }
     }
+    RADRAY_PROFILE_COUNTER_INC(_impl->TextureMisses);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureMisses", static_cast<int64_t>(_impl->TextureMisses));
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.CreateTexture");
         auto resource = _impl->Device.CreateTexture(desc);
         if (!resource) return {};
         auto& entry = _impl->Textures.emplace_back(Impl::TextureEntry{desc, resource.Release()});
+        RADRAY_PROFILE_COUNTER_INC(_impl->TextureCreates);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureCreates", static_cast<int64_t>(_impl->TextureCreates));
         return {entry.Resource.get(), entry.State};
     }
 }
@@ -1272,10 +1302,14 @@ RDGTransientBufferAllocation RDGTransientResourcePool::AcquireBuffer(const gpu::
         }
     }
     if (best) {
+        RADRAY_PROFILE_COUNTER_INC(_impl->BufferHits);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferHits", static_cast<int64_t>(_impl->BufferHits));
         best->Used = true;
         best->UnusedFrames = 0;
         return {best->Resource.get(), best->State};
     }
+    RADRAY_PROFILE_COUNTER_INC(_impl->BufferMisses);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferMisses", static_cast<int64_t>(_impl->BufferMisses));
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.CreateBuffer");
         auto actualDesc = desc;
@@ -1288,6 +1322,8 @@ RDGTransientBufferAllocation RDGTransientResourcePool::AcquireBuffer(const gpu::
         if (!resource) return {};
         const auto state = gpu::BufferState::Undefined;
         auto& entry = _impl->Buffers.emplace_back(Impl::BufferEntry{actualDesc, resource.Release(), state});
+        RADRAY_PROFILE_COUNTER_INC(_impl->BufferCreates);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.BufferCreates", static_cast<int64_t>(_impl->BufferCreates));
         return {entry.Resource.get(), entry.State};
     }
 }
@@ -1317,12 +1353,20 @@ void RDGTransientResourcePool::CommitBufferState(gpu::Buffer* buffer, gpu::Buffe
 Nullable<gpu::TextureView*> RDGTransientResourcePool::AcquireTextureView(const gpu::TextureViewDescriptor& desc) {
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.AcquireView");
     for (auto& entry : _impl->Views) {
-        if (SameDescriptor(entry.Desc, desc)) return entry.View.get();
+        if (SameDescriptor(entry.Desc, desc)) {
+            RADRAY_PROFILE_COUNTER_INC(_impl->ViewHits);
+            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewHits", static_cast<int64_t>(_impl->ViewHits));
+            return entry.View.get();
+        }
     }
+    RADRAY_PROFILE_COUNTER_INC(_impl->ViewMisses);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewMisses", static_cast<int64_t>(_impl->ViewMisses));
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.CreateView");
         auto view = _impl->Device.CreateTextureView(desc);
         if (!view) return nullptr;
+        RADRAY_PROFILE_COUNTER_INC(_impl->ViewCreates);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewCreates", static_cast<int64_t>(_impl->ViewCreates));
         return _impl->Views.emplace_back(Impl::ViewEntry{desc, view.Release()}).View.get();
     }
 }

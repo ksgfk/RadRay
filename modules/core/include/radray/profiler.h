@@ -51,6 +51,9 @@ private:
         radray_profile_dyn_name_.size(), TRACY_CALLSTACK, true))
 #define RADRAY_PROFILE_FRAME() FrameMark
 #define RADRAY_PROFILE_PLOT(name, value) TracyPlot(name, value)
+#define RADRAY_PROFILE_COUNTER_INC(value) (++(value))
+#define RADRAY_PROFILE_COUNTER_DEC(value) (--(value))
+#define RADRAY_PROFILE_COUNTER_ADD(value, amount) ((value) += (amount))
 #define RADRAY_PROFILE_THREAD(name) tracy::SetThreadName(name)
 #define RADRAY_PROFILE_MESSAGE(text)                                          \
     do {                                                                      \
@@ -65,6 +68,9 @@ private:
 #define RADRAY_PROFILE_SCOPE_DYN(name) ((void)0)
 #define RADRAY_PROFILE_FRAME()
 #define RADRAY_PROFILE_PLOT(name, value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_INC(value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_DEC(value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_ADD(value, amount) ((void)0)
 #define RADRAY_PROFILE_THREAD(name) ((void)0)
 #define RADRAY_PROFILE_MESSAGE(text) ((void)0)
 
