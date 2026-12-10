@@ -1250,9 +1250,9 @@ void RDGTransientResourcePool::Clear() noexcept {
     _impl->Views.clear();
     _impl->Textures.clear();
     _impl->Buffers.clear();
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", 0);
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", 0);
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Views", 0);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Textures", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Buffers", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.Views", int64_t{0});
 }
 
 RDGTransientTextureAllocation RDGTransientResourcePool::AcquireTexture(const gpu::TextureDescriptor& desc) {

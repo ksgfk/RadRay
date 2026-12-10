@@ -11,6 +11,7 @@
 #include <radray/enum_flags.h>
 #include <radray/logger.h>
 #include <radray/profiler.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/platform.h>
 #include <radray/scope_guard.h>
@@ -203,7 +204,7 @@ std::optional<gpu::DisplayDescriptor> QuerySurfaceDisplay(const gpu::NativeSurfa
                 .MinLuminance = info.MinLuminance,
                 .MaxLuminance = info.MaxLuminance,
                 .MaxFullFrameLuminance = info.MaxFullFrameLuminance,
-                .SdrWhiteLevelNits = GetSdrWhiteLevel(info.DeviceName).value_or(80.0f),
+                .SdrWhiteLevelNits = GetSdrWhiteLevel(info.DeviceName).value_or(0.0f),
                 .HdrSupported = info.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
             };
         }
@@ -535,8 +536,8 @@ void VulkanChainState::Drain() noexcept {
     PendingFences.Clear();
     for (auto fence : FreeFences) device.DestroyNative(fence, device.Ftb.vkDestroyFence);
     FreeFences.clear();
-    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", 0);
-    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", 0);
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Free", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.VulkanFences.Pending", int64_t{0});
     HadQueuedPresent = false;
 }
 
@@ -551,7 +552,8 @@ struct Generation {
 #ifdef RADRAY_ENABLE_VULKAN
         VulkanChainState,
 #endif
-        std::monostate> Native{std::monostate{}};
+        std::monostate>
+        Native{std::monostate{}};
 
     std::pair<uint32_t, uint32_t> GetExtent() const noexcept {
 #ifdef RADRAY_ENABLE_D3D12
@@ -809,6 +811,7 @@ public:
     vector<unique_ptr<gpu::TextureView>> Views;
     vector<DefaultBackBufferView> DefaultViews;
     SurfaceFrameRequest Applied{};
+    std::optional<gpu::HdrMetadataDescriptor> DisplayMetadata;
     Nullable<gpu::LowLatencyExtension*> LowLatency{nullptr};
     std::optional<SurfaceFrameRequest> UnsupportedReflex;
     SurfaceLatencyPacing RequestedPolicy{};
@@ -883,7 +886,7 @@ public:
         CollectRetired();
         DefaultViews.clear();
         Views.clear();
-        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Entries", 0);
+        RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Entries", int64_t{0});
     }
 
     Code Configure(const SurfaceFrameRequest& request, bool force) noexcept {
@@ -1360,11 +1363,17 @@ SurfacePacingStatus SurfacePresenter::WaitForPacing(const SurfaceFrameRequest& r
     return PacingStatus(status);
 }
 
-SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& request) noexcept {
+SurfaceAcquireResult SurfacePresenter::AcquireFrame(const SurfaceFrameRequest& requested) noexcept {
     if (!_state) return {};
     auto& state = *_state;
     if (state.Device.GetDevice().IsDeviceLost()) return {.Status = SurfaceAcquireStatus::DeviceLost};
-    if (state.Token || !request.Width || !request.Height) return {};
+    if (state.Token || !requested.Width || !requested.Height) return {};
+    auto request = requested;
+    if (request.ForceRecreate || state.SurfaceLost) state.DisplayMetadata.reset();
+    if (request.Format == gpu::SwapChainFormat::BT2020_G2084_10BIT && !request.HdrMetadata) {
+        if (!state.DisplayMetadata) state.DisplayMetadata = GetDisplayDesc().value_or(gpu::DisplayDescriptor{}).MakeHdr10Metadata(0, 0);
+        request.HdrMetadata = state.DisplayMetadata;
+    }
     if (!ValidateRequest(request, state.Vulkan)) return {.Status = SurfaceAcquireStatus::Unsupported};
     std::optional<Clock::time_point> deadline;
     const auto ensureDeadline = [&]() noexcept -> const std::optional<Clock::time_point>& {
@@ -1453,11 +1462,30 @@ void SurfacePresenter::NotifyHidden() noexcept {
     _state->FrameSuboptimal = false;
 }
 
-std::optional<gpu::DisplayDescriptor> SurfacePresenter::GetDisplayDesc() const noexcept {
+std::optional<gpu::DisplayDescriptor> SurfacePresenter::GetDisplayDesc(float whiteLevelHintNits, float peakHintNits) const noexcept {
+    if (!_state) return std::nullopt;
+    std::optional<gpu::DisplayDescriptor> result;
 #ifdef RADRAY_PLATFORM_WINDOWS
-    if (_state) return QuerySurfaceDisplay(_state->Surface);
+    result = QuerySurfaceDisplay(_state->Surface);
+#elif defined(RADRAY_ENABLE_VULKAN)
+    if (_state->Vulkan) {
+        const auto queue = gpu::detail::UnwrapValidationObject(&_state->Device.GetQueue());
+        auto* vk = dynamic_cast<gpu::vulkan::QueueVulkan*>(queue.Get());
+        const auto* active = std::get_if<detail::surface_presenter::VulkanChainState>(&_state->Active.Native);
+        if (vk) {
+            const auto hdr = gpu::vulkan::SwapChainVulkan::QueryHdrSupport(*vk->Device, _state->Surface,
+                                                                           active && !_state->SurfaceLost ? active->Native : nullptr);
+            if (hdr) result = gpu::DisplayDescriptor{.HdrSupported = *hdr};
+        }
+    }
 #endif
-    return std::nullopt;
+    if (result) {
+        result->Sanitize();
+        if (!result->SdrWhiteLevelNits) result->SdrWhiteLevelNits = whiteLevelHintNits;
+        if (!result->MaxLuminance) result->MaxLuminance = peakHintNits;
+        result->Sanitize();
+    }
+    return result;
 }
 
 void SurfacePresenter::Shutdown() noexcept {

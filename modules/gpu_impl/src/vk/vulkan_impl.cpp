@@ -601,9 +601,9 @@ void DescriptorSetAllocatorVulkan::Clear() noexcept {
         _device->DestroyNative(page->Pool, _device->Ftb.vkDestroyDescriptorPool);
     }
     _pages.clear();
-    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Pages", 0);
-    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", 0);
-    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Capacity", 0);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Pages", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Live", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.DescriptorSets.Capacity", int64_t{0});
     _device = nullptr;
 }
 
@@ -2355,7 +2355,7 @@ void DeviceVulkan::DestroyImpl() noexcept {
     RenderPassCache.reset();
     DescriptorSetAllocator.Clear();
     SamplerCache.clear();
-    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Entries", 0);
+    RADRAY_PROFILE_PLOT("RadRay.Vulkan.SamplerCache.Entries", int64_t{0});
     Vma.reset();
     for (auto&& i : Queues) {
         i.clear();

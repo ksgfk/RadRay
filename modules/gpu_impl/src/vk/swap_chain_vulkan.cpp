@@ -6,6 +6,8 @@
 #include <typeinfo>
 #include <utility>
 #include <radray/scope_guard.h>
+#include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <volk.h>
 #include "../swap_chain.h"
 #include "vulkan_wsi.h"
 
@@ -230,6 +232,20 @@ SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainD
 SwapChainVulkan::SwapChainVulkan(DeviceVulkan* device, shared_ptr<SurfaceVulkan> surface, const SwapChainDescriptor& desc) noexcept
     : Device(device), Desc(desc), _surface(std::move(surface)) {
     if (!Desc.Vulkan) Desc.Vulkan.emplace();
+}
+
+std::optional<bool> SwapChainVulkan::QueryHdrSupport(DeviceVulkan& device, const NativeSurfaceHandle& handle,
+                                                     Nullable<const SwapChainVulkan*> active) noexcept {
+    shared_ptr<SurfaceVulkan> probe;
+    if (active)
+        probe = active->_surface;
+    else if (MakeSurface(device, handle, probe) != VK_SUCCESS)
+        return std::nullopt;
+    vector<VkSurfaceFormatKHR> formats;
+    if (EnumerateVectorFromVkFunc(formats, vkGetPhysicalDeviceSurfaceFormatsKHR, device.PhysicalDevice, probe->Surface) != VK_SUCCESS)
+        return std::nullopt;
+    return SelectSwapChainFormat(SwapChainFormat::BT709_G10_16BIT, formats).has_value() ||
+           SelectSwapChainFormat(SwapChainFormat::BT2020_G2084_10BIT, formats).has_value();
 }
 
 VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConfigVulkan& config, VkPresentModeKHR& presentMode, SwapChainImageCountRangeVulkan& counts,

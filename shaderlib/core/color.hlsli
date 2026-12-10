@@ -32,6 +32,15 @@ float3 srgb_to_linear(float3 c) {
         c.z <= 0.04045f ? lo.z : hi.z);
 }
 
+/// scRGB 广色域允许负分量，关于原点奇对称延拓 IEC 曲线。
+float3 extended_linear_to_srgb(float3 c) {
+    return sign(c) * linear_to_srgb(abs(c));
+}
+
+float3 extended_srgb_to_linear(float3 c) {
+    return sign(c) * srgb_to_linear(abs(c));
+}
+
 /// Reinhard tone map (逐通道)。会让饱和高光偏色, 只作为默认占位。
 float3 tonemap_reinhard(float3 c) {
     return c / (c + 1.0f);

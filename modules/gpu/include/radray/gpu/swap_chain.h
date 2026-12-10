@@ -98,6 +98,8 @@ struct ChromaticityCoord {
     friend bool operator==(const ChromaticityCoord&, const ChromaticityCoord&) noexcept = default;
 };
 
+struct HdrMetadataDescriptor;
+
 struct DisplayDescriptor {
     ChromaticityCoord RedPrimary{};
     ChromaticityCoord GreenPrimary{};
@@ -106,8 +108,12 @@ struct DisplayDescriptor {
     float MinLuminance{0.0f};
     float MaxLuminance{0.0f};
     float MaxFullFrameLuminance{0.0f};
-    float SdrWhiteLevelNits{80.0f};
+    float SdrWhiteLevelNits{0.0f};
     bool HdrSupported{false};
+
+    // 缺失的亮度保留为零。无效原色整组回退至 Rec.2020 / D65。
+    void Sanitize() noexcept;
+    HdrMetadataDescriptor MakeHdr10Metadata(float paperWhiteNits, float peakNits) const noexcept;
 };
 
 struct HdrMetadataDescriptor {

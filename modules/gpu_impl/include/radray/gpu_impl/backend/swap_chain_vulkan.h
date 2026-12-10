@@ -81,6 +81,8 @@ public:
     SwapChainAcquireResult Acquire(const SwapChainAcquireDescriptor& desc) noexcept override;
     SwapChainPresentResult Present(const SwapChainPresentDescriptor& desc) noexcept override;
     VkResult Initialize() noexcept;
+    static std::optional<bool> QueryHdrSupport(DeviceVulkan& device, const NativeSurfaceHandle& handle,
+                                               Nullable<const SwapChainVulkan*> active) noexcept;
 
     VkResult Resolve(const SwapChainDescriptor& desc, SwapChainConfigVulkan& config, VkPresentModeKHR& mode, SwapChainImageCountRangeVulkan& counts,
                      Nullable<vector<VkPresentModeKHR>*> compatible) const noexcept;

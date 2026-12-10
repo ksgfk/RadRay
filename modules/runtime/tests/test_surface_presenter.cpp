@@ -1164,7 +1164,7 @@ TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames)
     auto a = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, first.Handle}).Unwrap();
     auto b = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, second.Handle}).Unwrap();
     if (!gpu::test::IsInactiveTestDesktop()) {
-        const auto display = a->GetDisplayDesc();
+        const auto display = a->GetDisplayDesc(203.0f);
         ASSERT_TRUE(display);
         EXPECT_GT(display->SdrWhiteLevelNits, 0.0f);
     }

@@ -87,6 +87,7 @@ struct SurfaceFrameRequest {
     uint64_t WaitTimeoutMs{100};
     bool Vsync{true};
     bool AllowTearing{};
+    // 显示器迁移或系统色彩空间变更时，重新验证相同尺寸与格式的交换链。
     bool ForceRecreate{};
     SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
     uint32_t MinimumIntervalUs{};
@@ -139,7 +140,7 @@ public:
     SurfacePresentStatus Present(SurfaceFrame&& frame) noexcept;
     void AbortFrame(SurfaceFrame&& frame) noexcept;
     void NotifyHidden() noexcept;
-    std::optional<gpu::DisplayDescriptor> GetDisplayDesc() const noexcept;
+    std::optional<gpu::DisplayDescriptor> GetDisplayDesc(float whiteLevelHintNits = 0, float peakHintNits = 0) const noexcept;
     void Shutdown() noexcept;
 
 private:

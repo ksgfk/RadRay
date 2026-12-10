@@ -67,7 +67,7 @@ void SamplerCache::Clear() noexcept {
         }
     }
     _cache.clear();
-    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Entries", 0);
+    RADRAY_PROFILE_PLOT("RadRay.D3D12.SamplerCache.Entries", int64_t{0});
     _device = nullptr;
 }
 

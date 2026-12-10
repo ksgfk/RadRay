@@ -38,6 +38,26 @@ TEST(GpuContract, SwapChainContractDefaults) {
     EXPECT_EQ(format_as(desc.Format), "BT709_G22_8BIT");
     EXPECT_EQ(GetBindingRegisterClass(BindingKind::Sampler), BindingRegisterClass::Sampler);
 }
+TEST(GpuContract, InvalidDisplayMeasurementsAllowHostFallback) {
+    DisplayDescriptor desc{.MinLuminance = -1, .MaxLuminance = 200, .MaxFullFrameLuminance = 900, .SdrWhiteLevelNits = 203};
+    desc.Sanitize();
+    EXPECT_EQ(desc.MaxLuminance, 0);
+    EXPECT_EQ(desc.MinLuminance, 0);
+    EXPECT_EQ(desc.MaxFullFrameLuminance, 0);
+    EXPECT_EQ(desc.WhitePoint.X, 0.3127f);
+    EXPECT_EQ(desc.SdrWhiteLevelNits, 203);
+    desc.MaxLuminance = 1000;
+    desc.Sanitize();
+    EXPECT_EQ(desc.MaxLuminance, 1000);
+    auto metadata = desc.MakeHdr10Metadata(0, 0);
+    EXPECT_TRUE(metadata.IsValid());
+    EXPECT_EQ(metadata.MaxContentLightLevel, 1000);
+    EXPECT_EQ(metadata.MaxFrameAverageLightLevel, 203);
+    metadata = desc.MakeHdr10Metadata(450, 400);
+    EXPECT_EQ(metadata.MaxContentLightLevel, 400);
+    EXPECT_EQ(metadata.MaxFrameAverageLightLevel, 400);
+}
+
 TEST(GpuContract, Hdr10MetadataRejectsInvalidChromaticityAndLuminance) {
     HdrMetadataDescriptor metadata{};
     EXPECT_TRUE(metadata.IsValid());

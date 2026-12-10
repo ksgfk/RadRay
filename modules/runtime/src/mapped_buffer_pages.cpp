@@ -33,9 +33,9 @@ void MappedBufferPages::BeginFrame() noexcept {
 
 void MappedBufferPages::Clear() noexcept {
     _pages.clear();
-    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Pages", 0);
-    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.CapacityBytes", 0);
-    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", 0);
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.Pages", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.CapacityBytes", int64_t{0});
+    RADRAY_PROFILE_PLOT("RadRay.MappedBufferPages.UsedBytes", int64_t{0});
 }
 
 std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryType memory, uint64_t size, uint64_t alignment,
