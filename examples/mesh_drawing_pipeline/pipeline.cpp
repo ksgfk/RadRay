@@ -305,18 +305,18 @@ void MeshDrawingFramePipeline::ExtractFrameData(FrameSlot& slot) noexcept {
 void MeshDrawingFramePipeline::SetupGraph(RDGBuilder& graph, FrameSlot& slot) noexcept {
     const auto slotIndex = slot.GetIndex();
     auto& resources = *_frames[slotIndex];
-    const auto vb = graph.ImportBuffer(_gpu.VertexBuffer.Get(), _geometrySubmitted ? gpu::BufferState::Vertex : gpu::BufferState::Undefined,
-                                       gpu::BufferState::Vertex);
-    const auto ib = graph.ImportBuffer(_gpu.IndexBuffer.Get(), _geometrySubmitted ? gpu::BufferState::Index : gpu::BufferState::Undefined,
-                                       gpu::BufferState::Index);
+    const auto vb = graph.ImportBuffer(_gpu.VertexBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Vertex() : gpu::BufferSyncState::Undefined(),
+                                       gpu::BufferSyncState::Vertex());
+    const auto ib = graph.ImportBuffer(_gpu.IndexBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Index() : gpu::BufferSyncState::Undefined(),
+                                       gpu::BufferSyncState::Index());
     if (!_geometrySubmitted) {
         graph.UploadBuffer(vb, 0, RDGUploadSource::BorrowedBytes(_gpu.PendingVertexBytes));
         graph.UploadBuffer(ib, 0, RDGUploadSource::BorrowedBytes(_gpu.PendingIndexBytes));
         graph.MarkOutput(vb);
         graph.MarkOutput(ib);
     }
-    const auto instances = graph.ImportBuffer(_gpu.InstanceBuffer.Get(), _geometrySubmitted ? gpu::BufferState::Vertex : gpu::BufferState::Undefined,
-                                              gpu::BufferState::Vertex);
+    const auto instances = graph.ImportBuffer(_gpu.InstanceBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Vertex() : gpu::BufferSyncState::Undefined(),
+                                              gpu::BufferSyncState::Vertex());
     graph.UploadBuffer(instances, 0, RDGUploadSource::Generated(_candidates.size() * sizeof(InstanceData), InstanceGenerator{_input.Get(), _candidates, {}}, &WriteInstances, &PrepareInstances));
     array<RDGBufferHandle, 2> constants;
     for (size_t i = 0; i < constants.size(); ++i) {
@@ -325,13 +325,13 @@ void MeshDrawingFramePipeline::SetupGraph(RDGBuilder& graph, FrameSlot& slot) no
     }
     const auto depth = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2D, .Width = resources.Width, .Height = resources.Height, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::D32_FLOAT_S8_UINT, .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::TextureUse::DepthStencilWrite});
     const auto color = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2D, .Width = resources.Width, .Height = resources.Height, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::RGBA8_UNORM, .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::TextureUse::RenderTarget | gpu::TextureUse::CopySource});
-    const auto readback = graph.ImportBuffer(resources.Readback.Get(), resources.CompletionValue == 0 ? gpu::BufferState::Undefined : gpu::BufferState::HostRead,
-                                             gpu::BufferState::HostRead);
+    const auto readback = graph.ImportBuffer(resources.Readback.Get(), resources.CompletionValue == 0 ? gpu::BufferSyncState::Undefined() : gpu::BufferSyncState::HostRead(),
+                                             gpu::BufferSyncState::HostRead());
     const array<std::string_view, 4> names{"Tutorial Depth", "Tutorial Color", "Tutorial Outline", "Tutorial Transparent"};
     for (uint32_t index = 0; index < names.size(); ++index) {
         auto pass = graph.AddRasterPass(names[index], PassData{&resources, _view, {index}, instances, constants[index == 2 ? 1 : 0]}, &RecordPass, &PreparePass);
         const auto load = index == 0 ? gpu::LoadAction::Clear : gpu::LoadAction::Load;
-        pass.UseMeshPass({index}).ReadBuffer(vb, gpu::BufferState::Vertex).ReadBuffer(ib, gpu::BufferState::Index).ReadBuffer(instances, gpu::BufferState::Vertex).ReadBuffer(constants[index == 2 ? 1 : 0], gpu::BufferState::CBuffer).SetDepthStencil(depth, gpu::TextureState::DepthWrite, load, gpu::StoreAction::Store, load, gpu::StoreAction::Store, {1.0f, 0});
+        pass.UseMeshPass({index}).ReadBuffer(vb, gpu::BufferSyncState::Vertex()).ReadBuffer(ib, gpu::BufferSyncState::Index()).ReadBuffer(instances, gpu::BufferSyncState::Vertex()).ReadBuffer(constants[index == 2 ? 1 : 0], gpu::BufferSyncState::CBuffer()).SetDepthStencil(depth, gpu::TextureSyncState::DepthStencilWrite(), load, gpu::StoreAction::Store, load, gpu::StoreAction::Store, {1.0f, 0});
         if (index != 0) pass.WriteColor(0, color, index == 1 ? gpu::LoadAction::Clear : gpu::LoadAction::Load,
                                         gpu::StoreAction::Store, {{0.035f, 0.055f, 0.085f, 1.0f}});
     }
@@ -356,7 +356,7 @@ bool MeshDrawingFramePipeline::SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan)
     if (resources.CompletionValue >= std::numeric_limits<uint64_t>::max() - 1) RADRAY_ABORT("MeshDrawingFramePipeline: fence values exhausted");
     const auto next = resources.CompletionValue + 1;
     plan.AddSignalFence(resources.CompletionFence.Get(), next);
-    if (!slot.GetQueue().Submit(plan.Build())) return false;
+    if (!plan.Submit(slot.GetQueue())) return false;
     resources.CompletionValue = next;
     _geometrySubmitted = true;
     _gpu.PendingVertexBytes.clear();

@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
+#include <radray/gpu_impl/backend/d3d12_impl.h>
+#include <radray/gpu/swap_chain.h>
+#include <D3D12MemAlloc.h>
 #include <radray/logger.h>
 #include "d3d12_diagnostics.h"
 #include "../swap_chain.h"
@@ -50,8 +54,7 @@ SwapChainExtensionD3D12::SwapChainExtensionD3D12(DeviceD3D12* device) noexcept :
 
 SwapChainSurfaceSupport SwapChainExtensionD3D12::QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& surface) const noexcept {
     if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    const auto* native = dynamic_cast<CmdQueueD3D12*>(queue);
-    if (!native || !native->IsValid() || native->Device != _device || !surface.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (!surface.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
     if (surface.Type != NativeSurfaceType::Win32 || queue->GetQueueType() != QueueType::Direct)
         return {.Status = SwapChainResultCode::Unsupported};
     if (!IsWindow(static_cast<HWND>(const_cast<void*>(surface.Handle)))) return {.Status = SwapChainResultCode::SurfaceLost};
@@ -59,8 +62,6 @@ SwapChainSurfaceSupport SwapChainExtensionD3D12::QuerySurfaceSupport(CommandQueu
 }
 
 SwapChainCreateResult SwapChainExtensionD3D12::CreateSwapChain(const SwapChainDescriptor& requested) noexcept {
-    if (!gpu::detail::IsSwapChainDescriptorValid(requested) || requested.Vulkan || requested.BackBufferCount < 2 || requested.BackBufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
-        return {.Status = SwapChainResultCode::InvalidArgument};
     const auto support = QuerySurfaceSupport(requested.PresentQueue, requested.Surface);
     if (!support.CanPresent) return {.Status = support.Status, .NativeStatusCode = support.NativeStatusCode};
     const auto hwnd = static_cast<HWND>(const_cast<void*>(requested.Surface.Handle));
@@ -125,7 +126,7 @@ HRESULT SwapChainD3D12::CreateImages(const SwapChainDescriptor& desc, bool clear
         ComPtr<ID3D12Resource> resource;
         hr = Swapchain->GetBuffer(i, IID_PPV_ARGS(&resource));
         if (FAILED(hr)) return hr;
-        auto image = make_unique<TextureD3D12>(std::move(resource), ComPtr<D3D12MA::Allocation>{});
+        auto image = make_unique<TextureD3D12>(Device, std::move(resource), ComPtr<D3D12MA::Allocation>{});
         image->Dimension = TextureDimension::Dim2D;
         image->Format = gpu::detail::GetSwapChainTextureFormat(desc.Format);
         image->Memory = MemoryType::DeviceLocal;
@@ -181,17 +182,16 @@ Nullable<Texture*> SwapChainD3D12::GetCurrentBackBuffer() const noexcept {
     return index < Images.size() && Images[index]->IsValid() ? Images[index].get() : nullptr;
 }
 
-SwapChainAcquireResult SwapChainD3D12::Acquire(const SwapChainAcquireDescriptor& desc) noexcept {
+SwapChainAcquireResult SwapChainD3D12::Acquire(const SwapChainAcquireDescriptor&) noexcept {
     if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    if (!IsValid() || desc.VulkanAcquireSemaphore) return {.Status = SwapChainResultCode::InvalidArgument};
     const auto index = Swapchain->GetCurrentBackBufferIndex();
-    auto* backBuffer = index < Images.size() && Images[index]->IsValid() ? Images[index].get() : nullptr;
+    if (index >= Images.size()) return {.Status = SwapChainResultCode::Error};
+    auto* backBuffer = Images[index].get();
     return {.Status = SwapChainResultCode::Ok, .BackBuffer = backBuffer, .BackBufferIndex = index};
 }
 
 SwapChainPresentResult SwapChainD3D12::Present(const SwapChainPresentDescriptor& desc) noexcept {
     if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    if (!IsValid() || desc.Vulkan) return {.Status = SwapChainResultCode::InvalidArgument};
     auto options = desc.D3D12.value_or(D3D12PresentOptions{});
     const UINT interval = options.TestOnly || !Desc.Vsync ? 0 : 1;
     const UINT flags = options.TestOnly ? DXGI_PRESENT_TEST : ((options.AllowTearing && !interval && Desc.D3D12->AllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0) | (options.DoNotWait ? DXGI_PRESENT_DO_NOT_WAIT : 0));

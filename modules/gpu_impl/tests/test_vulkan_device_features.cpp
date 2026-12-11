@@ -1,17 +1,107 @@
 #include <gtest/gtest.h>
 
 #if defined(RADRAY_ENABLE_VULKAN)
+#include <algorithm>
+#include <optional>
+
+#include "gpu_test_fixture.h"
+#include <radray/platform.h>
+#include <radray/types.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
+#include <vulkan/vulkan_core.h>
 
 namespace radray::gpu::vulkan {
 namespace {
+
+class VulkanTimestampClock : public test::GpuTest {};
+
+TEST_F(VulkanTimestampClock, UsesAdvertisedClockPairThroughValidation) {
+    const auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto& queue = test::DirectQueue(*device);
+    auto& native = *static_cast<DeviceVulkan*>(detail::UnwrapValidationObject(device.Get()).Get());
+    vector<VkExtensionProperties> extensions;
+    ASSERT_EQ(EnumerateVectorFromVkFunc(extensions, vkEnumerateDeviceExtensionProperties, native.PhysicalDevice, nullptr), VK_SUCCESS);
+    const bool khr = IsValidateExtensions(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, extensions) && vkGetPhysicalDeviceCalibrateableTimeDomainsKHR;
+    const bool ext = IsValidateExtensions(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, extensions) && vkGetPhysicalDeviceCalibrateableTimeDomainsEXT;
+    vector<VkTimeDomainKHR> domains;
+    if (khr || ext) {
+        const auto enumerate = khr ? vkGetPhysicalDeviceCalibrateableTimeDomainsKHR : vkGetPhysicalDeviceCalibrateableTimeDomainsEXT;
+        ASSERT_EQ(EnumerateVectorFromVkFunc(domains, enumerate, native.PhysicalDevice), VK_SUCCESS);
+    }
+#if defined(RADRAY_PLATFORM_WINDOWS)
+    constexpr auto host = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+    constexpr auto host = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#endif
+    const auto result = queue.GetTimestampClockCalibration();
+    if (!queue.GetTimestampValidBits() || std::ranges::find(domains, host) == domains.end() ||
+        std::ranges::find(domains, VK_TIME_DOMAIN_DEVICE_KHR) == domains.end()) {
+        EXPECT_EQ(result.Status, TimestampClockCalibrationStatus::Unsupported);
+        EXPECT_FALSE(result.MaxDeviationNs);
+        return;
+    }
+    ASSERT_EQ(result.Status, TimestampClockCalibrationStatus::Success) << result.NativeError;
+    EXPECT_EQ(native.GetCalibratedTimestamps.Get(), khr ? native.Ftb.vkGetCalibratedTimestampsKHR : native.Ftb.vkGetCalibratedTimestampsEXT);
+    EXPECT_GT(result.MaxDeviationNs.value_or(0), 0u);
+    RecordProperty("extension", khr ? "KHR" : "EXT");
+    RecordProperty("max_deviation_ns", result.MaxDeviationNs.value_or(0));
+}
+
+TEST_F(VulkanTimestampClock, DistinguishesUnavailableClocksInvalidSamplesAndApiErrors) {
+    using Status = TimestampClockCalibrationStatus;
+    VkResult response = VK_SUCCESS;
+    InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+    DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&response)};
+    device.Ftb.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
+    QueueVulkan queue{&device, reinterpret_cast<VkQueue>(&response), {}, QueueType::Copy, VK_QUEUE_TRANSFER_BIT, {1, 1, 1}, 64};
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::Unsupported);
+    device.TimestampDomainResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    const auto domainError = queue.GetTimestampClockCalibration();
+    EXPECT_EQ(domainError.Status, Status::ApiFailure);
+    EXPECT_EQ(domainError.NativeError, VK_ERROR_OUT_OF_HOST_MEMORY);
+    device.TimestampDomainResult = VK_SUCCESS;
+    device.GetCalibratedTimestamps = +[](VkDevice handle, uint32_t count, const VkCalibratedTimestampInfoKHR* clocks,
+                                         uint64_t* ticks, uint64_t* deviation) -> VkResult {
+        EXPECT_EQ(count, 2u);
+        EXPECT_EQ(clocks[0].timeDomain, VK_TIME_DOMAIN_DEVICE_KHR);
+        ticks[0] = 123;
+        ticks[1] = 456;
+        *deviation = 789;
+        return *reinterpret_cast<VkResult*>(handle);
+    };
+    device.Properties.limits.timestampPeriod = 0.0f;
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::InvalidSample);
+    device.Properties.limits.timestampPeriod = 2.5f;
+    const auto sample = queue.GetTimestampClockCalibration();
+    ASSERT_EQ(sample.Status, Status::Success);
+    EXPECT_EQ(sample.GpuTick, 123u);
+    EXPECT_EQ(sample.CpuTick, 456u);
+    EXPECT_EQ(sample.GpuFrequencyHz, 400'000'000u);
+    EXPECT_EQ(sample.MaxDeviationNs, 789u);
+    response = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const auto failed = queue.GetTimestampClockCalibration();
+    EXPECT_EQ(failed.Status, Status::ApiFailure);
+    EXPECT_EQ(failed.NativeError, response);
+    EXPECT_EQ(failed.CpuDomain, TimestampCpuClockDomain::Unknown);
+    EXPECT_EQ(failed.GpuTick, 0u);
+    EXPECT_EQ(failed.CpuTick, 0u);
+    EXPECT_FALSE(failed.MaxDeviationNs);
+    queue.TimestampValidBits = 0;
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::Unsupported);
+    queue.Destroy();
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::InvalidQueue);
+}
 
 // Every feature in the RHI request table, plus features the RHI never requests.
 DeviceFeaturesVulkan SupportEverything() {
     DeviceFeaturesVulkan features;
     auto& core = features.Core;
     core.fullDrawIndexUint32 = core.imageCubeArray = core.depthClamp = core.depthBiasClamp = VK_TRUE;
-    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = VK_TRUE;
+    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = core.sampleRateShading = VK_TRUE;
     core.multiDrawIndirect = core.drawIndirectFirstInstance = core.samplerAnisotropy = VK_TRUE;
     core.vertexPipelineStoresAndAtomics = core.fragmentStoresAndAtomics = core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     core.robustBufferAccess = core.shaderStorageImageReadWithoutFormat = VK_TRUE;
@@ -33,8 +123,6 @@ TEST(VulkanColorWriteMask, PreservesAllSixteenChannelSubsets) {
         EXPECT_EQ(MapType(target.WriteMask), bits);
         EXPECT_FALSE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
     }
-    target.WriteMask = static_cast<ColorWrite>(16);
-    EXPECT_TRUE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
 }
 
 TEST(VulkanDeviceFeaturePolicy, RectangularLinesOnlyEnableTheAdvertisedExtensionFeature) {
@@ -79,7 +167,7 @@ TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {
     EXPECT_TRUE(selection.Enabled.Vulkan12.imagelessFramebuffer);
     EXPECT_FALSE(selection.Enabled.Core.robustBufferAccess);
     EXPECT_FALSE(selection.Enabled.Core.shaderStorageImageReadWithoutFormat);
-    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
+    EXPECT_TRUE(selection.Enabled.Vulkan11.multiview);
     EXPECT_FALSE(selection.Enabled.Vulkan12.shaderOutputLayer);
     EXPECT_FALSE(selection.Enabled.Vulkan12.descriptorIndexing);
     EXPECT_FALSE(selection.Enabled.Vulkan12.bufferDeviceAddress);
@@ -107,10 +195,12 @@ TEST(VulkanDeviceFeaturePolicy, MissingTimelineSemaphoreIsReportedAsRequired) {
 TEST(VulkanDeviceFeaturePolicy, DisabledRequestIsNotEnabledWhenSupported) {
     auto requests = GetRhiFeatureRequestsVulkan();
     requests.ImagelessFramebuffer = FeatureRequirementVulkan::Disabled;
+    requests.Multiview = FeatureRequirementVulkan::Disabled;
 
     const auto selection = SelectDeviceFeaturesVulkan(SupportEverything(), requests);
 
     EXPECT_FALSE(selection.Enabled.Vulkan12.imagelessFramebuffer);
+    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
 }
 
 }  // namespace

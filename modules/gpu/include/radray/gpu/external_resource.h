@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <variant>
 #include <limits>
@@ -167,12 +168,34 @@ struct ExternalFenceExport {
     OwnedExternalHandle Handle;
 };
 
+struct ExternalBufferBarrier {
+    Buffer* Target{nullptr};
+    BufferRange Range{BufferRange::AllRange()};
+};
+
+struct ExternalTextureBarrier {
+    Texture* Target{nullptr};
+    SubresourceRange Range{SubresourceRange::AllSub()};
+};
+
+using ExternalResourceBarrier = std::variant<ExternalBufferBarrier, ExternalTextureBarrier>;
+
 /// Import borrows the handle on both success and failure and never submits or waits.
-/// Caller guarantees valid descriptors, matching metadata and live objects from this device.
-/// Export requires a CreateExportable object. These preconditions are not validated.
+/// The caller provides a valid handle and matching import metadata.
+/// Export requires a live object created by the corresponding CreateExportable call on this device.
+/// Imported objects have no export handle. Native handle and import metadata compatibility
+/// checks apply even with RHI validation disabled. Export failures return ExternalError.
 class ExternalResourceExtension : public DeviceExtension {
 public:
     static constexpr std::string_view ExtensionName() noexcept { return "radray.gpu.external_resource"; }
+
+    /// Record a batch at the Common state boundary, outside any encoder. An empty batch succeeds.
+    /// The caller supplies any fence wait before acquire, local transitions, and signal after release.
+    /// Use a recording command and live resources from this device with valid ranges and planes.
+    /// Validation rejects an invalid batch before recording any barrier. No submission or wait is implied.
+    virtual bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept = 0;
+    virtual bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept = 0;
+
     /// Returns an identity or its unavailability reason; queries never log an error.
     virtual ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept = 0;
     virtual ExternalSupport QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external = {}) const noexcept = 0;

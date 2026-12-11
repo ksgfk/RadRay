@@ -1,8 +1,14 @@
+#include <limits>
 #include "../../shader/tests/dxc_test_environment.h"
 
+#include <radray/gpu/tiled_pass.h>
 #include <radray/runtime/material.h>
 #include <radray/runtime/mesh_draw_command.h>
 #include <radray/runtime/pipeline_layout_registry.h>
+#include <radray/runtime/pso_cache.h>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/gpu_impl/backend/vulkan_render_pass.h>
+#endif
 #include <radray/runtime/gpu_pipeline_layout.h>
 #include <radray/shader/shader_compiler_contract.h>
 #include <radray/shader/shader_reflector.h>
@@ -31,7 +37,7 @@ vector<byte> Fixture(std::string_view name, bool dxil) {
 shader::ShaderArtifactDecodeOptions Options(std::span<const byte> bytes, bool dxil) {
     shader::WireMetadataEnvelope envelope{};
     if (bytes.size() >= sizeof(envelope)) shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
+    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
 }
 
 class Pair {
@@ -129,7 +135,7 @@ TEST_P(ShaderLayoutGpuTest, MatrixArrayConstantsAndResourcesReadBack) {
     }
     auto texture = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 1, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource | TextureUse::CopyDestination}).Unwrap();
     const uint32_t texel = 0xffffffff;
-    gpu::test::UploadTexture(device, *texture, TextureState::Undefined, gpu::test::AsBytes(texel));
+    gpu::test::UploadTexture(device, *texture, TextureSyncState::Undefined(), gpu::test::AsBytes(texel));
     auto view = device.CreateTextureView({texture.get(), TextureDimension::Dim2D, TextureFormat::RGBA8_UNORM, {0, 1, 0, 1}, TextureViewUsage::Resource}).Unwrap();
     auto sampler = device.CreateSampler({.AddressS = AddressMode::ClampToEdge, .AddressT = AddressMode::ClampToEdge, .AddressR = AddressMode::ClampToEdge}).Unwrap();
     vector<byte> materialBytes(static_cast<size_t>(Align(uint64_t{materialBinding->BufferByteSize}, alignment)), byte{0});
@@ -154,17 +160,17 @@ TEST_P(ShaderLayoutGpuTest, MatrixArrayConstantsAndResourcesReadBack) {
     ASSERT_TRUE(set->FlushWrites());
     auto pipeline = device.CreateComputePipelineState({&layout->GetLayout(), *asset->GetStage(0, ShaderStage::Compute)}).Unwrap();
     auto recording = gpu::test::BeginRecording(device);
-    gpu::test::Barrier(*recording.Commands, {BarrierBufferDescriptor{matrixData.get(), BufferState::HostWrite, BufferState::CBuffer},
-                                                BarrierBufferDescriptor{materialData.get(), BufferState::HostWrite, BufferState::CBuffer},
-                                                BarrierBufferDescriptor{output.get(), BufferState::Undefined, BufferState::UnorderedAccess},
-                                                BarrierTextureDescriptor{texture.get(), TextureState::CopyDestination, TextureState::ShaderRead}});
+    gpu::test::Barrier(*recording.Commands, {MakeBufferBarrier(matrixData.get(), BufferSyncState::HostWrite(), BufferSyncState::CBuffer()),
+                                             MakeBufferBarrier(materialData.get(), BufferSyncState::HostWrite(), BufferSyncState::CBuffer()),
+                                             MakeBufferBarrier(output.get(), BufferSyncState::Undefined(), BufferSyncState::StorageReadWrite()),
+                                             MakeTextureBarrier(texture.get(), TextureSyncState::CopyDest(), TextureSyncState::ShaderRead())});
     auto pass = recording.Commands->BeginComputePass().Unwrap();
     pass->BindComputePipelineState(pipeline.get());
     pass->BindShaderParameterSet(0, set.get());
     pass->Dispatch(1, 1, 1);
     recording.Commands->EndComputePass(std::move(pass));
     gpu::test::SubmitAndWait(device, recording);
-    const auto values = gpu::test::FromBytes<float>(gpu::test::ReadBuffer(device, *output, BufferState::UnorderedAccess, 7 * 16));
+    const auto values = gpu::test::FromBytes<float>(gpu::test::ReadBuffer(device, *output, BufferSyncState::StorageReadWrite(), 7 * 16));
     ASSERT_EQ(values.size(), 28u);
     for (uint32_t matrix = 0; matrix < 2; ++matrix)
         for (uint32_t row = 0; row < 3; ++row) {
@@ -173,6 +179,89 @@ TEST_P(ShaderLayoutGpuTest, MatrixArrayConstantsAndResourcesReadBack) {
         }
     for (size_t i = 0; i < 4; ++i) EXPECT_FLOAT_EQ(values[24 + i], float((i + 1) * 2));
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+class VulkanPsoCacheTest : public gpu::test::GpuTest {};
+
+TEST_F(VulkanPsoCacheTest, ReusesCompatibleLayoutsAndSeparatesOrdinaryAndIndexedSubpasses) {
+    using namespace gpu;
+    using namespace gpu::vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto other = OpenDevice(GpuBackend::Vulkan);
+    if (!other) return;
+    FailOnNativeWarnings = true;
+    Pair pair{"layout_vertex"};
+    ASSERT_TRUE(pair.DXIL.Succeeded()) << pair.DXIL.Diagnostics;
+    ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
+    auto reflected = shader::ReflectShaderVariant(pair.Variant("Default"));
+    ASSERT_TRUE(reflected.Succeeded()) << reflected.Diagnostics;
+    AssetManager assets;
+    auto value = ShaderAsset::Create(*device, GpuAssetDesc(pair, *reflected.Value, device->GetBackend()));
+    ASSERT_TRUE(value);
+    const auto shader = assets.Emplace(std::move(*value));
+    PipelineLayoutRegistry registry{*device};
+    PsoCache cache{*device, assets, registry};
+    GraphicsPsoKey key{.Shader = shader.GetHandle()};
+    key.VertexLayouts.push_back({0, 24, VertexStepMode::Vertex});
+    key.VertexAttributes = {{0, 8, "COLOR", 0, VertexFormat::FLOAT32X4}, {0, 0, "POSITION", 0, VertexFormat::FLOAT32X2}};
+    key.Primitive.UnclippedDepth = false;
+    key.ColorTargets.push_back(ColorTargetState::Default(TextureFormat::RGBA8_UNORM));
+    auto* ordinary = cache.AcquireGraphics(key).Unwrap();
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear}},
+        .Subpasses = {{.Colors = {{0}}}, {.Colors = {{0}}}}};
+    const auto original = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    TiledStageTarget target{original, 0};
+    auto* first = cache.AcquireGraphics(key, target).Unwrap();
+    EXPECT_NE(first, ordinary);
+    target.Index = 1;
+    auto* second = cache.AcquireGraphics(key, target).Unwrap();
+    EXPECT_NE(second, first);
+    desc.Attachments[0].Store = StoreAction::Discard;
+    const auto compatible = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    target.Layout = compatible;
+    EXPECT_NE(&original->GetPass(), &compatible->GetPass());
+    EXPECT_EQ(cache.AcquireGraphics(key, target).Get(), second);
+    desc.Subpasses.push_back({});
+    target.Layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_NE(cache.AcquireGraphics(key, target).Unwrap(), second);
+    target.Index = 3;
+    EXPECT_FALSE(cache.AcquireGraphics(key, target));
+
+    TiledPassLayoutDesc portable{
+        .Attachments = {{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear}},
+        .Stages = {{.Colors = {{0}}}}};
+    const auto tiled = device->GetExtension<TiledPassExtension>();
+    ASSERT_TRUE(tiled);
+    auto native = tiled->CreateTiledPassLayout(portable).Unwrap();
+    portable.Mode = TiledPassMode::ForceMultiPassLowering;
+    auto lowered = tiled->CreateTiledPassLayout(portable).Unwrap();
+    ASSERT_TRUE(native->IsNativeTiled());
+    ASSERT_FALSE(lowered->IsNativeTiled());
+    EXPECT_EQ(&native->GetOwner(), device.Get());
+    EXPECT_EQ(&lowered->GetOwner(), device.Get());
+    auto foreign = other->GetExtension<TiledPassExtension>();
+    ASSERT_TRUE(foreign);
+    for (const auto mode : {TiledPassMode::Auto, TiledPassMode::ForceMultiPassLowering}) {
+        portable.Mode = mode;
+        auto foreignLayout = foreign->CreateTiledPassLayout(portable).Unwrap();
+        EXPECT_FALSE(cache.AcquireGraphics(key, {foreignLayout, 0}));
+    }
+    auto paired = key;
+    paired.ColorTargets.clear();
+    paired.PixelLocalVariant = PixelLocalShaderVariant{.Shader = key.Shader};
+    paired.Variant = std::numeric_limits<uint32_t>::max();
+    EXPECT_TRUE(cache.AcquireGraphics(paired, {native, 0}));
+    EXPECT_FALSE(cache.AcquireGraphics(paired, {lowered, 0}));
+    paired.Variant = key.Variant;
+    paired.PixelLocalVariant->Variant = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(cache.AcquireGraphics(paired, {lowered, 0}).Get(), ordinary);
+    EXPECT_FALSE(cache.AcquireGraphics(paired, {native, 0}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 0u);
+    EXPECT_EQ(cache.AcquireGraphics(key).Get(), ordinary);
+}
+#endif
 
 TEST_P(ShaderLayoutGpuTest, ResolvedVertexLocationsDrawKnownColor) {
     using namespace gpu;
@@ -210,8 +299,8 @@ TEST_P(ShaderLayoutGpuTest, ResolvedVertexLocationsDrawKnownColor) {
     const auto color = ColorTargetState::Default(TextureFormat::RGBA8_UNORM);
     auto pipeline = device.CreateGraphicsPipelineState({.PipelineLayout = &layout->GetLayout(), .VS = *asset->GetStage(0, ShaderStage::Vertex), .PS = *asset->GetStage(0, ShaderStage::Pixel), .VertexInput = {resolved.Layouts, resolved.Attributes}, .Primitive = primitive, .MultiSample = MultiSampleState::Default(), .ColorTargets = std::span{&color, 1}}).Unwrap();
     auto recording = gpu::test::BeginRecording(device);
-    gpu::test::Barrier(*recording.Commands, {BarrierBufferDescriptor{buffer.get(), BufferState::HostWrite, BufferState::Vertex},
-                                                BarrierTextureDescriptor{target.get(), TextureState::Undefined, TextureState::RenderTarget}});
+    gpu::test::Barrier(*recording.Commands, {MakeBufferBarrier(buffer.get(), BufferSyncState::HostWrite(), BufferSyncState::Vertex()),
+                                             MakeTextureBarrier(target.get(), TextureSyncState::Undefined(), TextureSyncState::RenderTarget())});
     const RenderPassColorAttachment attachment{view.get(), LoadAction::Clear, StoreAction::Store, {{0, 0, 0, 1}}};
     auto pass = recording.Commands->BeginRenderPass({.Colors = std::span{&attachment, 1}, .Width = 4, .Height = 4}).Unwrap();
     pass->BindGraphicsPipelineState(pipeline.get());
@@ -222,7 +311,7 @@ TEST_P(ShaderLayoutGpuTest, ResolvedVertexLocationsDrawKnownColor) {
     pass->Draw(3, 1, 0, 0);
     recording.Commands->EndRenderPass(std::move(pass));
     gpu::test::SubmitAndWait(device, recording);
-    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *target, TextureState::RenderTarget)), vector<uint32_t>(16, 0xff00ff00));
+    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(device, *target, TextureSyncState::RenderTarget())), vector<uint32_t>(16, 0xff00ff00));
 }
 
 TEST_P(ShaderLayoutGpuTest, MaterialInstanceMatrixRowAndColumnMajorParityAndAllValueTypes) {
@@ -375,10 +464,9 @@ PSOut PSMain() {{
             .ColorTargets = colorTargets}).Unwrap();
 
         auto recording = gpu::test::BeginRecording(device);
-        gpu::test::Barrier(*recording.Commands, {
-            BarrierBufferDescriptor{cbBuffer.get(), BufferState::HostWrite, BufferState::CBuffer},
-            BarrierTextureDescriptor{rt0.get(), TextureState::Undefined, TextureState::RenderTarget},
-            BarrierTextureDescriptor{rt1.get(), TextureState::Undefined, TextureState::RenderTarget}});
+        gpu::test::Barrier(*recording.Commands, {MakeBufferBarrier(cbBuffer.get(), BufferSyncState::HostWrite(), BufferSyncState::CBuffer()),
+                                                 MakeTextureBarrier(rt0.get(), TextureSyncState::Undefined(), TextureSyncState::RenderTarget()),
+                                                 MakeTextureBarrier(rt1.get(), TextureSyncState::Undefined(), TextureSyncState::RenderTarget())});
         const array<RenderPassColorAttachment, 2> attachments{
             RenderPassColorAttachment{rt0View.get(), LoadAction::Clear, StoreAction::Store, {{0, 0, 0, 0}}},
             RenderPassColorAttachment{rt1View.get(), LoadAction::Clear, StoreAction::Store, {{0, 0, 0, 0}}}};
@@ -391,8 +479,8 @@ PSOut PSMain() {{
         recording.Commands->EndRenderPass(std::move(pass));
         gpu::test::SubmitAndWait(device, recording);
 
-        const auto out0 = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt0, TextureState::RenderTarget));
-        const auto out1 = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt1, TextureState::RenderTarget));
+        const auto out0 = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt0, TextureSyncState::RenderTarget()));
+        const auto out1 = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt1, TextureSyncState::RenderTarget()));
         return std::pair{out0, out1};
     };
 
@@ -548,11 +636,10 @@ float4 PSMain() : SV_Target0 {
     auto rtView = device.CreateTextureView({rt.get(), TextureDimension::Dim2D, TextureFormat::RGBA32_FLOAT, {0, 1, 0, 1}, TextureViewUsage::RenderTarget}).Unwrap();
 
     auto recording = gpu::test::BeginRecording(device);
-    gpu::test::Barrier(*recording.Commands, {
-        BarrierBufferDescriptor{vb.get(), BufferState::HostWrite, BufferState::Vertex},
-        BarrierBufferDescriptor{ib.get(), BufferState::HostWrite, BufferState::Index},
-        BarrierBufferDescriptor{cb.get(), BufferState::HostWrite, BufferState::CBuffer},
-        BarrierTextureDescriptor{rt.get(), TextureState::Undefined, TextureState::RenderTarget}});
+    gpu::test::Barrier(*recording.Commands, {MakeBufferBarrier(vb.get(), BufferSyncState::HostWrite(), BufferSyncState::Vertex()),
+                                             MakeBufferBarrier(ib.get(), BufferSyncState::HostWrite(), BufferSyncState::Index()),
+                                             MakeBufferBarrier(cb.get(), BufferSyncState::HostWrite(), BufferSyncState::CBuffer()),
+                                             MakeTextureBarrier(rt.get(), TextureSyncState::Undefined(), TextureSyncState::RenderTarget())});
     const RenderPassColorAttachment attachment{rtView.get(), LoadAction::Clear, StoreAction::Store, {{0, 0, 0, 0}}};
     auto pass = recording.Commands->BeginRenderPass({.Colors = std::span{&attachment, 1}, .Width = 4, .Height = 1}).Unwrap();
     pass->SetViewport({0, 0, 4, 1, 0, 1});
@@ -562,7 +649,7 @@ float4 PSMain() : SV_Target0 {
     recording.Commands->EndRenderPass(std::move(pass));
     gpu::test::SubmitAndWait(device, recording);
 
-    const auto pixels = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt, TextureState::RenderTarget));
+    const auto pixels = gpu::test::FromBytes<float>(gpu::test::ReadTexture(device, *rt, TextureSyncState::RenderTarget()));
     ASSERT_EQ(pixels.size(), 16u);
     const auto expectPixel = [&](size_t x, array<float, 4> want) {
         const size_t base = x * 4;

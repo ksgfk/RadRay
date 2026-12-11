@@ -33,6 +33,9 @@ struct LatencyTimingSample {
     uint64_t GpuRenderStartTimeUs{}, GpuRenderEndTimeUs{};
 };
 
+/// The swap chain must be live and belong to this device. Use nonzero frame IDs and valid
+/// markers. The caller provides writable timing storage for the duration of GetTimings.
+/// An empty output span returns zero without querying the driver.
 class LowLatencyExtension : public DeviceExtension {
 public:
     static constexpr std::string_view ExtensionName() noexcept { return "radray.gpu.low_latency"; }

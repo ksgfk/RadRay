@@ -591,7 +591,11 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
     const auto keyNoIb = cachedStorage.GetStateSortKey(cmdNoIb);
     EXPECT_EQ(keyA1 & 0xfffffc03u, keyOtherIb & 0xfffffc03u);
     EXPECT_EQ(keyA1 & 0xfffffc03u, keyNoIb & 0xfffffc03u);
-    EXPECT_NE((keyA1 >> 2) & 0xffu, (keyNoIb >> 2) & 0xffu);
+    // 顶点和索引绑定共用 255 个非零几何桶，不同绑定的哈希可能碰撞。
+    EXPECT_NE((keyA1 >> 2) & 0xffu, 0u);
+    EXPECT_NE((keyNoIb >> 2) & 0xffu, 0u);
+    dynamicCmd.IndexBuffer = {};
+    EXPECT_EQ(dynamicStorage.GetStateSortKey(dynamicCmd), keyNoIb);
 
     for (uint8_t s = 0; s < 4; ++s) {
         auto srcS = makeShared(&psoA1, {&_indices, 0, 4}, s);
@@ -601,6 +605,36 @@ TEST_F(MeshDrawCommandTest, StateSortKeyIsConsistentAcrossPoolsAndClustersLayout
         EXPECT_EQ(keyS & 0xfffffffcu, keyA1 & 0xfffffffcu);
         EXPECT_EQ(keyS & 0x3u, s);
     }
+}
+
+TEST_F(SubmitMeshDrawCommandsTest, GeometryBucketCollisionStillRebindsDistinctIndexViews) {
+    FakeBuffer indices{2048, gpu::BufferUse::Index};
+    auto command = MakeCommand();
+    command.IndexBuffer.Target = &indices;
+    array<VisibleMeshDrawCommand, 256> first{};
+    array<VisibleMeshDrawCommand, 2> collision{};
+    uint32_t distinct = 0;
+    for (uint32_t i = 0; i < first.size(); ++i) {
+        command.IndexBuffer.Offset = i * 4u;
+        auto visible = Dynamic(command);
+        visible.SortKey = _storage.GetStateSortKey(*visible.CachedCommand);
+        const auto bucket = (visible.SortKey >> 2) & 0xffu;
+        ASSERT_NE(bucket, 0u);
+        if (first[bucket].CachedCommand) {
+            collision = {first[bucket], visible};
+        } else {
+            first[bucket] = visible;
+            ++distinct;
+        }
+    }
+
+    ASSERT_GT(distinct, 1u);
+    ASSERT_TRUE(collision[0].CachedCommand);
+    ASSERT_EQ(collision[0].SortKey, collision[1].SortKey);
+    ASSERT_TRUE(SubmitMeshDrawCommands(_encoder, collision));
+    ASSERT_EQ(_encoder.IndexBuffers.size(), 2u);
+    EXPECT_NE(_encoder.IndexBuffers[0].Offset, _encoder.IndexBuffers[1].Offset);
+    EXPECT_EQ(_encoder.Draws.size(), 2u);
 }
 
 TEST_F(MeshDrawCommandTest, NonIndexedSharedBufferWithDifferentStridesInternsSeparatelyAndValidatesInstanceBounds) {

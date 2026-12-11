@@ -2,12 +2,17 @@
 #include <radray/gpu_impl/factory.h>
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
 #endif
 
 #include <radray/logger.h>
 #include <radray/platform.h>
 #ifdef RADRAY_PLATFORM_WINDOWS
 #include <radray/win32_headers.h>
+#endif
+#if defined(RADRAY_ENABLE_D3D12)
+#include <wrl.h>
+#include <directx/d3d12.h>
 #endif
 
 #include <algorithm>
@@ -33,7 +38,6 @@ std::string_view EnvironmentValue(const char* name) noexcept {
     const char* value = std::getenv(name);
     return value ? std::string_view{value} : std::string_view{};
 }
-
 
 bool IsGpuValidationRequested() noexcept {
     return EnvironmentValue("RADRAY_TEST_GPU_VALIDATION") == "1";
@@ -96,6 +100,14 @@ void GpuTest::TearDown() {
         if (device->IsValid()) DirectQueue(*device).Wait();
     }
     _devices.clear();
+#if defined(RADRAY_ENABLE_D3D12)
+    // The layer is process-wide. Keep it active until the test's devices retire,
+    // then release it before another backend creates its own presentation queues.
+    if (_dxgiFactory) {
+        Microsoft::WRL::ComPtr<ID3D12Debug4> debug;
+        if (SUCCEEDED(::D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->DisableDebugLayer();
+    }
+#endif
     _dxgiFactory.reset();
     _dxgiContext.reset();
     if (_vulkanInstance) {
@@ -225,6 +237,13 @@ GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, [[maybe_unused]]
     }
     const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, directQueueCount}};
     const VulkanDeviceDescriptor desc{.PhysicalDeviceIndex = adapter, .Queues = queues};
+    if (DisableSeparateDepthStencilLayouts) {
+        auto features = vulkan::GetRhiFeatureRequestsVulkan();
+        features.SeparateDepthStencilLayouts = vulkan::FeatureRequirementVulkan::Disabled;
+        auto native = vulkan::CreateDeviceVulkan(desc, features);
+        if (!native) return OpenStatus::Failed;
+        return AddDevice(detail::CreateValidationDevice(native.Release(), {.IsEnabled = true, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
+    }
     return AddDevice(CreateDevice(desc, {.IsEnabled = enableRhiValidation, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
 #else
     reason = "Vulkan backend is not built";
@@ -246,7 +265,7 @@ GpuTest::OpenStatus GpuTest::AddDevice(Nullable<shared_ptr<Device>> device, stri
 }
 
 void GpuTest::OnNativeMessage(LogLevel level, std::string_view message, void* userData) {
-    if (level != LogLevel::Err && level != LogLevel::Critical) return;
+    if (level != LogLevel::Err && level != LogLevel::Critical && !(level == LogLevel::Warn && static_cast<GpuTest*>(userData)->FailOnNativeWarnings)) return;
     static_cast<GpuTest*>(userData)->_nativeErrors.fetch_add(1, std::memory_order_relaxed);
     RADRAY_ERR_LOG("native validation: {}", message);
 }
@@ -327,18 +346,18 @@ void Barrier(CommandBuffer& commands, std::initializer_list<ResourceBarrierDescr
     commands.ResourceBarrier(std::span{barriers.begin(), barriers.size()});
 }
 
-vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferStates state, uint64_t size) {
+vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferSyncState state, uint64_t size) {
     auto readback = CreateReadbackBuffer(device, size).Unwrap();
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
-    Barrier(commands, {BarrierBufferDescriptor{.Target = &buffer, .Before = state, .After = BufferState::CopySource}});
+    Barrier(commands, {MakeBufferBarrier(&buffer, state, BufferSyncState::CopySource())});
     commands.CopyBufferToBuffer(readback.get(), 0, &buffer, 0, size);
-    Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     SubmitAndWait(device, recording);
     return MapAndRead(*readback);
 }
 
-vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, uint32_t layer) {
+vector<byte> ReadTexture(Device& device, Texture& texture, TextureSyncState state, uint32_t layer) {
     const auto desc = texture.GetDesc();
     const uint32_t texelSize = GetTextureFormatBytesPerPixel(desc.Format);
     const uint32_t pitch = CopyRowPitch(device, desc.Width, texelSize);
@@ -346,9 +365,9 @@ vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, 
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
     const SubresourceRange range{layer, 1, 0, 1};
-    Barrier(commands, {BarrierTextureDescriptor{.Target = &texture, .Before = state, .After = TextureState::CopySource, .Range = range}});
+    Barrier(commands, {MakeTextureBarrier(&texture, state, TextureSyncState::CopySource(), range)});
     commands.CopyTextureToBuffer(readback.get(), 0, &texture, range);
-    Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     SubmitAndWait(device, recording);
     const auto pitched = MapAndRead(*readback);
     vector<byte> texels;
@@ -360,7 +379,7 @@ vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, 
     return texels;
 }
 
-void UploadTexture(Device& device, Texture& texture, TextureStates state, std::span<const byte> texels) {
+void UploadTexture(Device& device, Texture& texture, TextureSyncState state, std::span<const byte> texels) {
     const auto desc = texture.GetDesc();
     const uint32_t rowSize = desc.Width * GetTextureFormatBytesPerPixel(desc.Format);
     const uint32_t pitch = CopyRowPitch(device, desc.Width, GetTextureFormatBytesPerPixel(desc.Format));
@@ -370,8 +389,8 @@ void UploadTexture(Device& device, Texture& texture, TextureStates state, std::s
     auto upload = CreateUploadBuffer(device, pitched, BufferUse::CopySource).Unwrap();
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
-    Barrier(commands, {BarrierBufferDescriptor{.Target = upload.get(), .Before = BufferState::HostWrite, .After = BufferState::CopySource},
-                       BarrierTextureDescriptor{.Target = &texture, .Before = state, .After = TextureState::CopyDestination}});
+    Barrier(commands, {MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                       MakeTextureBarrier(&texture, state, TextureSyncState::CopyDest())});
     commands.CopyBufferToTexture(&texture, {0, 1, 0, 1}, upload.get(), 0);
     SubmitAndWait(device, recording);
 }

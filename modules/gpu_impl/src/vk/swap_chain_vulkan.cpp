@@ -7,6 +7,7 @@
 #include <utility>
 #include <radray/scope_guard.h>
 #include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <volk.h>
 #include "../swap_chain.h"
 #include "vulkan_wsi.h"
@@ -193,26 +194,21 @@ void VulkanBinarySemaphoreVulkan::SetDebugName(std::string_view name) noexcept {
 SwapChainExtensionVulkan::SwapChainExtensionVulkan(DeviceVulkan* device) noexcept : _device(device) {}
 SwapChainSurfaceSupport SwapChainExtensionVulkan::QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& handle) const noexcept {
     if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    auto* nativeQueue = dynamic_cast<QueueVulkan*>(queue);
-    if (!nativeQueue || !nativeQueue->IsValid() || nativeQueue->Device != _device || !handle.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (!handle.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
     shared_ptr<SurfaceVulkan> surface;
     auto vr = MakeSurface(*_device, handle, surface);
-    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *nativeQueue, surface->Surface);
+    if (vr == VK_SUCCESS) vr = QueueSupportsSurface(*_device, *CastVkObject(queue), surface->Surface);
     _device->MarkDeviceLost(vr, "QuerySurfaceSupport");
     return {.Status = GetPresentStatus(vr), .NativeStatusCode = vr, .CanPresent = vr == VK_SUCCESS};
 }
 
 SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainDescriptor& desc) noexcept {
     if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    if (desc.D3D12 || !gpu::detail::IsSwapChainDescriptorValid(desc)) return {.Status = SwapChainResultCode::InvalidArgument};
-    auto* queue = dynamic_cast<QueueVulkan*>(desc.PresentQueue);
-    if (!queue || !queue->IsValid() || queue->Device != _device) return {.Status = SwapChainResultCode::InvalidArgument};
+    auto* queue = CastVkObject(desc.PresentQueue);
     shared_ptr<SurfaceVulkan> surface;
     VkResult vr = VK_SUCCESS;
     if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
-        auto* old = dynamic_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
-        if (!old || !old->IsValid() || old->_retired || old->Device != _device || old->Desc.Surface != desc.Surface)
-            return {.Status = SwapChainResultCode::InvalidArgument};
+        auto* old = static_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
         surface = old->_surface;
     } else {
         vr = MakeSurface(*_device, desc.Surface, surface);
@@ -480,6 +476,9 @@ Nullable<Texture*> SwapChainVulkan::GetCurrentBackBuffer() const noexcept {
     return _images[*_acquired]->IsValid() ? _images[*_acquired].get() : nullptr;
 }
 
+bool SwapChainVulkan::HasAcquiredImage() const noexcept { return _acquired.has_value(); }
+bool SwapChainVulkan::IsRetired() const noexcept { return _retired; }
+
 void SwapChainVulkan::Retire() noexcept {
     _retired = true;
     for (uint32_t i = 0; i < _images.size(); ++i) {
@@ -505,11 +504,7 @@ bool SwapChainVulkan::ReleaseAcquiredImage() noexcept {
 SwapChainAcquireResult SwapChainVulkan::Acquire(const SwapChainAcquireDescriptor& desc) noexcept {
     if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
     if (_retired) return {.Status = SwapChainResultCode::OutOfDate};
-    if (!desc.VulkanAcquireSemaphore || _acquired) return {.Status = SwapChainResultCode::InvalidArgument};
-    auto wrapper = VulkanBinarySemaphoreVulkan::From(*desc.VulkanAcquireSemaphore);
-    if (!IsValid() || !wrapper || !wrapper->IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
-    auto& semaphore = *wrapper->Native;
-    if (semaphore.Device != Device) return {.Status = SwapChainResultCode::InvalidArgument};
+    const auto& semaphore = *static_cast<VulkanBinarySemaphoreVulkan*>(desc.VulkanAcquireSemaphore.Get())->Native;
     uint32_t index{};
     // Forward progress is surface-dependent, so saturate to a finite timeout (VUID-07783).
     const auto timeoutNs = desc.TimeoutNs ? std::min(*desc.TimeoutNs, std::numeric_limits<uint64_t>::max() - 1) : GetFiniteTimeoutNs(desc.TimeoutMs);
@@ -522,24 +517,17 @@ SwapChainAcquireResult SwapChainVulkan::Acquire(const SwapChainAcquireDescriptor
 }
 
 SwapChainPresentResult SwapChainVulkan::Present(const SwapChainPresentDescriptor& desc) noexcept {
-    if (desc.D3D12) return {.Status = SwapChainResultCode::InvalidArgument};
     const auto options = desc.Vulkan.value_or(VulkanPresentOptions{});
-    Nullable<VulkanBinarySemaphoreVulkan*> wait{nullptr};
-    if (options.WaitSemaphore) {
-        wait = VulkanBinarySemaphoreVulkan::From(*options.WaitSemaphore);
-        if (!wait) return {.Status = Device->IsDeviceLost() ? SwapChainResultCode::DeviceLost : SwapChainResultCode::InvalidArgument};
-    }
+    auto* wait = static_cast<VulkanBinarySemaphoreVulkan*>(options.WaitSemaphore.Get());
     return PresentNative(wait, options.PresentId, VK_NULL_HANDLE);
 }
 
 SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept {
     if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
-    if (!IsValid() || !_acquired) return {.Status = SwapChainResultCode::InvalidArgument};
-    if (presentId && presentId <= _lastPresentId) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (!_acquired) return {.Status = SwapChainResultCode::InvalidArgument};
     VkPresentInfoKHR present{};
     present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     if (waitSemaphore) {
-        if (!waitSemaphore->IsValid() || waitSemaphore->Native->Device != Device) return {.Status = SwapChainResultCode::InvalidArgument};
         present.waitSemaphoreCount = 1;
         present.pWaitSemaphores = &waitSemaphore->Native->Semaphore;
     }
@@ -563,7 +551,6 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
     }
     Device->MarkDeviceLost(vr, "vkQueuePresentKHR");
     if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR || vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_SURFACE_LOST_KHR) {
-        if (presentId) _lastPresentId = presentId;
         ClearAcquiredImage();
     }
     return {.Status = GetPresentStatus(vr), .NativeStatusCode = vr};

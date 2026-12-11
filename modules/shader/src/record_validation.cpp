@@ -1,6 +1,7 @@
 #include "record_validation.h"
 
 #include <algorithm>
+#include <cstring>
 #include <radray/enum_flags.h>
 #include <radray/shader/shader_artifact.h>
 #include <radray/shader/shader_layout.h>
@@ -129,6 +130,28 @@ std::optional<RecordIssue> CheckVertexInputs(std::span<const T> inputs, Read rea
 }
 
 }  // namespace
+
+bool HasSpirvInputAttachment(std::span<const byte> module) noexcept {
+    const auto word = [&](size_t index) {
+        uint32_t value;
+        std::memcpy(&value, module.data() + index * sizeof(value), sizeof(value));
+        return value;
+    };
+    const size_t words = module.size() / sizeof(uint32_t);
+    if (words < 5 || word(0) != 0x07230203u) return false;
+    for (size_t i = 5; i < words;) {
+        const auto instruction = word(i);
+        const auto length = instruction >> 16;
+        const auto opcode = instruction & 0xffffu;
+        if (!length || length > words - i) break;
+        // SPIR-V OpCapability InputAttachment or OpTypeImage with Dim = SubpassData.
+        if ((opcode == 17 && length == 2 && word(i + 1) == 40) ||
+            (opcode == 25 && length >= 9 && word(i + 3) == 6))
+            return true;
+        i += length;
+    }
+    return false;
+}
 
 bool IsRoot(std::span<const ShaderTypeRecord> types, std::optional<uint32_t> index) noexcept { return RootAt(types, index); }
 bool IsRoot(std::span<const ShaderArtifactTypeRecord> types, uint32_t index) noexcept { return RootAt(types, Index(index)); }

@@ -1,3 +1,5 @@
+#include <concepts>
+
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 
@@ -11,6 +13,32 @@
 #endif
 
 namespace radray::gpu {
+static_assert(std::derived_from<Buffer, IBindableGpuResource>);
+static_assert(std::derived_from<TextureView, IBindableGpuResource>);
+static_assert(std::derived_from<Sampler, IBindableGpuResource>);
+static_assert(!std::derived_from<Texture, IBindableGpuResource>);
+static_assert(!std::derived_from<IBindableGpuResource, GpuObject>);
+static_assert(std::derived_from<Buffer, Resource> && std::derived_from<Texture, Resource>);
+static_assert(std::derived_from<TextureView, ResourceView>);
+
+TEST(GpuContract, ObjectTagsRepresentCoreInheritance) {
+    using Tag = GpuObjectTag;
+    for (auto encoder : {Tag::GraphicsCmdEncoder, Tag::ComputeCmdEncoder}) {
+        EXPECT_TRUE(GpuObjectTags{encoder}.HasFlag(Tag::CmdEncoder));
+        EXPECT_FALSE(GpuObjectTags{encoder}.HasFlag(Tag::CmdAllocator));
+    }
+    for (auto pipeline : {Tag::GraphicsPipelineState, Tag::ComputePipelineState})
+        EXPECT_TRUE(GpuObjectTags{pipeline}.HasFlag(Tag::PipelineState));
+    EXPECT_TRUE(GpuObjectTags{Tag::Buffer}.HasFlag(Tag::Resource));
+    EXPECT_TRUE(GpuObjectTags{Tag::Texture}.HasFlag(Tag::Resource));
+    EXPECT_TRUE(GpuObjectTags{Tag::TextureView}.HasFlag(Tag::ResourceView));
+    EXPECT_FALSE(GpuObjectTags{Tag::TextureView}.HasFlag(Tag::Resource));
+    EXPECT_EQ(format_as(Tag::PipelineCache), "PipelineCache");
+    EXPECT_EQ(format_as(Tag::GraphicsCmdEncoder), "GraphicsCmdEncoder");
+    EXPECT_EQ(format_as(Tag::ComputeCmdEncoder), "ComputeCmdEncoder");
+    EXPECT_FALSE(GpuDeviceCapabilities{}.CanRetainParameterBindings);
+}
+
 TEST(GpuContract, EmptyExternalHandleReportsDuplicationError) {
     OwnedExternalHandle handle;
     EXPECT_FALSE(handle.IsValid());

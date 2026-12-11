@@ -22,12 +22,14 @@ public:
     DxcCompiler& operator=(const DxcCompiler&) = delete;
 
     std::optional<Hash128> GetToolchainIdentity() const noexcept;
+    uint32_t GetMetadataSchema() const noexcept;
     BinaryWriter Dispatch(uint32_t operation, std::span<const byte> payload) const;
 
 private:
     DynamicLibrary _library;
     Nullable<IRadRayDxcCompiler*> _compiler{};
     std::optional<Hash128> _identity;
+    uint32_t _schema{};
 };
 
 }  // namespace radray::shader

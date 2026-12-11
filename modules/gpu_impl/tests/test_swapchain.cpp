@@ -1,6 +1,12 @@
 #include "gpu_test_fixture.h"
 
+#include <gtest/gtest.h>
+#include <radray/gpu/types.h>
+#include <radray/types.h>
+
+#include <radray/gpu/low_latency.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu_impl/factory.h>
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/platform.h>
@@ -22,10 +28,11 @@ bool HasImage(SwapChainResultCode status) {
     return status == SwapChainResultCode::Ok || status == SwapChainResultCode::Suboptimal;
 }
 
-class PresentationResources {
+class SwapChainTestResources {
 public:
-    explicit PresentationResources(Device& device)
-        : DeviceRef(device), Queue(test::DirectQueue(device)), Extension(device.GetExtension<SwapChainExtension>()) {}
+    explicit SwapChainTestResources(Device& device)
+        : DeviceRef(device), Queue(test::DirectQueue(device)), Extension(device.GetExtension<SwapChainExtension>()),
+          Vulkan(device.GetExtension<VulkanExtension>()) {}
     void Create(const SwapChainDescriptor& desc) {
         Chain.reset();
         Releases.clear();
@@ -37,13 +44,21 @@ public:
         ASSERT_EQ(created.Status, SwapChainResultCode::Ok) << created.NativeStatusCode;
         Chain = created.Value.Release();
         ASSERT_TRUE(Chain);
-        if (DeviceRef.GetBackend() == GpuBackend::Vulkan) {
-            if (!Acquire) Acquire = DeviceRef.CreateVulkanBinarySemaphore().Release();
-            ASSERT_TRUE(Acquire);
-            for (uint32_t i = 0; i < Chain->GetBackBufferCount(); ++i) {
-                Releases.push_back(DeviceRef.CreateVulkanBinarySemaphore().Release());
-                ASSERT_TRUE(Releases.back());
-            }
+        EXPECT_EQ(Chain->GetTag(), GpuObjectTag::UNKNOWN);
+        const auto native = detail::UnwrapValidationObject(Chain.get());
+        ASSERT_TRUE(native);
+        EXPECT_NE(dynamic_cast<SwapChain*>(native.Get()), nullptr);
+        EXPECT_EQ(native->GetTag(), GpuObjectTag::UNKNOWN);
+        CreateSemaphores();
+    }
+    void CreateSemaphores() {
+        if (DeviceRef.GetBackend() != GpuBackend::Vulkan) return;
+        ASSERT_TRUE(Vulkan);
+        if (!Acquire) Acquire = Vulkan->CreateBinarySemaphore().Release();
+        ASSERT_TRUE(Acquire);
+        for (uint32_t i = 0; i < Chain->GetBackBufferCount(); ++i) {
+            Releases.push_back(Vulkan->CreateBinarySemaphore().Release());
+            ASSERT_TRUE(Releases.back());
         }
     }
     void Draw(bool copy = false) {
@@ -67,34 +82,36 @@ public:
         unique_ptr<TextureView> view;
         const bool useCopy = copy && desc.Usage.HasFlag(TextureUse::CopyDestination);
         if (useCopy) {
-            test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = texture, .Before = TextureState::Undefined, .After = TextureState::CopyDestination}});
-            test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = texture, .Before = TextureState::CopyDestination, .After = TextureState::Present}});
+            test::Barrier(*record.Commands, {MakeTextureBarrier(texture, TextureSyncState::Undefined(), TextureSyncState::CopyDest())});
+            test::Barrier(*record.Commands, {MakeTextureBarrier(texture, TextureSyncState::CopyDest(), TextureSyncState::Present())});
         } else {
             view = DeviceRef.CreateTextureView({.Target = texture, .Dim = TextureDimension::Dim2D, .Format = desc.Format, .Range = {0, 1, 0, 1}, .Usage = TextureViewUsage::RenderTarget}).Release();
             ASSERT_TRUE(view);
-            test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = texture, .Before = TextureState::Undefined, .After = TextureState::RenderTarget}});
+            test::Barrier(*record.Commands, {MakeTextureBarrier(texture, TextureSyncState::Undefined(), TextureSyncState::RenderTarget())});
             const RenderPassColorAttachment color{view.get(), LoadAction::Clear, StoreAction::Store, {{0.25f, 0.5f, 0.75f, 1.0f}}};
             auto pass = record.Commands->BeginRenderPass({.Colors = std::span{&color, 1}, .Width = desc.Width, .Height = desc.Height}).Release();
             ASSERT_TRUE(pass);
             record.Commands->EndRenderPass(std::move(pass));
-            auto state = TextureState::RenderTarget;
+            auto state = TextureSyncState::RenderTarget();
             if (readback) {
-                test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = texture, .Before = state, .After = TextureState::CopySource}});
+                test::Barrier(*record.Commands, {MakeTextureBarrier(texture, state, TextureSyncState::CopySource())});
                 record.Commands->CopyTextureToBuffer(readback.Get(), 0, texture, {0, 1, 0, 1});
-                test::Barrier(*record.Commands, {BarrierBufferDescriptor{.Target = readback.Get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
-                state = TextureState::CopySource;
+                test::Barrier(*record.Commands, {MakeBufferBarrier(readback.Get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
+                state = TextureSyncState::CopySource();
             }
-            test::Barrier(*record.Commands, {BarrierTextureDescriptor{.Target = texture, .Before = state, .After = TextureState::Present}});
+            test::Barrier(*record.Commands, {MakeTextureBarrier(texture, state, TextureSyncState::Present())});
         }
         record.Commands->End();
         CommandBuffer* commands[]{record.Commands.get()};
-        VulkanBinarySemaphore* signal = Releases.empty() ? nullptr : Releases[image.BackBufferIndex].get();
-        VulkanBinarySemaphoreWaitDescriptor wait{Acquire.get(), useCopy ? PipelineStage::Copy : PipelineStage::ColorAttachment};
-        ASSERT_TRUE(Queue.Submit({.CmdBuffers = commands,
-                                  .VulkanWaitSemaphores = {&wait, Acquire ? 1u : 0u},
-                                  .VulkanSignalSemaphores = {&signal, signal ? 1u : 0u}}));
         SwapChainPresentDescriptor present{};
-        if (signal) present.Vulkan = VulkanPresentOptions{.WaitSemaphore = signal};
+        if (Vulkan) {
+            VulkanBinarySemaphore* signal = Releases[image.BackBufferIndex].get();
+            const VulkanBinarySemaphoreWaitDescriptor wait{Acquire.get(), useCopy ? PipelineStage::Copy : PipelineStage::ColorAttachment};
+            ASSERT_TRUE(Vulkan->Submit(&Queue, {.CmdBuffers = commands}, {.WaitSemaphores = {&wait, 1}, .SignalSemaphores = {&signal, 1}}));
+            present.Vulkan = VulkanPresentOptions{.WaitSemaphore = signal};
+        } else {
+            ASSERT_TRUE(Queue.Submit({.CmdBuffers = commands}));
+        }
         LastPresent = Chain->Present(present);
         Queue.Wait();
         record.Allocator->Reset();
@@ -102,6 +119,7 @@ public:
     Device& DeviceRef;
     CommandQueue& Queue;
     Nullable<SwapChainExtension*> Extension;
+    Nullable<VulkanExtension*> Vulkan;
     unique_ptr<VulkanBinarySemaphore> Acquire;
     vector<unique_ptr<VulkanBinarySemaphore>> Releases;
     unique_ptr<SwapChain> Chain;
@@ -128,7 +146,7 @@ protected:
         ASSERT_TRUE(_window);
         ASSERT_TRUE(SetWindowPos(_window, HWND_BOTTOM, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
         Pump();
-        _resources = make_unique<PresentationResources>(GetDevice());
+        _resources = make_unique<SwapChainTestResources>(GetDevice());
         _request = {.PresentQueue = &_resources->Queue, .Surface = {NativeSurfaceType::Win32, nullptr, _window}, .Width = 128, .Height = 96};
     }
     void TearDown() override {
@@ -145,7 +163,7 @@ protected:
     }
     HWND _window{};
     SwapChainDescriptor _request;
-    unique_ptr<PresentationResources> _resources;
+    unique_ptr<SwapChainTestResources> _resources;
 };
 
 TEST_P(SwapChainBackBufferTest, PresentsAcrossRecreationWithPerImageSemaphores) {
@@ -164,13 +182,43 @@ TEST_P(SwapChainBackBufferTest, PresentsAcrossRecreationWithPerImageSemaphores) 
     EXPECT_GT(_resources->SuccessfulPresents, 0u) << "Native presentation unavailable on this desktop, status " << _resources->LastPresent.NativeStatusCode;
 }
 
-TEST_P(SwapChainBackBufferTest, RawExtensionRejectsAWrappedQueueBeforeNativeCalls) {
-    auto& raw = *static_cast<Device*>(detail::UnwrapValidationObject(&GetDevice()).Get());
-    ASSERT_NE(&raw, &GetDevice());
-    const auto ext = raw.GetExtension<SwapChainExtension>();
+TEST_P(SwapChainBackBufferTest, ValidationRejectsRawQueuesAndForeignOptionsBeforeNativeCalls) {
+    const auto ext = GetDevice().GetExtension<SwapChainExtension>();
     ASSERT_TRUE(ext);
-    EXPECT_EQ(ext->QuerySurfaceSupport(_request.PresentQueue, _request.Surface).Status, SwapChainResultCode::InvalidArgument);
-    EXPECT_EQ(ext->CreateSwapChain(_request).Status, SwapChainResultCode::InvalidArgument);
+    auto request = _request;
+    request.PresentQueue = static_cast<CommandQueue*>(detail::UnwrapValidationObject(_request.PresentQueue).Get());
+    ASSERT_NE(request.PresentQueue, _request.PresentQueue);
+    EXPECT_EQ(ext->QuerySurfaceSupport(request.PresentQueue, request.Surface).Status, SwapChainResultCode::InvalidArgument);
+    EXPECT_EQ(ext->CreateSwapChain(request).Status, SwapChainResultCode::InvalidArgument);
+    request = _request;
+    if (GetParam() == GpuBackend::D3D12) {
+        request.Vulkan.emplace();
+    } else {
+        request.D3D12.emplace();
+    }
+    EXPECT_EQ(ext->CreateSwapChain(request).Status, SwapChainResultCode::InvalidArgument);
+    EXPECT_EQ(TakeRhiValidationErrors(), 3u);
+}
+
+TEST_P(SwapChainBackBufferTest, ValidatesBufferCountAndLatencyArguments) {
+    auto request = _request;
+    request.BackBufferCount = GetParam() == GpuBackend::D3D12 ? 1u : 0u;
+    auto ext = GetDevice().GetExtension<SwapChainExtension>();
+    ASSERT_TRUE(ext);
+    EXPECT_EQ(ext->CreateSwapChain(request).Status, SwapChainResultCode::InvalidArgument);
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    if (const auto latency = GetDevice().GetExtension<LowLatencyExtension>()) {
+        ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
+        auto* chain = _resources->Chain.get();
+        auto* raw = static_cast<SwapChain*>(detail::UnwrapValidationObject(chain).Get());
+        EXPECT_FALSE(latency->SetSleepMode(raw, {}));
+        EXPECT_EQ(latency->Sleep(raw), SwapChainResultCode::InvalidArgument);
+        latency->SetMarker(chain, 0, LatencyMarker::SimulationStart);
+        latency->SetMarker(chain, 1, static_cast<LatencyMarker>(255));
+        EXPECT_EQ(latency->GetTimings(raw, {}), 0u);
+        EXPECT_EQ(latency->GetTimings(chain, {}), 0u);
+        EXPECT_EQ(TakeRhiValidationErrors(), 5u);
+    }
 }
 
 TEST_P(SwapChainBackBufferTest, OnlyTheLiveChainPreventsDeviceDestruction) {
@@ -248,11 +296,7 @@ TEST_P(SwapChainBackBufferTest, AvailableHighPrecisionFormatsCreateTheirDefaultR
         if (created.Status == SwapChainResultCode::Unsupported) continue;
         ASSERT_TRUE(created.Value) << format_as(format) << " " << created.NativeStatusCode;
         _resources->Chain = created.Value.Release();
-        if (GetParam() == GpuBackend::Vulkan) {
-            _resources->Acquire = GetDevice().CreateVulkanBinarySemaphore().Release();
-            for (uint32_t i = 0; i < _resources->Chain->GetBackBufferCount(); ++i)
-                _resources->Releases.push_back(GetDevice().CreateVulkanBinarySemaphore().Release());
-        }
+        ASSERT_NO_FATAL_FAILURE(_resources->CreateSemaphores());
         auto image = _resources->Chain->Acquire({2000, _resources->Acquire.get()});
         ASSERT_TRUE(HasImage(image.Status));
         const auto expected = format == SwapChainFormat::BT709_G10_16BIT ? TextureFormat::RGBA16_FLOAT : TextureFormat::RGB10A2_UNORM;
@@ -422,7 +466,7 @@ TEST_P(LinuxPresentationTest, PresentsAndRecreatesOnSelectedProtocol) {
         surface.Display = display.get();
     }
 #endif
-    PresentationResources resources{*device};
+    SwapChainTestResources resources{*device};
     SwapChainDescriptor requested{.PresentQueue = &queue, .Surface = surface, .Width = 160, .Height = 120};
     ASSERT_NO_FATAL_FAILURE(resources.Create(requested));
     pump->DispatchEvents();

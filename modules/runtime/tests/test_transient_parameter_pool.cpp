@@ -1,5 +1,11 @@
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
+#include <optional>
+#include <span>
+#include <gtest/gtest.h>
+#include <radray/types.h>
+#include <radray/gpu/types.h>
+
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/frame_slot.h>
 #include <radray/runtime/transient_parameter_pool.h>
@@ -139,6 +145,50 @@ public:
 private:
     ParameterSetProbe& _probe;
 };
+
+TEST(TransientParameterPoolFakeTest, CrossFrameReuseRequiresEveryIdentityToBeStableAndNonzero) {
+    class IdentifiedBuffer final : public test::FakeBuffer {
+    public:
+        explicit IdentifiedBuffer(uint64_t id) : FakeBuffer(256, gpu::BufferUse::CBuffer), Id(id) {}
+        uint64_t GetBindingIdentity() const noexcept override { return Id; }
+        uint64_t Id;
+    };
+    ParameterSetProbe probe;
+    ParameterPoolFakeDevice device{probe};
+    device.Capabilities.CanRetainParameterBindings = true;
+    auto layout = make_shared<FakeBindingGroupLayout>();
+    IdentifiedBuffer fixed{10};
+    std::optional<IdentifiedBuffer> changing;
+    TransientParameterSetPool pool{device};
+    const auto acquire = [&]() {
+        const array bindings{TransientParameterBinding{0, 0, gpu::ShaderBufferBinding{&fixed, {0, 256}, 0}},
+                             TransientParameterBinding{1, 0, gpu::ShaderBufferBinding{&*changing, {0, 256}, 0}}};
+        return pool.AcquireParameterSet(layout, bindings).Get();
+    };
+    changing.emplace(11);
+    auto* first = acquire();
+    ASSERT_NE(first, nullptr);
+    pool.BeginFrame();
+    EXPECT_EQ(acquire(), first);
+    EXPECT_EQ(probe.FlushCalls, 1u);
+    EXPECT_EQ(probe.ResetCalls, 0u);
+
+    // Reconstruct at the same address, then exercise a resource without an identity twice.
+    for (uint64_t id : {12u, 0u, 0u, 13u}) {
+        pool.BeginFrame();
+        changing.emplace(id);
+        const auto writes = probe.SetCalls;
+        const auto flushes = probe.FlushCalls;
+        EXPECT_EQ(acquire(), first);
+        EXPECT_EQ(acquire(), first);
+        EXPECT_EQ(probe.SetCalls, writes + 2);
+        EXPECT_EQ(probe.FlushCalls, flushes + 1);
+    }
+    EXPECT_EQ(probe.CreatedSets, 1u);
+    pool.BeginFrame();
+    EXPECT_EQ(acquire(), first);
+    EXPECT_EQ(probe.FlushCalls, 5u);
+}
 
 TEST(TransientParameterPoolFakeTest, SortedAndUnsortedKeysSurviveFailedWritesAndRetry) {
     ParameterSetProbe probe;

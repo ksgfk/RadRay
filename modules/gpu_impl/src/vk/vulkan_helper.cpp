@@ -3,6 +3,7 @@
 #include <limits>
 
 #include <radray/platform.h>
+#include <radray/gpu/types.h>
 #include <radray/utility.h>
 
 #ifdef RADRAY_COMPILER_CLANG
@@ -115,6 +116,7 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .FillModeNonSolid = Requirement::Optional,
         .IndependentBlend = Requirement::Optional,
         .DualSrcBlend = Requirement::Optional,
+        .SampleRateShading = Requirement::Optional,
         .MultiDrawIndirect = Requirement::Optional,
         .DrawIndirectFirstInstance = Requirement::Optional,
         .SamplerAnisotropy = Requirement::Optional,
@@ -124,6 +126,7 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .TimelineSemaphore = Requirement::Required,
         .SamplerMirrorClampToEdge = Requirement::Optional,
         .SamplerFilterMinmax = Requirement::Optional,
+        .Multiview = Requirement::Optional,
         .ImagelessFramebuffer = Requirement::Optional,
         .SeparateDepthStencilLayouts = Requirement::Optional,
         .RectangularLines = Requirement::Optional};
@@ -149,6 +152,7 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("depthBiasClamp", requested.DepthBiasClamp, supported.Core.depthBiasClamp, core.depthBiasClamp);
     select("fillModeNonSolid", requested.FillModeNonSolid, supported.Core.fillModeNonSolid, core.fillModeNonSolid);
     select("independentBlend", requested.IndependentBlend, supported.Core.independentBlend, core.independentBlend);
+    select("sampleRateShading", requested.SampleRateShading, supported.Core.sampleRateShading, core.sampleRateShading);
     select("dualSrcBlend", requested.DualSrcBlend, supported.Core.dualSrcBlend, core.dualSrcBlend);
     select("multiDrawIndirect", requested.MultiDrawIndirect, supported.Core.multiDrawIndirect, core.multiDrawIndirect);
     select("drawIndirectFirstInstance", requested.DrawIndirectFirstInstance, supported.Core.drawIndirectFirstInstance, core.drawIndirectFirstInstance);
@@ -159,6 +163,7 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("timelineSemaphore", requested.TimelineSemaphore, supported.Vulkan12.timelineSemaphore, vulkan12.timelineSemaphore);
     select("samplerMirrorClampToEdge", requested.SamplerMirrorClampToEdge, supported.Vulkan12.samplerMirrorClampToEdge, vulkan12.samplerMirrorClampToEdge);
     select("samplerFilterMinmax", requested.SamplerFilterMinmax, supported.Vulkan12.samplerFilterMinmax, vulkan12.samplerFilterMinmax);
+    select("multiview", requested.Multiview, supported.Vulkan11.multiview, result.Enabled.Vulkan11.multiview);
     select("imagelessFramebuffer", requested.ImagelessFramebuffer, supported.Vulkan12.imagelessFramebuffer, vulkan12.imagelessFramebuffer);
     select("separateDepthStencilLayouts", requested.SeparateDepthStencilLayouts, supported.Vulkan12.separateDepthStencilLayouts, vulkan12.separateDepthStencilLayouts);
     select("rectangularLines", requested.RectangularLines, supported.RectangularLines, result.Enabled.RectangularLines);
@@ -175,6 +180,7 @@ std::string_view GetMissingDeviceFunctionVulkan(const VolkDeviceTable& functions
     if (!functions.vkBindImageMemory2) return "vkBindImageMemory2";
     if (!functions.vkCreateRenderPass2) return "vkCreateRenderPass2";
     if (!functions.vkCmdBeginRenderPass2) return "vkCmdBeginRenderPass2";
+    if (!functions.vkCmdNextSubpass2) return "vkCmdNextSubpass2";
     if (!functions.vkCmdEndRenderPass2) return "vkCmdEndRenderPass2";
     return {};
 }
@@ -197,10 +203,8 @@ std::optional<VkExtent2D> ResolveSwapChainExtent(VkExtent2D requested, const VkS
 }
 
 std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const GraphicsPipelineStateDescriptor& desc, const DeviceFeaturesVulkan& features, bool conservativeRasterization, bool strictLines) noexcept {
-    if (desc.Primitive.LineRasterization != LineRasterizationMode::Default) {
-        if (desc.Primitive.LineRasterization != LineRasterizationMode::RectangularNarrow) return "invalid line rasterization mode";
-        if (!features.SupportsNarrowQuadrilateralLines(strictLines)) return "narrow quadrilateral line rasterization is unsupported";
-    }
+    if (desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !features.SupportsNarrowQuadrilateralLines(strictLines))
+        return "narrow quadrilateral line rasterization is unsupported";
     if (desc.Primitive.UnclippedDepth && !features.Core.depthClamp) return "depth clamp is unsupported";
     if (desc.Primitive.Poly != PolygonMode::Fill && !features.Core.fillModeNonSolid) return "non-solid polygon mode is unsupported";
     if (desc.Primitive.Conservative && !conservativeRasterization) return "conservative rasterization is unsupported";
@@ -212,7 +216,6 @@ std::optional<std::string_view> GetUnsupportedGraphicsStateVulkan(const Graphics
         return factor == BlendFactor::Src1 || factor == BlendFactor::OneMinusSrc1 || factor == BlendFactor::Src1Alpha || factor == BlendFactor::OneMinusSrc1Alpha;
     };
     for (const auto& target : desc.ColorTargets) {
-        if (target.WriteMask.value() & ~uint32_t(ColorWrite::All)) return "invalid color write mask";
         if (!features.Core.independentBlend) {
             const auto& first = desc.ColorTargets.front();
             if (target.Blend != first.Blend || target.WriteMask != first.WriteMask) return "independent blend is unsupported";
@@ -254,20 +257,30 @@ TextureFormatBlockInfo GetTextureCopyBlockInfoVulkan(TextureFormat format, Textu
     return GetTextureFormatBlockInfo(format);
 }
 
-VkPipelineStageFlags ResolveShaderPipelineStagesVulkan(VkPipelineStageFlags stages, ShaderStages shaders, VkQueueFlags queueFlags) noexcept {
-    constexpr VkPipelineStageFlags mask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    if (!(stages & mask)) return stages;
-    VkPipelineStageFlags selected = 0;
-    if (shaders) {
-        if (shaders.HasFlag(ShaderStage::Vertex)) selected |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-        if (shaders.HasFlag(ShaderStage::Pixel)) selected |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        if (shaders.HasFlag(ShaderStage::Compute)) selected |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    } else {
-        if (queueFlags & VK_QUEUE_GRAPHICS_BIT) selected |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        if (queueFlags & VK_QUEUE_COMPUTE_BIT) selected |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        selected &= stages;
-    }
-    return selected ? (stages & ~mask) | selected : 0;
+bool AreAccessFlagsSupportedVulkan(VkPipelineStageFlags stages, VkAccessFlags access) noexcept {
+    // Vulkan 1.2 core stage/access flags. Extension-only bits require a
+    // feature contract outside this layout.
+    constexpr VkPipelineStageFlags coreStages = (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT << 1) - 1;
+    constexpr VkAccessFlags coreAccess = (VK_ACCESS_MEMORY_WRITE_BIT << 1) - 1;
+    if (!stages || (stages & ~coreStages) || (access & ~coreAccess)) return false;
+    constexpr auto shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+                             VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    constexpr auto tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (stages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) return true;
+    VkAccessFlags allowed = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+        stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | tests | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (stages & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) allowed |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (stages & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT) allowed |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    if (stages & shaders) allowed |= VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) allowed |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    if (stages & tests) allowed |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) allowed |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_TRANSFER_BIT) allowed |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (stages & VK_PIPELINE_STAGE_HOST_BIT) allowed |= VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    return !(access & ~allowed);
 }
 
 bool ArePipelineStagesSupportedVulkan(VkPipelineStageFlags stages, VkQueueFlags queueFlags) noexcept {
@@ -365,6 +378,7 @@ bool AreViewFormatsCompatibleVulkan(TextureFormat image, TextureFormat view, VkI
 
 VkImageUsageFlags MapImageViewUsageVulkan(TextureViewUsage usage) noexcept {
     switch (usage) {
+        case TextureViewUsage::PixelLocal: return VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         case TextureViewUsage::Resource: return VK_IMAGE_USAGE_SAMPLED_BIT;
         case TextureViewUsage::UnorderedAccess: return VK_IMAGE_USAGE_STORAGE_BIT;
         case TextureViewUsage::RenderTarget: return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -465,8 +479,32 @@ VkImageAspectFlags ImageFormatToAspectFlags(VkFormat v) noexcept {
     }
 }
 
+VkAccessFlags AccessToVulkan(AccessFlags access) noexcept {
+    using enum AccessFlag;
+    VkAccessFlags result{};
+    if (access.HasFlag(IndirectRead)) result |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (access.HasFlag(IndexRead)) result |= VK_ACCESS_INDEX_READ_BIT;
+    if (access.HasFlag(VertexRead)) result |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    if (access.HasFlag(ConstantRead)) result |= VK_ACCESS_UNIFORM_READ_BIT;
+    if (access & (ShaderRead | StorageRead)) result |= VK_ACCESS_SHADER_READ_BIT;
+    if (access.HasFlag(ShaderWrite)) result |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (access.HasFlag(PixelLocalRead)) result |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    if (access.HasFlag(ColorRead)) result |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    if (access.HasFlag(ColorWrite)) result |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (access.HasFlag(DepthStencilRead)) result |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    if (access.HasFlag(DepthStencilWrite)) result |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    if (access.HasFlag(CopyRead)) result |= VK_ACCESS_TRANSFER_READ_BIT;
+    if (access.HasFlag(CopyWrite)) result |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (access.HasFlag(HostRead)) result |= VK_ACCESS_HOST_READ_BIT;
+    if (access.HasFlag(HostWrite)) result |= VK_ACCESS_HOST_WRITE_BIT;
+    if (access.HasFlag(MemoryRead)) result |= VK_ACCESS_MEMORY_READ_BIT;
+    if (access.HasFlag(MemoryWrite)) result |= VK_ACCESS_MEMORY_WRITE_BIT;
+    return result;
+}
+
 VkPipelineStageFlags PipelineStagesToVulkan(PipelineStages stages) noexcept {
     VkPipelineStageFlags flags = 0;
+    if (stages.HasFlag(PipelineStage::Host)) flags |= VK_PIPELINE_STAGE_HOST_BIT;
     if (stages.HasFlag(PipelineStage::TopOfPipe)) flags |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (stages.HasFlag(PipelineStage::DrawIndirect)) flags |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     if (stages.HasFlag(PipelineStage::VertexInput)) flags |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
@@ -482,174 +520,46 @@ VkPipelineStageFlags PipelineStagesToVulkan(PipelineStages stages) noexcept {
     return flags;
 }
 
-VkAccessFlags BufferStateToAccessFlags(BufferStates v) noexcept {
-    VkAccessFlags access = 0;
-    if (v.HasFlag(BufferState::HostRead)) {
-        access |= VK_ACCESS_HOST_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::HostWrite)) {
-        access |= VK_ACCESS_HOST_WRITE_BIT;
-    }
-    if (v.HasFlag(BufferState::CopySource)) {
-        access |= VK_ACCESS_TRANSFER_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::CopyDestination)) {
-        access |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    }
-    if (v.HasFlag(BufferState::Index)) {
-        access |= VK_ACCESS_INDEX_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::Vertex)) {
-        access |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::CBuffer)) {
-        access |= VK_ACCESS_UNIFORM_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::ShaderRead)) {
-        access |= VK_ACCESS_SHADER_READ_BIT;
-    }
-    if (v.HasFlag(BufferState::UnorderedAccess)) {
-        access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    }
-    if (v.HasFlag(BufferState::Indirect)) {
-        access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-    }
-    return access;
-}
-
-VkPipelineStageFlags BufferStateToPipelineStageFlags(BufferStates v) noexcept {
-    VkPipelineStageFlags stage = 0;
-    if (v.HasFlag(BufferState::Undefined)) {
-        stage |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-    }
-    if (v.HasFlag(BufferState::Common)) {
-        stage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-    if (v.HasFlag(BufferState::HostRead) || v.HasFlag(BufferState::HostWrite)) {
-        stage |= VK_PIPELINE_STAGE_HOST_BIT;
-    }
-    if (v.HasFlag(BufferState::CopySource) || v.HasFlag(BufferState::CopyDestination)) {
-        stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    if (v.HasFlag(BufferState::Index) || v.HasFlag(BufferState::Vertex)) {
-        stage |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-    }
-    if (v.HasFlag(BufferState::CBuffer) || v.HasFlag(BufferState::ShaderRead) || v.HasFlag(BufferState::UnorderedAccess)) {
-        stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    }
-    if (v.HasFlag(BufferState::Indirect)) {
-        stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-    }
-    return stage;
-}
-
-VkAccessFlags TextureStateToAccessFlags(TextureStates v) noexcept {
-    if (v.HasFlag(TextureState::DepthReadStencilWrite) || v.HasFlag(TextureState::DepthWriteStencilRead))
-        return TextureStateToAccessFlags(TextureStateForAspect(v, TextureAspect::Depth)) | TextureStateToAccessFlags(TextureStateForAspect(v, TextureAspect::Stencil));
-    VkAccessFlags access = 0;
-    if (v.HasFlag(TextureState::CopySource) || v.HasFlag(TextureState::ResolveSource)) {
-        access |= VK_ACCESS_TRANSFER_READ_BIT;
-    }
-    if (v.HasFlag(TextureState::CopyDestination) || v.HasFlag(TextureState::ResolveDestination)) {
-        access |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    }
-    if (v.HasFlag(TextureState::ShaderRead)) {
-        access |= VK_ACCESS_SHADER_READ_BIT;
-    }
-    if (v.HasFlag(TextureState::RenderTarget)) {
-        access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    }
-    if (v.HasFlag(TextureState::AttachmentResolveDestination)) access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    if (v.HasFlag(TextureState::DepthRead) || v.HasFlag(TextureState::DepthWrite)) access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-    if (v.HasFlag(TextureState::DepthRead)) {
-        // Traditional read-only attachments still perform store operations with write access.
-        access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    }
-    if (v.HasFlag(TextureState::DepthWrite)) {
-        access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    }
-    if (v.HasFlag(TextureState::UnorderedAccess)) {
-        access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    }
-    return access;
-}
-
-VkPipelineStageFlags TextureStateToPipelineStageFlags(TextureStates v, bool isSrc) noexcept {
-    if (v.HasFlag(TextureState::DepthReadStencilWrite) || v.HasFlag(TextureState::DepthWriteStencilRead))
-        return TextureStateToPipelineStageFlags(TextureStateForAspect(v, TextureAspect::Depth), isSrc) | TextureStateToPipelineStageFlags(TextureStateForAspect(v, TextureAspect::Stencil), isSrc);
-    VkPipelineStageFlags stage = 0;
-    if (v.HasFlag(TextureState::CopySource) || v.HasFlag(TextureState::CopyDestination) ||
-        v.HasFlag(TextureState::ResolveSource) || v.HasFlag(TextureState::ResolveDestination)) {
-        stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    if (v.HasFlag(TextureState::ShaderRead)) {
-        stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    }
-    if (v.HasFlag(TextureState::AttachmentResolveDestination)) stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    if (v.HasFlag(TextureState::RenderTarget)) {
-        stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    }
-    if (v.HasFlag(TextureState::DepthRead) || v.HasFlag(TextureState::DepthWrite)) {
-        stage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    }
-    if (v.HasFlag(TextureState::UnorderedAccess)) {
-        stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    }
-    if (v.HasFlag(TextureState::Present)) {
-        stage |= isSrc ? (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
-                       : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    }
-    if (v.HasFlag(TextureState::Undefined) || v == TextureState::UNKNOWN) {
-        if (isSrc) {
-            stage |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        }
-    }
-    if (v.HasFlag(TextureState::Common)) {
-        stage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-    return stage;
-}
-
-VkImageLayout TextureStateToLayout(TextureStates v, TextureFormat format, TextureAspect aspect, bool separate) noexcept {
-    if (v.HasFlag(TextureState::AttachmentResolveDestination)) v = IsDepthStencilFormat(format) ? TextureStates{TextureState::DepthWrite} : TextureStates{TextureState::RenderTarget};
-    if (separate && (aspect == TextureAspect::Depth || aspect == TextureAspect::Stencil)) {
-        v = TextureStateForAspect(v, aspect);
-        if (v.HasFlag(TextureState::DepthWrite)) return aspect == TextureAspect::Depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
-        if (v.HasFlag(TextureState::DepthRead) || v.HasFlag(TextureState::ShaderRead)) return aspect == TextureAspect::Depth ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::DepthReadStencilWrite)) return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
-    if (v.HasFlag(TextureState::DepthWriteStencilRead)) return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
-    if (v.HasFlag(TextureState::Present)) {
-        return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    }
-    if (v.HasFlag(TextureState::CopySource) || v.HasFlag(TextureState::ResolveSource)) {
-        return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::CopyDestination) || v.HasFlag(TextureState::ResolveDestination)) {
-        return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::RenderTarget)) {
-        return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::DepthWrite)) {
-        return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::DepthRead)) {
-        return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::ShaderRead)) {
-        return IsDepthStencilFormat(format) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-    if (v.HasFlag(TextureState::UnorderedAccess) || v.HasFlag(TextureState::Common)) {
-        return VK_IMAGE_LAYOUT_GENERAL;
+VkImageLayout TextureLayoutToVulkan(TextureLayout layout, TextureFormat format, TextureAspect aspect, bool separate) noexcept {
+    using enum TextureLayout;
+    const bool plane = separate && (aspect == TextureAspect::Depth || aspect == TextureAspect::Stencil);
+    const bool depth = aspect == TextureAspect::Depth;
+    switch (layout) {
+        case Undefined: return VK_IMAGE_LAYOUT_UNDEFINED;
+        case Common:
+        case UnorderedAccess: return VK_IMAGE_LAYOUT_GENERAL;
+        case Present: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        case CopySource:
+        case ResolveSource: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        case CopyDest:
+        case ResolveDest: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        case RenderTarget: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        case AttachmentResolveDest:
+            if (!IsDepthStencilFormat(format)) return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            [[fallthrough]];
+        case DepthStencilWrite:
+            if (!plane) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            return depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+        case PixelLocalRead:
+        case ShaderRead:
+            if (!IsDepthStencilFormat(format)) return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            [[fallthrough]];
+        case DepthStencilRead:
+            if (!plane) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            return depth ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+        case DepthReadStencilWrite:
+            if (!plane) return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+            return depth ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+        case DepthWriteStencilRead:
+            if (!plane) return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+            return depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
     }
     return VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+VkImageLayout MapPixelLocalLayout(const TextureViewDescriptor& desc, TextureAspects aspects) noexcept {
+    if (desc.PixelLocalLayout == TextureLayout::ShaderRead) return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return TextureLayoutToVulkan(desc.PixelLocalLayout, desc.Format, static_cast<TextureAspect>(aspects.value()), desc.PixelLocalLayout == TextureLayout::PixelLocalRead);
 }
 
 VkImageLayout TextureViewUsageToLayout(TextureViewUsage v) noexcept {
@@ -661,6 +571,7 @@ VkImageLayout TextureViewUsageToLayout(TextureViewUsage v) noexcept {
         case TextureViewUsage::DepthReadStencilWrite: return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
         case TextureViewUsage::DepthWriteStencilRead: return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
         case TextureViewUsage::UnorderedAccess: return VK_IMAGE_LAYOUT_GENERAL;
+        case TextureViewUsage::PixelLocal:
         case TextureViewUsage::UNKNOWN: return VK_IMAGE_LAYOUT_UNDEFINED;
     }
     return VK_IMAGE_LAYOUT_UNDEFINED;

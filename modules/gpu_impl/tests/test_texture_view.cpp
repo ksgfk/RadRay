@@ -29,10 +29,27 @@ protected:
 
     void ToRenderTarget(Texture& texture) {
         auto recording = test::BeginRecording(GetDevice());
-        test::Barrier(*recording.Commands, {BarrierTextureDescriptor{.Target = &texture, .Before = TextureState::Undefined, .After = TextureState::RenderTarget}});
+        test::Barrier(*recording.Commands, {MakeTextureBarrier(&texture, TextureSyncState::Undefined(), TextureSyncState::RenderTarget())});
         test::SubmitAndWait(GetDevice(), recording);
     }
 };
+
+TEST_P(TextureViewTest, PixelLocalRequiresNativeSupportAndAnExplicitInputLayout) {
+    constexpr auto format = TextureFormat::RGBA8_UNORM;
+    auto image = CreateTexture(format, TextureUse::PixelLocal | TextureUse::Resource);
+    TextureViewDescriptor desc{image.get(), TextureDimension::Dim2D, format, {0, 1, 0, 1}, TextureViewUsage::PixelLocal, TextureLayout::PixelLocalRead};
+    if (GetDevice().GetCapabilities().Features.SupportsNativeTiledPass) {
+        auto view = GetDevice().CreateTextureView(desc);
+        ASSERT_TRUE(view);
+        EXPECT_EQ(view->GetDesc().PixelLocalLayout, desc.PixelLocalLayout);
+    } else {
+        ExpectRejected(desc);
+    }
+    desc.Usage = TextureViewUsage::Resource;
+    ExpectRejected(desc);
+    desc.PixelLocalLayout = TextureLayout::Undefined;
+    EXPECT_TRUE(GetDevice().CreateTextureView(desc));
+}
 
 TEST_P(TextureViewTest, FormatOfDifferentSizeIsRejected) {
     auto texture = CreateTexture(TextureFormat::RGBA8_UNORM, TextureUse::Resource);
@@ -72,7 +89,7 @@ TEST_P(TextureViewTest, SrgbViewEncodesIntoUnormTexture) {
     Clear(*view, {0.5f, 0.5f, 0.5f, 1.0f});
 
     // Linear 0.5 encodes to sRGB 188.
-    const auto texels = test::ReadTexture(GetDevice(), *texture, TextureState::RenderTarget);
+    const auto texels = test::ReadTexture(GetDevice(), *texture, TextureSyncState::RenderTarget());
     ASSERT_EQ(texels.size(), kTextureViewSize * kTextureViewSize * 4);
     for (size_t i = 0; i < texels.size(); i += 4) {
         for (size_t c = 0; c < 3; ++c) EXPECT_NEAR(static_cast<int>(texels[i + c]), 188, 1) << "byte " << i + c;
@@ -92,8 +109,8 @@ TEST_P(TextureViewTest, LayerViewWritesOnlyItsLayer) {
 
     const auto red = vector<uint32_t>(kTextureViewSize * kTextureViewSize, 0xff0000ff);
     const auto blue = vector<uint32_t>(kTextureViewSize * kTextureViewSize, 0xffff0000);
-    EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureState::RenderTarget, 0)), red);
-    EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureState::RenderTarget, 1)), blue);
+    EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureSyncState::RenderTarget(), 0)), red);
+    EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(device, *texture, TextureSyncState::RenderTarget(), 1)), blue);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, TextureViewTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);

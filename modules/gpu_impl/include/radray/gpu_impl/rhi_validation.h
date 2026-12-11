@@ -1,12 +1,32 @@
 #pragma once
 
+#include <optional>
 #include <string_view>
 #include <radray/gpu/swap_chain.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
+#ifdef RADRAY_ENABLE_VULKAN
+namespace radray::gpu::vulkan {
+struct SubpassTargetVulkan;
+struct RenderPassInstanceVulkan;
+struct SubpassDependencyVulkan;
+}  // namespace radray::gpu::vulkan
+#endif
+
 namespace radray::gpu::detail {
+
+#ifdef RADRAY_ENABLE_VULKAN
+bool ReportRenderPassError(Device& device, std::string_view operation, std::string_view reason) noexcept;
+Nullable<unique_ptr<GraphicsPipelineState>> CreateValidationSubpassPipeline(
+    Device& device, const GraphicsPipelineStateDescriptor& desc, const vulkan::SubpassTargetVulkan& target) noexcept;
+Nullable<unique_ptr<GraphicsCommandEncoder>> BeginValidationRenderPass(
+    CommandBuffer& command, const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept;
+// A null barrier advances the validation encoder and its attachment scope.
+bool RecordValidationSubpassCommand(GraphicsCommandEncoder& encoder, Nullable<const vulkan::SubpassDependencyVulkan*> barrier) noexcept;
+bool IsValidationSubpassValid(GraphicsCommandEncoder& encoder, std::optional<uint32_t> index) noexcept;
+#endif
 
 // 返回可借用的原生对象，已销毁的校验对象返回空。
 Nullable<GpuObject*> UnwrapValidationObject(GpuObject* object) noexcept;

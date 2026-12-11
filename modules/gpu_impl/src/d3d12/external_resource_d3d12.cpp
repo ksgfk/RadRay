@@ -2,9 +2,14 @@
 #include "../external_resource.h"
 
 #include <radray/logger.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/external_resource.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/validation.h>
 
 #include <limits>
+#include <span>
+#include <utility>
+#include <variant>
 
 #include <cstring>
 #include <radray/gpu_impl/backend/d3d12_impl.h>
@@ -45,25 +50,21 @@ bool SharedDefaultResource(ID3D12Resource* resource) noexcept {
     return SUCCEEDED(resource->GetHeapProperties(&heap, &flags)) && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
            heap.CreationNodeMask == 1 && heap.VisibleNodeMask == 1 && (flags & D3D12_HEAP_FLAG_SHARED) && !(flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
 }
-template <class Native, class Output, class Input>
-ExternalResult<Output> ExportObject(Input* input, std::string_view operation) noexcept {
-    auto* object = static_cast<Native*>(input);
-    string parameters;
-    if constexpr (std::is_same_v<Input, Buffer>)
-        parameters = radray::format("size={} usage={}", object->GetDesc().Size, object->GetDesc().Usage);
-    else if constexpr (std::is_same_v<Input, Texture>) {
-        const auto d = object->GetDesc();
-        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->ExternalInfo->AllowFormatReinterpretation);
-    }
-    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->ExternalInfo->HandleType));
-    auto handle = object->ExternalHandle.Duplicate();
-    if (auto* e = std::get_if<ExternalError>(&handle)) return Fail(operation, *e, parameters);
-    return Output{*object->ExternalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
-}
 }  // namespace
 
 ExternalResourceD3D12::ExternalResourceD3D12(DeviceD3D12* device) noexcept : _device(device) {}
+
+// D3D12 has no queue-family transfer. The caller records state transitions to/from COMMON separately.
+bool ExternalResourceD3D12::AcquireOwnership(CommandBuffer*, std::span<const ExternalResourceBarrier> barriers) noexcept {
+    return barriers.empty() || !_device->IsDeviceLost();
+}
+
+bool ExternalResourceD3D12::ReleaseOwnership(CommandBuffer*, std::span<const ExternalResourceBarrier> barriers) noexcept {
+    return barriers.empty() || !_device->IsDeviceLost();
+}
+
 ExternalResult<ExternalDeviceIdentity> ExternalResourceD3D12::GetDeviceIdentity() const noexcept {
+    if (_device->IsDeviceLost()) return ExternalError{"Device lost"};
     ExternalDeviceIdentity result;
     const auto nodes = _device->Device->GetNodeCount();
     if (nodes != 1) return ExternalError{radray::format("External resources require one D3D12 node; device has {} nodes", nodes)};
@@ -73,15 +74,16 @@ ExternalResult<ExternalDeviceIdentity> ExternalResourceD3D12::GetDeviceIdentity(
     return result;
 }
 ExternalSupport ExternalResourceD3D12::QueryBufferSupport(const BufferDescriptor& d, const ExternalResourceDescriptor& e) const noexcept {
-    if (d.Memory != MemoryType::DeviceLocal || !IsBufferMemoryUsageValid(d)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
+    if (d.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(d, _device->GetCapabilities().Limits)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
     if (e.HandleType != ExternalMemoryHandleType::D3D12Resource) return {false, false, {"D3D12 supports only D3D12_RESOURCE memory handles"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
-    if (_device->GetCapabilities().Limits.MaxBufferSize && d.Size > _device->GetCapabilities().Limits.MaxBufferSize) return {false, false, {"Buffer size exceeds the D3D12 device limit"}};
     return {true, true, {}};
 }
 ExternalSupport ExternalResourceD3D12::QueryTextureSupport(const TextureDescriptor& d, const ExternalTextureDescriptor& e) const noexcept {
-    if (d.Memory != MemoryType::DeviceLocal) return {false, false, {"External resources require DeviceLocal memory"}};
+    if (d.Hints.HasFlag(ResourceHint::Memoryless)) return {false, false, {"Memoryless textures cannot be shared"}};
+    auto [valid, reason] = ValidateTextureDescriptor(d, _device->GetCapabilities().Limits);
+    if (!valid) return {false, false, {std::move(reason)}};
     if (e.HandleType != ExternalMemoryHandleType::D3D12Resource) return {false, false, {"D3D12 supports only D3D12_RESOURCE memory handles"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
@@ -159,7 +161,7 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::CreateExportableTextu
     if (FAILED(hr)) return Fail("CreateExportableTexture", NativeError(hr, "ID3D12Device::CreateCommittedResource"), params);
     auto handle = Share(_device, native.Get());
     if (auto* error = std::get_if<ExternalError>(&handle)) return Fail("CreateExportableTexture", *error, params);
-    auto result = make_unique<TextureD3D12>(std::move(native), ComPtr<D3D12MA::Allocation>{});
+    auto result = make_unique<TextureD3D12>(_device, std::move(native), ComPtr<D3D12MA::Allocation>{});
     result->Dimension = desc.Dim;
     result->Format = desc.Format;
     result->Memory = desc.Memory;
@@ -191,12 +193,21 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceD3D12::CreateExportableFence(c
     result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(handle));
     return unique_ptr<Fence>{std::move(result)};
 }
-ExternalResult<ExternalBufferExport> ExternalResourceD3D12::ExportBuffer(Buffer* b) noexcept { return ExportObject<BufferD3D12, ExternalBufferExport>(b, "ExportBuffer"); }
-ExternalResult<ExternalTextureExport> ExternalResourceD3D12::ExportTexture(Texture* t) noexcept { return ExportObject<TextureD3D12, ExternalTextureExport>(t, "ExportTexture"); }
-ExternalResult<ExternalFenceExport> ExternalResourceD3D12::ExportFence(Fence* f) noexcept { return ExportObject<FenceD3D12, ExternalFenceExport>(f, "ExportFence"); }
+ExternalResult<ExternalBufferExport> ExternalResourceD3D12::ExportBuffer(Buffer* b) noexcept {
+    return gpu::detail::ExportExternalObject<BufferD3D12, ExternalBufferExport>(*_device, b, "ExportBuffer");
+}
+ExternalResult<ExternalTextureExport> ExternalResourceD3D12::ExportTexture(Texture* t) noexcept {
+    return gpu::detail::ExportExternalObject<TextureD3D12, ExternalTextureExport>(*_device, t, "ExportTexture");
+}
+ExternalResult<ExternalFenceExport> ExternalResourceD3D12::ExportFence(Fence* f) noexcept {
+    return gpu::detail::ExportExternalObject<FenceD3D12, ExternalFenceExport>(*_device, f, "ExportFence");
+}
 
 ExternalResult<unique_ptr<Buffer>> ExternalResourceD3D12::ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept {
     const auto params = radray::format("handleType={} size={} nativeSize={} usage={}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Descriptor.Size, info.NativeSize, info.Descriptor.Usage);
+    if (info.NativeSize < info.Descriptor.Size ||
+        (_device->GetCapabilities().Limits.MaxBufferSize && info.NativeSize > _device->GetCapabilities().Limits.MaxBufferSize))
+        return Fail("ImportBuffer", {"Invalid exported native buffer size"}, params);
     if (info.HandleType != ExternalMemoryHandleType::D3D12Resource) return Fail("ImportBuffer", {"D3D12 does not support the requested external handle type"}, params);
     if (handle.Kind != ExternalSystemHandleKind::Win32Handle || !handle.IsValid())
         return Fail("ImportBuffer", {"Invalid Win32 handle", ExternalNativeApi::Win32, ERROR_INVALID_HANDLE}, params);
@@ -238,7 +249,7 @@ ExternalResult<unique_ptr<Texture>> ExternalResourceD3D12::ImportTexture(Borrowe
     if (!Matches(d, MakeTextureResourceDesc(desc, info.AllowFormatReinterpretation), desc.Usage.HasFlag(TextureUse::Resource)) || !SharedDefaultResource(native.Get())) return Fail("ImportTexture", {"Exported texture metadata or native resource parameters do not match"}, params);
     if (info.SourceBackend == GpuBackend::D3D12 && (info.NativeFormat != uint32_t(d.Format) || info.NativeFlags != uint32_t(d.Flags) || info.NativeTiling != uint32_t(d.Layout) || info.Allocation.Size != _device->Device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes))
         return Fail("ImportTexture", {"Exported texture metadata or native resource parameters do not match"}, params);
-    auto result = make_unique<TextureD3D12>(std::move(native), ComPtr<D3D12MA::Allocation>{});
+    auto result = make_unique<TextureD3D12>(_device, std::move(native), ComPtr<D3D12MA::Allocation>{});
     result->Dimension = desc.Dim;
     result->Format = desc.Format;
     result->Memory = MemoryType::DeviceLocal;

@@ -13,6 +13,7 @@
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/bootstrap.h>
 #include <radray/gpu/types.h>
 
 // Shared GPU test fixture.
@@ -44,6 +45,8 @@ protected:
     Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true,
                                  uint32_t d3d12CopyQueueCount = 0);
 
+    bool FailOnNativeWarnings{false};
+    bool DisableSeparateDepthStencilLayouts{false};
     uint32_t TakeRhiValidationErrors() noexcept { return _rhiErrors.exchange(0); }
 
 private:
@@ -109,15 +112,15 @@ void Barrier(CommandBuffer& commands, std::initializer_list<ResourceBarrierDescr
 
 // Copies the buffer from the given state to a new readback buffer and waits.
 // The buffer is left in CopySource.
-vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferStates state, uint64_t size);
+vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferSyncState state, uint64_t size);
 
 // Copies one layer of a single-mip 2D color texture and returns tightly packed rows.
 // The texture is left in CopySource.
-vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, uint32_t layer = 0);
+vector<byte> ReadTexture(Device& device, Texture& texture, TextureSyncState state, uint32_t layer = 0);
 
 // Uploads tightly packed rows into the first mip and layer of a single-mip 2D color
 // texture from the given state and waits. The texture is left in CopyDestination.
-void UploadTexture(Device& device, Texture& texture, TextureStates state, std::span<const byte> texels);
+void UploadTexture(Device& device, Texture& texture, TextureSyncState state, std::span<const byte> texels);
 
 template <class T>
 std::span<const byte> AsBytes(const T& value) noexcept {

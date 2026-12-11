@@ -22,6 +22,8 @@
 #include <radray/hash.h>
 
 #include <radray/gpu_impl/backend/d3d12_helper.h>
+#include <radray/gpu/bootstrap.h>
+#include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu_impl/sampler_cache.h>
@@ -335,6 +337,15 @@ public:
     shared_ptr<detail::DiagnosticSession> Diagnostics;
 };
 
+class TiledPassExtensionD3D12 final : public TiledPassExtension {
+public:
+    explicit TiledPassExtensionD3D12(Device& owner) noexcept;
+    Nullable<shared_ptr<const TiledPassLayout>> CreateTiledPassLayout(const TiledPassLayoutDesc& desc, std::string_view name) override;
+
+private:
+    Device& _owner;
+};
+
 class DeviceD3D12 final : public Device {
 public:
     DeviceD3D12(
@@ -376,16 +387,12 @@ public:
 
     Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept override;
 
-    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override;
-
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override;
 
     Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept override;
 
     Nullable<unique_ptr<TextureView>> CreateTextureView(const TextureViewDescriptor& desc) noexcept override;
     Nullable<unique_ptr<TextureView>> CreateTextureView(const TextureViewDescriptor& desc, uint32_t volumeSlices) noexcept;
-
-    std::pair<bool, string> ValidateTextureView(const TextureViewDescriptor& desc) const;
 
     Nullable<unique_ptr<Shader>> CreateShader(const ShaderDescriptor& desc) noexcept override;
 
@@ -442,6 +449,7 @@ public:
     shared_ptr<detail::DiagnosticChannel> DiagnosticChannel;
 
 private:
+    TiledPassExtensionD3D12 _tiledPassExtension{*this};
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceD3D12> _externalResourceExtension;
     unique_ptr<LowLatencyExtension> _lowLatency;
@@ -683,6 +691,7 @@ public:
 
 class BufferD3D12 final : public Buffer {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     uint64_t BindingIdentity{};
     BufferD3D12(
         DeviceD3D12* device,
@@ -754,6 +763,7 @@ public:
 class TextureD3D12 final : public Texture {
 public:
     TextureD3D12(
+        DeviceD3D12* device,
         ComPtr<ID3D12Resource> tex,
         ComPtr<D3D12MA::Allocation> alloc) noexcept;
     ~TextureD3D12() noexcept override = default;
@@ -767,6 +777,7 @@ public:
     TextureDescriptor GetDesc() const noexcept override;
 
 public:
+    DeviceD3D12* Device;
     ComPtr<ID3D12Resource> Tex;
     ComPtr<D3D12MA::Allocation> Alloc;
     D3D12_RESOURCE_DESC RawDesc;
@@ -782,6 +793,7 @@ public:
 
 class TextureViewD3D12 final : public TextureView {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     uint64_t BindingIdentity{};
     TextureViewD3D12(
         DeviceD3D12* device,
@@ -1022,6 +1034,7 @@ public:
 
 class SamplerD3D12 final : public Sampler {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     SamplerD3D12(
         DeviceD3D12* device,
         CpuDescriptorHeapViewRAII heapView) noexcept;

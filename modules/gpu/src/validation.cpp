@@ -1,12 +1,123 @@
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/validation.h>
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <limits>
 
+#include <radray/gpu/types.h>
+#include <radray/inline_vector.h>
+#include <radray/types.h>
 #include <radray/logger.h>
 
 namespace radray::gpu {
+
+bool ValidBarrierScope(PipelineStages stages, AccessFlags access, PipelineStages queueStages) noexcept {
+    using A = AccessFlag;
+    using P = PipelineStage;
+    if (stages & ~(queueStages | P::Host)) return false;
+    if (!stages) return !access;
+    AccessFlags allowed = A::MemoryRead | A::MemoryWrite;
+    if (stages.HasFlag(P::AllCommands)) stages |= queueStages;
+    if (stages.HasFlag(P::AllGraphics)) stages |= P::DrawIndirect | P::VertexInput | P::VertexShader | P::PixelShader | P::DepthStencil | P::ColorAttachment;
+    if (stages.HasFlag(P::VertexInput)) allowed |= A::VertexRead | A::IndexRead;
+    if (stages.HasFlag(P::DrawIndirect)) allowed |= A::IndirectRead;
+    if (stages & (P::VertexShader | P::PixelShader | P::ComputeShader)) allowed |= A::ConstantRead | A::ShaderRead | A::StorageRead | A::ShaderWrite;
+    if (stages.HasFlag(P::PixelShader)) allowed |= A::PixelLocalRead;
+    if (stages.HasFlag(P::DepthStencil)) allowed |= A::DepthStencilRead | A::DepthStencilWrite;
+    if (stages.HasFlag(P::ColorAttachment)) allowed |= A::ColorRead | A::ColorWrite;
+    if (stages.HasFlag(P::Copy)) allowed |= A::CopyRead | A::CopyWrite;
+    if (stages.HasFlag(P::Host)) allowed |= A::HostRead | A::HostWrite;
+    return !(access & ~allowed);
+}
+
+bool BufferAccessMatchesUsage(AccessFlags access, BufferUses usage) noexcept {
+    using enum AccessFlag;
+    using U = BufferUse;
+    if (access & (StorageRead | ShaderWrite)) return !(access & ~(StorageRead | ShaderWrite)) && usage.HasFlag(U::UnorderedAccess);
+    if (access & (MemoryRead | MemoryWrite)) return !(access & ~(MemoryRead | MemoryWrite));
+    if (access.HasFlag(CopyWrite)) return access == CopyWrite && usage.HasFlag(U::CopyDestination);
+    if (access.HasFlag(HostWrite)) return access == HostWrite && usage.HasFlag(U::MapWrite);
+    if (access.HasFlag(HostRead)) return access == HostRead && usage.HasFlag(U::MapRead);
+    if (access & ~(CopyRead | VertexRead | IndexRead | ConstantRead | IndirectRead | ShaderRead)) return false;
+    return (!access.HasFlag(CopyRead) || usage.HasFlag(U::CopySource)) &&
+           (!access.HasFlag(VertexRead) || usage.HasFlag(U::Vertex)) &&
+           (!access.HasFlag(IndexRead) || usage.HasFlag(U::Index)) &&
+           (!access.HasFlag(ConstantRead) || usage.HasFlag(U::CBuffer)) &&
+           (!access.HasFlag(IndirectRead) || usage.HasFlag(U::Indirect)) &&
+           (!access.HasFlag(ShaderRead) || usage.HasFlag(U::Resource));
+}
+
+bool TextureSyncMatchesUsage(TextureSyncState state, TextureUses usage, bool source) noexcept {
+    using enum TextureLayout;
+    using A = AccessFlag;
+    using U = TextureUse;
+    const auto access = state.Access;
+    AccessFlags allowed{};
+    TextureUses required{};
+    switch (state.Layout) {
+        case Undefined: return !access;
+        case Common: allowed = A::MemoryRead | A::MemoryWrite; break;
+        case Present: break;
+        case CopySource:
+        case ResolveSource:
+            required = U::CopySource;
+            allowed = A::CopyRead;
+            break;
+        case CopyDest:
+        case ResolveDest:
+            required = U::CopyDestination;
+            allowed = A::CopyWrite;
+            break;
+        case AttachmentResolveDest:
+            if (!(usage & (U::RenderTarget | U::DepthStencilWrite))) return false;
+            allowed = A::ColorWrite | A::DepthStencilWrite;
+            break;
+        case RenderTarget:
+            required = U::RenderTarget;
+            allowed = A::ColorRead | A::ColorWrite;
+            break;
+        case UnorderedAccess:
+            required = U::UnorderedAccess;
+            allowed = A::StorageRead | A::ShaderWrite;
+            break;
+        case ShaderRead:
+            required = U::Resource;
+            allowed = A::ShaderRead;
+            break;
+        case PixelLocalRead:
+            required = U::PixelLocal;
+            allowed = A::PixelLocalRead;
+            break;
+        case DepthStencilWrite:
+            required = U::DepthStencilWrite;
+            allowed = A::DepthStencilRead | A::DepthStencilWrite;
+            break;
+        case DepthReadStencilWrite:
+        case DepthWriteStencilRead:
+            required |= U::DepthStencilWrite;
+            allowed |= A::DepthStencilWrite;
+            [[fallthrough]];
+        case DepthStencilRead:
+            required |= U::DepthStencilRead;
+            allowed |= A::DepthStencilRead | A::ShaderRead | A::PixelLocalRead;
+            break;
+        default: return false;
+    }
+    if ((required & ~usage) || (access.HasFlag(A::ShaderRead) && !usage.HasFlag(U::Resource)) ||
+        (access.HasFlag(A::PixelLocalRead) && !usage.HasFlag(U::PixelLocal))) return false;
+    if (access & (A::MemoryRead | A::MemoryWrite)) return !(access & ~(A::MemoryRead | A::MemoryWrite));
+    if (!(access & ~allowed)) return true;
+    // The source scope of a native pass describes its attachment accesses,
+    // independently of the final layout transition performed by the pass.
+    if (!source) return false;
+    // Input-only attachments also perform implicit loads and stores.
+    const bool input = access.HasFlag(A::PixelLocalRead);
+    if (access & (A::ColorRead | A::ColorWrite))
+        return (input || usage.HasFlag(U::RenderTarget)) && !(access & ~(A::ColorRead | A::ColorWrite | A::PixelLocalRead));
+    if (!input && !(usage & (U::DepthStencilRead | U::DepthStencilWrite))) return false;
+    return !(access & ~(A::DepthStencilRead | A::DepthStencilWrite | A::PixelLocalRead));
+}
 
 std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDescriptor& desc, Device& device) noexcept {
     if ((desc.Colors.empty() && !desc.DepthStencil) || !desc.Width || !desc.Height || !desc.Layers ||
@@ -17,11 +128,22 @@ std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDesc
     const auto validStore = [](StoreAction value) { return value == StoreAction::Store || value == StoreAction::Discard; };
     AttachmentSignature signature;
     uint32_t samples = 0;
-    size_t validatedColors = 0;
-    const auto validate = [&](TextureView* view, TextureViewUsage usage, bool depth) {
+    // Keep one snapshot per attachment, including all eight colors, depth/stencil and resolves.
+    InlineVector<TextureViewDescriptor, 18> attachments;
+    const auto append = [&](const TextureViewDescriptor& view) {
+        for (const auto& old : attachments) {
+            if (old.Target == view.Target && old.Range.BaseMipLevel == view.Range.BaseMipLevel &&
+                old.Range.BaseArrayLayer < view.Range.BaseArrayLayer + view.Range.ArrayLayerCount &&
+                view.Range.BaseArrayLayer < old.Range.BaseArrayLayer + old.Range.ArrayLayerCount) return false;
+        }
+        attachments.push_back(view);
+        return true;
+    };
+    const auto validate = [&](TextureView* view, bool depth) {
         if (!view || !view->IsValid()) return false;
         const auto v = view->GetDesc();
-        if (!v.Target || !v.Target->IsValid() || v.Usage != usage || IsDepthStencilFormat(v.Format) != depth || v.Format == TextureFormat::UNKNOWN) return false;
+        if (!v.Target || !v.Target->IsValid() || IsDepthStencilFormat(v.Format) != depth || v.Format == TextureFormat::UNKNOWN) return false;
+        if (depth ? !IsDepthStencilViewUsage(v.Usage) : v.Usage != TextureViewUsage::RenderTarget) return false;
         const auto t = v.Target->GetDesc();
         if (v.Range.BaseMipLevel >= 32 || v.Range.BaseMipLevel >= t.MipLevels) return false;
         const auto layers = t.Dim == TextureDimension::Dim3D ? std::max(1u, t.DepthOrArraySize >> v.Range.BaseMipLevel) : v.Range.ArrayLayerCount;
@@ -30,36 +152,26 @@ std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDesc
             std::max(1u, t.Width >> v.Range.BaseMipLevel) < desc.Width || std::max(1u, t.Height >> v.Range.BaseMipLevel) < desc.Height || !t.SampleCount) return false;
         if ((t.SampleCount & (t.SampleCount - 1)) || t.SampleCount > 64 || (samples && samples != t.SampleCount)) return false;
         samples = t.SampleCount;
-        for (size_t index = 0; index < validatedColors; ++index) {
-            const auto old = desc.Colors[index].View->GetDesc();
-            if (old.Target == v.Target && old.Range.BaseMipLevel == v.Range.BaseMipLevel &&
-                old.Range.BaseArrayLayer < v.Range.BaseArrayLayer + v.Range.ArrayLayerCount && v.Range.BaseArrayLayer < old.Range.BaseArrayLayer + old.Range.ArrayLayerCount) return false;
-        }
-        return true;
+        return append(v);
     };
     for (const auto& color : desc.Colors) {
-        if (!validLoad(color.Load) || !validStore(color.Store)) return std::nullopt;
-        if (!validate(color.View, TextureViewUsage::RenderTarget, false)) return std::nullopt;
-        signature.Colors.push_back(color.View->GetDesc().Format);
-        ++validatedColors;
+        if (!validLoad(color.Load) || !validStore(color.Store) || !validate(color.View, false)) return std::nullopt;
+        signature.Colors.push_back(attachments.back().Format);
     }
     if (desc.DepthStencil) {
         const auto& d = *desc.DepthStencil;
-        if (!validLoad(d.DepthLoad) || !validStore(d.DepthStore)) return std::nullopt;
-        if (!d.View || !IsDepthStencilViewUsage(d.View->GetDesc().Usage) || !validate(d.View, d.View->GetDesc().Usage, true)) return std::nullopt;
-        const auto format = d.View->GetDesc().Format;
+        if (!validLoad(d.DepthLoad) || !validStore(d.DepthStore) || !validate(d.View, true)) return std::nullopt;
+        const auto& view = attachments.back();
+        const auto format = view.Format;
         const bool stencil = format == TextureFormat::D24_UNORM_S8_UINT || format == TextureFormat::D32_FLOAT_S8_UINT;
         if (stencil && (!validLoad(d.StencilLoad) || !validStore(d.StencilStore))) return std::nullopt;
-        if ((IsDepthReadOnly(d.View->GetDesc().Usage) && (d.DepthLoad != LoadAction::Load || d.DepthStore != StoreAction::Store)) ||
-            (stencil && IsStencilReadOnly(d.View->GetDesc().Usage) && (d.StencilLoad != LoadAction::Load || d.StencilStore != StoreAction::Store))) return std::nullopt;
+        if ((IsDepthReadOnly(view.Usage) && (d.DepthLoad != LoadAction::Load || d.DepthStore != StoreAction::Store)) ||
+            (stencil && IsStencilReadOnly(view.Usage) && (d.StencilLoad != LoadAction::Load || d.StencilStore != StoreAction::Store))) return std::nullopt;
         signature.DepthStencil = format;
     }
-    vector<TextureView*> attachments;
-    for (const auto& color : desc.Colors) attachments.push_back(color.View);
-    if (desc.DepthStencil) attachments.push_back(desc.DepthStencil->View);
-    const auto validateResolve = [&](TextureView* source, TextureView* target, ResolveMode depthMode, ResolveMode stencilMode) {
+    const auto validateResolve = [&](const TextureViewDescriptor& src, TextureView* target, ResolveMode depthMode, ResolveMode stencilMode) {
         if (!target || !target->IsValid()) return false;
-        const auto src = source->GetDesc(), dst = target->GetDesc();
+        const auto dst = target->GetDesc();
         if (!dst.Target || !dst.Target->IsValid() || dst.Format != src.Format) return false;
         const auto st = src.Target->GetDesc(), dt = dst.Target->GetDesc();
         const bool depth = IsDepthStencilFormat(src.Format);
@@ -83,19 +195,15 @@ std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDesc
                 if ((depthMode == ResolveMode::None || stencilMode == ResolveMode::None) ? !support.IndependentResolveNone : !support.IndependentResolve) return false;
             }
         }
-        for (const auto* oldView : attachments) {
-            const auto old = oldView->GetDesc();
-            if (old.Target == dst.Target && old.Range.BaseMipLevel == dst.Range.BaseMipLevel &&
-                old.Range.BaseArrayLayer < dst.Range.BaseArrayLayer + dst.Range.ArrayLayerCount && dst.Range.BaseArrayLayer < old.Range.BaseArrayLayer + old.Range.ArrayLayerCount) return false;
-        }
-        attachments.push_back(target);
-        return true;
+        return append(dst);
     };
-    for (const auto& color : desc.Colors)
-        if (color.ResolveTarget && !validateResolve(color.View, color.ResolveTarget.Get(), ResolveMode::None, ResolveMode::None)) return std::nullopt;
+    for (size_t i = 0; i < desc.Colors.size(); ++i) {
+        const auto target = desc.Colors[i].ResolveTarget;
+        if (target && !validateResolve(attachments[i], target.Get(), ResolveMode::None, ResolveMode::None)) return std::nullopt;
+    }
     if (desc.DepthStencil && desc.DepthStencil->Resolve) {
         const auto& resolve = *desc.DepthStencil->Resolve;
-        if (!validateResolve(desc.DepthStencil->View, resolve.Target, resolve.DepthMode, resolve.StencilMode)) return std::nullopt;
+        if (!validateResolve(attachments[desc.Colors.size()], resolve.Target, resolve.DepthMode, resolve.StencilMode)) return std::nullopt;
     }
     signature.Samples = samples;
     return signature;
@@ -218,15 +326,19 @@ std::pair<bool, std::string_view> ValidateTextureReadbackRegion(
 }
 
 bool IsValidTextureSupportQuery(const TextureSupportQuery& query) noexcept {
+    return query.Usage && AreTexturePropertiesCompatible(query);
+}
+
+bool AreTexturePropertiesCompatible(const TextureSupportQuery& query) noexcept {
     if (!EnumContains(query.Dimension) || query.Dimension == TextureDimension::UNKNOWN ||
         !EnumContains(query.Format) || query.Format == TextureFormat::UNKNOWN ||
-        !query.Usage || (query.Usage.value() & ~uint32_t{127}) != 0) {
+        (query.Usage.value() & ~((static_cast<uint32_t>(TextureUse::PixelLocal) << 1) - 1)) != 0) {
         return false;
     }
     const bool depthUsage = bool(query.Usage & (TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite));
     const bool depthFormat = IsDepthStencilFormat(query.Format);
     if (depthUsage && !depthFormat) return false;
-    if (IsBlockCompressedFormat(query.Format) && (depthUsage || (query.Usage & (TextureUse::RenderTarget | TextureUse::UnorderedAccess)))) return false;
+    if (IsBlockCompressedFormat(query.Format) && (query.Usage.HasFlag(TextureUse::PixelLocal) || depthUsage || (query.Usage & (TextureUse::RenderTarget | TextureUse::UnorderedAccess)))) return false;
     if (depthFormat && (query.Usage & (TextureUse::RenderTarget | TextureUse::UnorderedAccess))) return false;
     if (depthUsage && query.Dimension == TextureDimension::Dim3D) return false;
     return true;
@@ -235,6 +347,10 @@ bool IsValidTextureSupportQuery(const TextureSupportQuery& query) noexcept {
 bool BufferRangeFits(uint64_t bufferSize, BufferRange range) noexcept {
     return range.Offset < bufferSize && range.Size != 0 &&
            (range.Size == BufferRange::All() || range.Size <= bufferSize - range.Offset);
+}
+
+bool IsValidBufferDescriptor(const BufferDescriptor& desc, const DeviceLimits& limits) noexcept {
+    return desc.Size && (!limits.MaxBufferSize || desc.Size <= limits.MaxBufferSize) && IsBufferMemoryUsageValid(desc);
 }
 
 bool IsBufferMemoryUsageValid(const BufferDescriptor& desc) noexcept {
@@ -252,13 +368,10 @@ bool IsBufferMemoryUsageValid(const BufferDescriptor& desc) noexcept {
     return false;
 }
 
-std::pair<bool, string> ValidateTextureDescriptor(
-    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
-    if (!IsValidTextureSupportQuery({desc.Dim, desc.Format, desc.Usage})) {
-        return {false, "Dimension, Format or Usage is invalid or incompatible"};
-    }
-    if (desc.Memory != MemoryType::DeviceLocal || (desc.Hints & ~ResourceHints{ResourceHint::Dedicated})) {
-        return {false, "Texture Memory must be Device; only the Dedicated allocation hint is supported"};
+namespace {
+std::pair<bool, string> ValidateTextureShape(const TextureDescriptor& desc, const DeviceLimits& limits) {
+    if (desc.Memory != MemoryType::DeviceLocal || !ValidTextureHints(desc) || (desc.Hints & ~(ResourceHint::Dedicated | ResourceHint::Memoryless))) {
+        return {false, "Incompatible texture memory, usage or allocation hint"};
     }
     if (desc.Width == 0 || desc.Height == 0 || desc.DepthOrArraySize == 0 || desc.MipLevels == 0) {
         return {false, "Width, Height, DepthOrArraySize and MipLevels must be nonzero"};
@@ -280,7 +393,6 @@ std::pair<bool, string> ValidateTextureDescriptor(
          desc.Usage.HasFlag(TextureUse::UnorderedAccess))) {
         return {false, "MSAA requires 2D/2DArray, MipLevels=1 and no UnorderedAccess usage"};
     }
-    const auto& limits = capabilities.Limits;
     const uint32_t dimensionLimit = is1D ? limits.MaxTexture1DDimension : is3D ? limits.MaxTexture3DDimension
                                                                                : limits.MaxTexture2DDimension;
     if (desc.Width > dimensionLimit || desc.Height > dimensionLimit ||
@@ -291,12 +403,39 @@ std::pair<bool, string> ValidateTextureDescriptor(
     if (desc.MipLevels > static_cast<uint32_t>(std::bit_width(maxDimension))) {
         return {false, "MipLevels exceeds the complete mip chain for this extent"};
     }
+    return {true, {}};
+}
+}  // namespace
+
+std::pair<bool, string> ValidateTextureAllocation(
+    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
+    auto result = ValidateTextureShape(desc, capabilities.Limits);
+    if (!result.first) return result;
+    return ValidateTextureSupportLimits(desc, support);
+}
+
+std::pair<bool, string> ValidateTextureDescriptor(const TextureDescriptor& desc, const DeviceLimits& limits) {
+    if (!IsValidTextureSupportQuery({desc.Dim, desc.Format, desc.Usage})) {
+        return {false, "Dimension, Format or Usage is invalid or incompatible"};
+    }
+    return ValidateTextureShape(desc, limits);
+}
+
+std::pair<bool, string> ValidateTextureDescriptor(
+    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
+    auto result = ValidateTextureDescriptor(desc, capabilities.Limits);
+    if (!result.first) return result;
+    return ValidateTextureSupportLimits(desc, support);
+}
+
+std::pair<bool, string> ValidateTextureSupportLimits(const TextureDescriptor& desc, const TextureSupport& support) {
+    const bool is3D = desc.Dim == TextureDimension::Dim3D;
     if (!support.Supported || !support.SampleCounts.HasFlag(static_cast<SampleCount>(desc.SampleCount))) {
         return {false, "Dimension/Format/Usage/SampleCount is not supported by the device"};
     }
     if (desc.Width > support.MaxWidth || desc.Height > support.MaxHeight ||
         (is3D ? desc.DepthOrArraySize > support.MaxDepth : desc.DepthOrArraySize > support.MaxArrayLayers) ||
-        desc.MipLevels > support.MaxMipLevels) {
+        desc.MipLevels > support.MaxMipLevels || desc.MipLevels > std::numeric_limits<uint32_t>::digits) {
         return {false, "Extent, layers or mip count exceeds the format/usage support limits"};
     }
     uint64_t bytes = 0;
@@ -306,7 +445,7 @@ std::pair<bool, string> ValidateTextureDescriptor(
         const uint32_t factors[]{block.Columns(std::max(1u, desc.Width >> mip)), block.Rows(std::max(1u, desc.Height >> mip)),
                                  is3D ? std::max(1u, desc.DepthOrArraySize >> mip) : desc.DepthOrArraySize, desc.SampleCount};
         for (const auto factor : factors) {
-            if (mipBytes > std::numeric_limits<uint64_t>::max() / factor) return {false, "Texture size overflows uint64_t"};
+            if (!factor || mipBytes > std::numeric_limits<uint64_t>::max() / factor) return {false, "Texture size overflows uint64_t"};
             mipBytes *= factor;
         }
         if (mipBytes > support.MaxResourceSize || bytes > support.MaxResourceSize - mipBytes) {
@@ -318,8 +457,9 @@ std::pair<bool, string> ValidateTextureDescriptor(
 }
 
 std::pair<bool, string> ValidateTextureDescriptor(const TextureDescriptor& desc, const Device& device) {
-    const TextureSupportQuery query{desc.Dim, desc.Format, desc.Usage};
-    return ValidateTextureDescriptor(desc, device.GetCapabilities(), device.QueryTextureSupport(query));
+    auto result = ValidateTextureDescriptor(desc, device.GetCapabilities().Limits);
+    if (!result.first) return result;
+    return ValidateTextureSupportLimits(desc, device.QueryTextureSupport({desc.Dim, desc.Format, desc.Usage}));
 }
 
 }  // namespace radray::gpu

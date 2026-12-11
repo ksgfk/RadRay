@@ -17,6 +17,8 @@ void InitializeVulkanExternalFunctions(DeviceVulkan* device, std::span<const cha
 class ExternalResourceVulkan final : public ExternalResourceExtension {
 public:
     explicit ExternalResourceVulkan(DeviceVulkan* device) noexcept;
+    bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override;
+    bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override;
     ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override;
     ExternalSupport QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external) const noexcept override;
     ExternalSupport QueryTextureSupport(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) const noexcept override;
@@ -32,6 +34,7 @@ public:
     ExternalResult<unique_ptr<Fence>> ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept override;
 
 private:
+    bool RecordOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers, bool acquire) noexcept;
     DeviceVulkan* _device;
 };
 }  // namespace radray::gpu::vulkan

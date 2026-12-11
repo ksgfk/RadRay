@@ -28,7 +28,7 @@ bool Environment::IsOwnerThread() const noexcept {
 
 Nullable<unique_ptr<Environment>> Environment::Create(
     gpu::GpuBackend backend, bool validation,
-    std::string_view appName) noexcept {
+    [[maybe_unused]] std::string_view appName, [[maybe_unused]] bool gpuBasedValidation) noexcept {
     Nullable<gpu::InstanceVulkan*> instance = nullptr;
     auto cleanup = MakeScopeGuard([&]() noexcept {
 #if defined(RADRAY_ENABLE_VULKAN)
@@ -41,6 +41,7 @@ Nullable<unique_ptr<Environment>> Environment::Create(
         case gpu::GpuBackend::D3D12: {
             RADRAY_INFO_LOG("Environment: creating DXGI factory");
             gpu::DXGIFactoryDescriptor desc{};
+            desc.IsEnableGpuBasedValid = validation && gpuBasedValidation;
             desc.IsEnableDebugLayer = validation;
             if (validation) {
                 auto diagnostics = gpu::CreateDXGIDiagnosticContext();

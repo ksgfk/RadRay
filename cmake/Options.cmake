@@ -18,7 +18,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND RADRAY_BUILD_WINDOW AND NOT (RADRAY_E
 endif()
 option(RADRAY_BUILD_GPU_IMPL "Build the RadRay GPU implementations" ON)
 option(RADRAY_BUILD_SHADER "Build shader compilation, reflection, layouts and artifact decoding" ON)
-cmake_dependent_option(RADRAY_BUILD_RUNTIME "Build the RadRay runtime environment, device and scene storage" ON "RADRAY_BUILD_GPU_IMPL AND RADRAY_BUILD_SHADER" OFF)
+cmake_dependent_option(RADRAY_BUILD_RUNTIME "Build the RadRay runtime environment, device and scene storage" ON "RADRAY_BUILD_SHADER;RADRAY_BUILD_GPU_IMPL" OFF)
 cmake_dependent_option(RADRAY_ENABLE_NVAPI "Enable NVIDIA NVAPI support" ON "WIN32" OFF)
 cmake_dependent_option(RADRAY_ENABLE_D3D12 "Enable Direct3D 12 backend" ON "RADRAY_BUILD_GPU_IMPL AND WIN32" OFF)
 cmake_dependent_option(RADRAY_ENABLE_VULKAN "Enable Vulkan backend" ON "RADRAY_BUILD_GPU_IMPL" OFF)

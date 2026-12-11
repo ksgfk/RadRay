@@ -13,7 +13,10 @@
 #include <radray/runtime/mesh_pass_processor.h>
 #include <radray/viewport.h>
 #include <radray/types.h>
+#include <radray/gpu/external_resource.h>
 #include <radray/gpu/types.h>
+#include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 
@@ -22,6 +25,7 @@ namespace radray::test {
 
 class FakeBuffer : public gpu::Buffer {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     FakeBuffer(uint64_t size, gpu::BufferUses usage) noexcept : Desc{.Size = size, .Usage = usage} {}
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
@@ -96,6 +100,7 @@ private:
 
 class FakeTextureView final : public gpu::TextureView {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     FakeTextureView(gpu::TextureViewDescriptor desc, std::function<void()>& onDestroy) noexcept : Desc(desc), _onDestroy(onDestroy) {}
     ~FakeTextureView() noexcept override {
         if (_onDestroy) _onDestroy();
@@ -256,9 +261,54 @@ public:
     gpu::TimestampClockCalibrationResult GetTimestampClockCalibration() const noexcept override { return {}; }
 };
 
+class FakeTiledPassExtension final : public gpu::TiledPassExtension {
+public:
+    explicit FakeTiledPassExtension(gpu::Device& owner) noexcept;
+    Nullable<shared_ptr<const gpu::TiledPassLayout>> CreateTiledPassLayout(
+        const gpu::TiledPassLayoutDesc& desc, std::string_view name) override;
+
+private:
+    gpu::Device& _owner;
+};
+
+// Ownership tests supply only the two recording operations.
+class FakeExternalResourceExtensionBase : public gpu::ExternalResourceExtension {
+public:
+    gpu::ExternalResult<gpu::ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override;
+    gpu::ExternalSupport QueryBufferSupport(const gpu::BufferDescriptor&, const gpu::ExternalResourceDescriptor&) const noexcept override;
+    gpu::ExternalSupport QueryTextureSupport(const gpu::TextureDescriptor&, const gpu::ExternalTextureDescriptor&) const noexcept override;
+    gpu::ExternalSupport QueryFenceSupport(gpu::ExternalFenceHandleType) const noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Buffer>> CreateExportableBuffer(const gpu::BufferDescriptor&, const gpu::ExternalResourceDescriptor&) noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Texture>> CreateExportableTexture(const gpu::TextureDescriptor&, const gpu::ExternalTextureDescriptor&) noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Fence>> CreateExportableFence(const gpu::ExternalFenceDescriptor&) noexcept override;
+    gpu::ExternalResult<gpu::ExternalBufferExport> ExportBuffer(gpu::Buffer*) noexcept override;
+    gpu::ExternalResult<gpu::ExternalTextureExport> ExportTexture(gpu::Texture*) noexcept override;
+    gpu::ExternalResult<gpu::ExternalFenceExport> ExportFence(gpu::Fence*) noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Buffer>> ImportBuffer(gpu::BorrowedExternalHandle, const gpu::ExternalBufferInfo&) noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Texture>> ImportTexture(gpu::BorrowedExternalHandle, const gpu::ExternalTextureInfo&) noexcept override;
+    gpu::ExternalResult<unique_ptr<gpu::Fence>> ImportFence(gpu::BorrowedExternalHandle, const gpu::ExternalFenceInfo&) noexcept override;
+};
+
+class FakeVulkanExtensionBase : public gpu::VulkanExtension {
+public:
+    Nullable<IntrusivePtr<gpu::RenderPassReservation>> PrepareRenderPass(const gpu::RenderPassBeginDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(
+        gpu::CommandBuffer* command, const gpu::RenderPassBeginDescriptor& desc, gpu::RenderPassReservation& reservation) noexcept override;
+
+private:
+    class Reservation final : public gpu::RenderPassReservation {
+    public:
+        void Retain() noexcept override;
+        void Release() noexcept override;
+        size_t References{};
+    };
+    Reservation _reservation;
+};
+
 // 默认仅创建命令对象；上传测试可显式开启 host buffer 和纹理支持。
 class FakeDevice : public gpu::Device {
 public:
+    FakeDevice() noexcept;
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
     bool IsDeviceLost() const noexcept override { return Lost; }
@@ -283,7 +333,6 @@ public:
     }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::QueryPool>> CreateQueryPool(const gpu::QueryPoolDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Buffer>> CreateBuffer(const gpu::BufferDescriptor& desc) noexcept override {
         if (!EnableHostBuffers || BuffersUntilFailure == 0) return nullptr;
         if (BuffersUntilFailure > 0) --BuffersUntilFailure;
@@ -314,6 +363,7 @@ public:
 
     FakeQueue Queue;
     gpu::GpuDeviceCapabilities Capabilities{};
+    FakeTiledPassExtension Tiled{*this};
     std::function<void()> OnAllocatorReset;
     bool FailCommandBuffers{false};
     int32_t BuffersUntilFailure{-1};

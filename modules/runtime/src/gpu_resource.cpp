@@ -5,7 +5,7 @@
 #include <limits>
 
 #include <radray/runtime/rdg.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/validation.h>
 
 #include <radray/logger.h>
 
@@ -57,14 +57,14 @@ Nullable<IntrusivePtr<GpuBuffer>> GpuBuffer::Create(gpu::Device& device, const G
 
 GpuBuffer::GpuBuffer(const GpuBufferDescriptor& desc, unique_ptr<gpu::Buffer> buffer, Nullable<byte*> mapped, uint64_t alignment) noexcept
     : _desc(desc), _buffer(std::move(buffer)), _mapped(mapped), _alignment(alignment),
-      _submittedState(mapped ? gpu::BufferState::HostWrite : gpu::BufferState::Common) {}
+      _submittedState(mapped ? gpu::BufferSyncState::HostWrite() : gpu::BufferSyncState::Common()) {}
 
 GpuBuffer::~GpuBuffer() noexcept = default;
 gpu::Buffer* GpuBuffer::GetBuffer() const noexcept { return _buffer.get(); }
 const GpuBufferDescriptor& GpuBuffer::GetDesc() const noexcept { return _desc; }
 
-gpu::BufferStates GpuBuffer::GetSubmittedState() const noexcept { return _submittedState; }
-void GpuBuffer::CommitSubmittedState(gpu::BufferStates state) noexcept { _submittedState = state; }
+gpu::BufferSyncState GpuBuffer::GetSubmittedState() const noexcept { return _submittedState; }
+void GpuBuffer::CommitSubmittedState(gpu::BufferSyncState state) noexcept { _submittedState = state; }
 RDGBufferHandle ImportPersistentBorrowed(RDGBuilder& graph, GpuBuffer& buffer) { return graph.ImportPersistentBorrowed(buffer); }
 RDGBufferHandle ImportPersistentOwned(RDGBuilder& graph, const IntrusivePtr<GpuBuffer>& buffer) { return graph.ImportPersistentOwned(buffer); }
 
@@ -118,7 +118,7 @@ Nullable<IntrusivePtr<GpuTexture>> GpuTexture::Create(gpu::Device& device, const
 }
 
 GpuTexture::GpuTexture(const GpuTextureDescriptor& desc, unique_ptr<gpu::Texture> texture, unique_ptr<gpu::TextureView> view) noexcept
-    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)) {}
+    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)), _submittedStates(_texture->GetDesc()) {}
 
 GpuTexture::~GpuTexture() noexcept = default;
 gpu::Texture* GpuTexture::GetTexture() const noexcept { return _texture.get(); }
@@ -134,7 +134,7 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
     if (!range) return nullptr;
     canonical.Range = *range;
     std::lock_guard lock{_viewMutex};
-    if (_defaultView && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
+    if (_defaultView && canonical.PixelLocalLayout == gpu::TextureLayout::Undefined && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
         _defaultView->GetDesc().Range == canonical.Range) {
         RADRAY_PROFILE_COUNTER_INC(_viewHits);
         RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Hits", static_cast<int64_t>(_viewHits));
@@ -149,7 +149,7 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
     }
     RADRAY_PROFILE_COUNTER_INC(_viewMisses);
     RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Misses", static_cast<int64_t>(_viewMisses));
-    auto view = device.CreateTextureView({_texture.get(), canonical.Dim, canonical.Format, canonical.Range, canonical.Usage});
+    auto view = device.CreateTextureView({_texture.get(), canonical.Dim, canonical.Format, canonical.Range, canonical.Usage, canonical.PixelLocalLayout});
     if (!view) return nullptr;
     auto* result = _viewCache.emplace_back(canonical, view.Release()).second.get();
     RADRAY_PROFILE_COUNTER_INC(_viewCreates);
@@ -159,8 +159,10 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
 }
 const GpuTextureDescriptor& GpuTexture::GetDesc() const noexcept { return _desc; }
 
-gpu::TextureState GpuTexture::GetSubmittedState() const noexcept { return _submittedState; }
-void GpuTexture::CommitSubmittedState(gpu::TextureState state) noexcept { _submittedState = state; }
+TextureStateTable& GpuTexture::GetSubmittedStates() noexcept { return _submittedStates; }
+const TextureStateTable& GpuTexture::GetSubmittedStates() const noexcept { return _submittedStates; }
+std::optional<gpu::TextureSyncState> GpuTexture::GetSubmittedState() const noexcept { return _submittedStates.UniformState(); }
+void GpuTexture::CommitSubmittedState(gpu::TextureSyncState state) noexcept { _submittedStates.SetAll({state, state.IsDefined()}); }
 RDGTextureHandle ImportPersistentBorrowed(RDGBuilder& graph, GpuTexture& texture) { return graph.ImportPersistentBorrowed(texture); }
 RDGTextureHandle ImportPersistentOwned(RDGBuilder& graph, const IntrusivePtr<GpuTexture>& texture) { return graph.ImportPersistentOwned(texture); }
 

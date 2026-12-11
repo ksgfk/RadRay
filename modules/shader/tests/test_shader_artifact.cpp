@@ -160,7 +160,7 @@ DiagnosticResult<ShaderArtifactView> DecodeFixture(std::string_view name, Shader
     if (blob.size() >= sizeof(envelope)) {
         DecodeShaderMetadataEnvelope(std::span<const byte>{blob}.first(152), envelope);
     }
-    return DecodeShaderArtifact(blob, {.Target = target, .ExpectedGpuArtifact = envelope.GpuArtifact, .ExpectedToolchainIdentity = kShaderToolchainIdentity});
+    return DecodeShaderArtifact(blob, {.Target = target, .ExpectedGpuArtifact = envelope.GpuArtifact, .ExpectedToolchainIdentity = ShaderToolchainIdentityForSchema(envelope.SchemaVersion)});
 }
 
 std::string_view NameOf(const ShaderArtifactView& artifact, WireBlobRange range) {
@@ -413,7 +413,8 @@ TEST(RadRayShaderArtifact, BindingKindsUseSchema10CodesInBothDirections) {
         EXPECT_EQ(EncodeBindingKind(kind), wireCode) << wireCode;
     }
     EXPECT_FALSE(DecodeBindingKind(0));
-    EXPECT_FALSE(DecodeBindingKind(11));
+    EXPECT_EQ(DecodeBindingKind(11), gpu::BindingKind::Texture);
+    EXPECT_FALSE(DecodeBindingKind(12));
     EXPECT_FALSE(DecodeBindingKind(UINT32_MAX));
     EXPECT_FALSE(EncodeBindingKind(static_cast<Gpu>(10)));
     EXPECT_FALSE(EncodeBindingKind(static_cast<Gpu>(UINT32_MAX)));

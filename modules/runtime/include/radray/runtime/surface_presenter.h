@@ -110,7 +110,7 @@ public:
     uint32_t GetHeight() const noexcept;
     gpu::TextureFormat GetFormat() const noexcept;
     // 图提交或丢弃前会借用此图像；此期间须保留令牌。
-    RDGTextureHandle ImportToGraph(RDGBuilder& graph, gpu::TextureState initialState = gpu::TextureState::Undefined);
+    RDGTextureHandle ImportToGraph(RDGBuilder& graph, gpu::TextureSyncState initialState = gpu::TextureSyncState::Undefined());
 
 private:
     friend class SurfacePresenter;

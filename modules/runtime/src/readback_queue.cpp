@@ -10,7 +10,7 @@
 
 #include <radray/enum_flags.h>
 #include <radray/logger.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/validation.h>
 
 namespace radray {
 namespace {
@@ -92,7 +92,7 @@ bool AsyncReadbackQueue::EnqueueReservedBuffer(RDGBuilder& graph, uint64_t id, R
     const auto alignment = std::max<uint64_t>(1, _device.GetCapabilities().Limits.BufferCopyOffsetAlignment);
     if (request.Progress != State::Reserved || request.Info.Texture.Width || !desc || !desc->Usage.HasFlag(gpu::BufferUse::CopySource) ||
         offset % alignment || offset > desc->Size || size > desc->Size - offset) return false;
-    auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferStates{gpu::BufferState::HostRead});
+    auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferSyncState::HostRead());
     struct Copy {
         AsyncReadbackQueue* Queue;
         uint64_t Id, Epoch;
@@ -149,7 +149,7 @@ bool AsyncReadbackQueue::EnqueueReserved(RDGBuilder& graph, uint64_t id, RDGText
     if (!desc || request.Info.Texture != ReadbackTexturePlan{region.Width, region.Height, desc->Format, region.Depth}) return false;
     const gpu::TextureBufferCopyRegion transfer{region, 0, static_cast<uint32_t>(request.RowPitch)};
     if (!gpu::ValidateTextureReadbackRegion(*desc, request.Staging.Buffer->GetDesc(), transfer, _device.GetCapabilities().Limits).first) return false;
-    const auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferStates{gpu::BufferState::HostRead});
+    const auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferSyncState::HostRead());
     struct Copy {
         RDGBufferHandle Destination;
         AsyncReadbackQueue* Queue;
@@ -157,11 +157,7 @@ bool AsyncReadbackQueue::EnqueueReserved(RDGBuilder& graph, uint64_t id, RDGText
         RDGTextureHandle Source;
         gpu::TextureBufferCopyRegion Region;
     };
-    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer},
-        +[](const Copy& data, RDGCopyPassContext& context) noexcept {
-            return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region});
-        },
-        +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source).WriteBuffer(dst);
+    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer}, +[](const Copy& data, RDGCopyPassContext& context) noexcept { return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region}); }, +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source, {transfer.Source.ArrayLayer, 1, transfer.Source.MipLevel, 1}).WriteBuffer(dst);
     graph.MarkOutput(dst);
     request.Progress = State::Enqueued;
     _pendingGraph = &graph;
@@ -211,7 +207,7 @@ void AsyncReadbackQueue::MarkSubmitted(uint64_t value) noexcept {
         if (request.Progress != State::Enqueued) continue;
         request.Progress = State::Submitted;
         request.Fence = value;
-        request.Staging.LastState = gpu::BufferState::HostRead;
+        request.Staging.LastState = gpu::BufferSyncState::HostRead();
     }
     _pendingGraph = nullptr;
     if (++_batchEpoch == 0) RADRAY_ABORT("AsyncReadbackQueue: batch epochs exhausted");

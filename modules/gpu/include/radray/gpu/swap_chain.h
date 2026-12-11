@@ -13,6 +13,8 @@
 
 namespace radray::gpu {
 
+class VulkanBinarySemaphore;
+
 enum class NativeSurfaceType : int32_t {
     Unknown,
     Win32,   // Display = nullptr,          Handle = HWND
@@ -204,10 +206,13 @@ struct SwapChainPresentResult {
 };
 
 // Back buffers are borrowed. Finish native presentation and rendering before releasing the chain.
+// Supply only the options for this backend. D3D12 Acquire reports the current buffer.
+// Vulkan requires a live acquisition semaphore from the same device. Present or release
+// the acquired image before reacquiring. Nonzero Vulkan present IDs must increase on
+// the chain. A retired chain cannot acquire new images.
 class SwapChain : public GpuObject, public IDebugName {
 public:
     ~SwapChain() noexcept override = default;
-    GpuObjectTags GetTag() const noexcept final;
 
     virtual uint32_t GetBackBufferCount() const noexcept = 0;
     // Returns the backend's current back buffer when available, or null otherwise.

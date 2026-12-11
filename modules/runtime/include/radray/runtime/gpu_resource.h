@@ -6,6 +6,7 @@
 
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
+#include <radray/runtime/texture_state_table.h>
 #include <radray/types.h>
 #include <radray/intrusive_ptr.h>
 
@@ -40,9 +41,9 @@ public:
     gpu::Buffer* GetBuffer() const noexcept;
     const GpuBufferDescriptor& GetDesc() const noexcept;
     // 已提交工作的整资源终态；首次提交前为创建初态，不表示 GPU 已完成或内容已初始化。
-    gpu::BufferStates GetSubmittedState() const noexcept;
+    gpu::BufferSyncState GetSubmittedState() const noexcept;
     // 仅更新元数据；调用方须在实际提交后按队列顺序发布与命令一致的终态，不发出屏障或等待。
-    void CommitSubmittedState(gpu::BufferStates state) noexcept;
+    void CommitSubmittedState(gpu::BufferSyncState state) noexcept;
 
     bool IsHostVisible() const noexcept;
     gpu::BufferMemoryProperties GetMemoryProperties() const noexcept;
@@ -59,7 +60,7 @@ private:
     unique_ptr<gpu::Buffer> _buffer;
     Nullable<byte*> _mapped;
     uint64_t _alignment;
-    gpu::BufferStates _submittedState;
+    gpu::BufferSyncState _submittedState;
 };
 
 struct GpuTextureDescriptor {
@@ -75,6 +76,7 @@ struct GpuTextureViewKey {
     gpu::TextureFormat Format{gpu::TextureFormat::UNKNOWN};
     gpu::SubresourceRange Range{gpu::SubresourceRange::AllSub()};
     gpu::TextureViewUsage Usage{gpu::TextureViewUsage::Resource};
+    gpu::TextureLayout PixelLocalLayout{gpu::TextureLayout::Undefined};
 
     friend bool operator==(const GpuTextureViewKey&, const GpuTextureViewKey&) noexcept = default;
 };
@@ -91,9 +93,13 @@ public:
     Nullable<gpu::TextureView*> GetOrCreateView(gpu::Device& device, const GpuTextureViewKey& key);
     const GpuTextureDescriptor& GetDesc() const noexcept;
     // 已提交工作的整资源终态；首次提交前为创建初态，不表示 GPU 已完成或内容已初始化。
-    gpu::TextureState GetSubmittedState() const noexcept;
+    TextureStateTable& GetSubmittedStates() noexcept;
+    const TextureStateTable& GetSubmittedStates() const noexcept;
+    // Returns nullopt if no single sync state represents all mip levels, layers and planes.
+    // GetSubmittedStates() preserves the full state and shader stages of each subresource.
+    std::optional<gpu::TextureSyncState> GetSubmittedState() const noexcept;
     // 仅更新元数据；全部子资源须处于此交接状态，调用方在实际提交后按队列顺序发布。
-    void CommitSubmittedState(gpu::TextureState state) noexcept;
+    void CommitSubmittedState(gpu::TextureSyncState state) noexcept;
 
 private:
     GpuTexture(const GpuTextureDescriptor& desc, unique_ptr<gpu::Texture> texture, unique_ptr<gpu::TextureView> view) noexcept;
@@ -106,7 +112,7 @@ private:
 #ifdef RADRAY_ENABLE_PROFILER
     uint64_t _viewHits{0}, _viewMisses{0}, _viewCreates{0};
 #endif
-    gpu::TextureState _submittedState{gpu::TextureState::Undefined};
+    TextureStateTable _submittedStates;
 };
 
 // Borrowed 由外部保活到命令存储重置；Owned 在登记时去重持有 wrapper 引用。

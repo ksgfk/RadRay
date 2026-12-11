@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include <radray/gpu/validation.h>
 #include <radray/profiler.h>
 #include <radray/runtime/gpu_resource.h>
 
@@ -39,12 +40,14 @@ void MappedBufferPages::Clear() noexcept {
 }
 
 std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryType memory, uint64_t size, uint64_t alignment,
-                                                                    uint64_t reservedSize, gpu::BufferStates reads) {
+                                                                    uint64_t reservedSize, gpu::BufferSyncState reads) {
     RADRAY_PROFILE_SCOPE_N("RadRay.MappedBufferPages.Allocate");
     if (!size) return UploadAllocation{};
-    constexpr auto allowed = gpu::BufferState::CopySource | gpu::BufferState::Vertex | gpu::BufferState::Index |
-                             gpu::BufferState::CBuffer | gpu::BufferState::ShaderRead | gpu::BufferState::Indirect;
-    if (!alignment || reservedSize < size || reservedSize > std::numeric_limits<size_t>::max() || !reads || (reads & ~allowed)) return std::nullopt;
+    using enum gpu::AccessFlag;
+    constexpr auto allowed = CopyRead | VertexRead | IndexRead | ConstantRead | ShaderRead | IndirectRead;
+    if (!alignment || reservedSize < size || reservedSize > std::numeric_limits<size_t>::max() ||
+        !reads.Access || (reads.Access & ~allowed) || !gpu::ValidBarrierScope(reads.Stages, reads.Access) ||
+        !gpu::BufferAccessMatchesUsage(reads.Access, _usage)) return std::nullopt;
     const auto allocate = [&](Page& page) -> std::optional<UploadAllocation> {
         const auto padding = (alignment - page.Cursor % alignment) % alignment;
         const auto capacity = page.Capacity;
@@ -53,7 +56,7 @@ std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryT
         if (!page.Cursor) page.DirtyBegin = offset;
         page.Cursor = offset + reservedSize;
         page.DirtyEnd = offset + size;
-        page.Reads |= reads;
+        page.Reads = gpu::MergeReadOnlyBufferSync(page.Reads, reads);
         return UploadAllocation{page.Buffer.get(), page.Data + offset, offset, size, reservedSize};
     };
     bool hasBasePage = false;

@@ -4,13 +4,19 @@
 #include "../external_resource.h"
 
 #include <radray/logger.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/inline_vector.h>
+#include <radray/gpu/external_resource.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/validation.h>
 
 #include <algorithm>
 #include <limits>
+#include <span>
+#include <variant>
 #include <utility>
 
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <vulkan/vulkan_core.h>
 
 #if defined(RADRAY_PLATFORM_LINUX)
 #include <cerrno>
@@ -417,34 +423,58 @@ ExternalResult<unique_ptr<ImageVulkan>> MakeImage(DeviceVulkan* device, const Te
     result->NativeUsage = create.usage;
     return result;
 }
-template <class Native, class Output, class Input>
-ExternalResult<Output> ExportObject(Input* input, std::string_view operation) noexcept {
-    auto* object = static_cast<Native*>(input);
-    string parameters;
-    if constexpr (std::is_same_v<Input, Buffer>)
-        parameters = radray::format("size={} usage={}", object->GetDesc().Size, object->GetDesc().Usage);
-    else if constexpr (std::is_same_v<Input, Texture>) {
-        const auto d = object->GetDesc();
-        parameters = radray::format("dim={} {}x{} depthOrLayers={} mips={} samples={} format={} usage={} reinterpret={}", d.Dim, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleCount, d.Format, d.Usage, object->ExternalInfo->AllowFormatReinterpretation);
-    }
-    parameters += radray::format(" handleType={}", radray::gpu::detail::ExternalHandleName(object->ExternalInfo->HandleType));
-    auto handle = object->ExternalHandle.Duplicate();
-    if (auto* error = std::get_if<ExternalError>(&handle)) return Fail(operation, *error, parameters);
-    return Output{*object->ExternalInfo, std::get<OwnedExternalHandle>(std::move(handle))};
-}
 }  // namespace
 
 ExternalResourceVulkan::ExternalResourceVulkan(DeviceVulkan* device) noexcept : _device(device) {}
+
+bool ExternalResourceVulkan::AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept {
+    return RecordOwnership(command, barriers, true);
+}
+
+bool ExternalResourceVulkan::ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept {
+    return RecordOwnership(command, barriers, false);
+}
+
+bool ExternalResourceVulkan::RecordOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers, bool acquire) noexcept {
+    if (barriers.empty()) return true;
+    if (_device->IsDeviceLost()) return false;
+    const auto* cmd = CastVkObject(command);
+    const uint32_t family = cmd->CmdPool->Queue->Family.Family;
+    const uint32_t source = acquire ? VK_QUEUE_FAMILY_EXTERNAL : family;
+    const uint32_t destination = acquire ? family : VK_QUEUE_FAMILY_EXTERNAL;
+    constexpr VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    const VkAccessFlags srcAccess = acquire ? 0u : access;
+    const VkAccessFlags dstAccess = acquire ? access : 0u;
+    InlineVector<VkBufferMemoryBarrier, 8> buffers;
+    InlineVector<VkImageMemoryBarrier, 8> images;
+    for (const auto& barrier : barriers) {
+        if (const auto* b = std::get_if<ExternalBufferBarrier>(&barrier)) {
+            const auto* buffer = CastVkObject(b->Target);
+            const auto size = b->Range.Size == BufferRange::All() ? buffer->ReqSize - b->Range.Offset : b->Range.Size;
+            buffers.push_back({VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, srcAccess, dstAccess,
+                               source, destination, buffer->Buffer, b->Range.Offset, size});
+        } else if (const auto* texture = std::get_if<ExternalTextureBarrier>(&barrier)) {
+            const auto* image = CastVkObject(texture->Target);
+            const auto range = ResolveSubresourceRange(image->GetDesc(), texture->Range);
+            images.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, source, destination, image->Image, {range.Aspects.value(), range.BaseMipLevel, range.MipLevelCount, range.BaseArrayLayer, range.ArrayLayerCount}});
+        }
+    }
+    _device->Ftb.vkCmdPipelineBarrier(
+        cmd->CmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+        static_cast<uint32_t>(buffers.size()), buffers.data(), static_cast<uint32_t>(images.size()), images.data());
+    return true;
+}
+
 ExternalResult<ExternalDeviceIdentity> ExternalResourceVulkan::GetDeviceIdentity() const noexcept {
+    if (_device->IsDeviceLost()) return ExternalError{"Device lost"};
     return VulkanExternalPlatformOps::Identity(_device);
 }
 ExternalSupport ExternalResourceVulkan::QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external) const noexcept {
-    if (desc.Memory != MemoryType::DeviceLocal || !IsBufferMemoryUsageValid(desc)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
+    if (desc.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(desc, _device->GetCapabilities().Limits)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
     if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->ExternalMemory)
         return {false, false, {"External memory handle type or Vulkan entry points unavailable"}};
-    if (_device->GetCapabilities().Limits.MaxBufferSize && desc.Size > _device->GetCapabilities().Limits.MaxBufferSize) return {false, false, {"Buffer size exceeds the Vulkan device limit"}};
     const VkPhysicalDeviceExternalBufferInfo input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0, BufferUsage(desc.Usage), VulkanExternalPlatformOps::MemoryHandleType(external.HandleType)};
     VkExternalBufferProperties output{};
     output.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
@@ -452,7 +482,9 @@ ExternalSupport ExternalResourceVulkan::QueryBufferSupport(const BufferDescripto
     return MemorySupport(output.externalMemoryProperties.externalMemoryFeatures, external.HandleType);
 }
 ExternalSupport ExternalResourceVulkan::QueryTextureSupport(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) const noexcept {
-    if (desc.Memory != MemoryType::DeviceLocal) return {false, false, {"External resources require DeviceLocal memory"}};
+    if (desc.Hints.HasFlag(ResourceHint::Memoryless)) return {false, false, {"Memoryless textures cannot be shared"}};
+    auto [valid, reason] = ValidateTextureDescriptor(desc, _device->GetCapabilities().Limits);
+    if (!valid) return {false, false, {std::move(reason)}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
     if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->ExternalMemory)
@@ -551,11 +583,20 @@ ExternalResult<unique_ptr<Fence>> ExternalResourceVulkan::CreateExportableFence(
     result->ExternalHandle = std::get<OwnedExternalHandle>(std::move(exported));
     return unique_ptr<Fence>{std::move(result)};
 }
-ExternalResult<ExternalBufferExport> ExternalResourceVulkan::ExportBuffer(Buffer* b) noexcept { return ExportObject<BufferVulkan, ExternalBufferExport>(b, "ExportBuffer"); }
-ExternalResult<ExternalTextureExport> ExternalResourceVulkan::ExportTexture(Texture* t) noexcept { return ExportObject<ImageVulkan, ExternalTextureExport>(t, "ExportTexture"); }
-ExternalResult<ExternalFenceExport> ExternalResourceVulkan::ExportFence(Fence* f) noexcept { return ExportObject<FenceVulkan, ExternalFenceExport>(f, "ExportFence"); }
+ExternalResult<ExternalBufferExport> ExternalResourceVulkan::ExportBuffer(Buffer* b) noexcept {
+    return gpu::detail::ExportExternalObject<BufferVulkan, ExternalBufferExport>(*_device, b, "ExportBuffer");
+}
+ExternalResult<ExternalTextureExport> ExternalResourceVulkan::ExportTexture(Texture* t) noexcept {
+    return gpu::detail::ExportExternalObject<ImageVulkan, ExternalTextureExport>(*_device, t, "ExportTexture");
+}
+ExternalResult<ExternalFenceExport> ExternalResourceVulkan::ExportFence(Fence* f) noexcept {
+    return gpu::detail::ExportExternalObject<FenceVulkan, ExternalFenceExport>(*_device, f, "ExportFence");
+}
 ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept {
     const auto params = radray::format("handleType={} size={} nativeSize={} usage={}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Descriptor.Size, info.NativeSize, info.Descriptor.Usage);
+    if (info.NativeSize < info.Descriptor.Size ||
+        (_device->GetCapabilities().Limits.MaxBufferSize && info.NativeSize > _device->GetCapabilities().Limits.MaxBufferSize))
+        return Fail("ImportBuffer", {"Invalid exported native buffer size"}, params);
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportBuffer", *error, params);
     if (info.Device != std::get<ExternalDeviceIdentity>(identity)) return Fail("ImportBuffer", {"Exported device identity does not match the importing device"}, params);

@@ -1,5 +1,9 @@
 add_library(radraygpu STATIC
     src/types.cpp
+    src/bootstrap.cpp
+    src/vulkan_extension.cpp
+    src/tiled_pass.cpp
+    src/validation.cpp
     src/low_latency.cpp
     src/swap_chain.cpp
     src/external_resource.cpp)

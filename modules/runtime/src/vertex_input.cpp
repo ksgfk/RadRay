@@ -1,5 +1,5 @@
 #include <radray/runtime/vertex_input.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/validation.h>
 
 #include <algorithm>
 

@@ -1,11 +1,19 @@
 #include "gpu_test_fixture.h"
 
+#include <gtest/gtest.h>
+#include <radray/gpu/types.h>
+#include <radray/types.h>
+#include <radray/gpu/external_resource.h>
+
 #include <chrono>
 #include <semaphore>
 #include <thread>
 
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <vulkan/vulkan_core.h>
+#include <radray/gpu_impl/rhi_validation.h>
+#include <radray/scope_guard.h>
 #endif
 
 namespace radray::gpu {
@@ -30,15 +38,222 @@ protected:
     void CopyToHost(Buffer& upload, Buffer& readback) {
         auto recording = test::BeginRecording(GetDevice());
         auto& commands = *recording.Commands;
-        test::Barrier(commands, {BarrierBufferDescriptor{.Target = &upload, .Before = BufferState::HostWrite, .After = BufferState::CopySource}});
+        test::Barrier(commands, {MakeBufferBarrier(&upload, BufferSyncState::HostWrite(), BufferSyncState::CopySource())});
         commands.CopyBufferToBuffer(&readback, 0, &upload, 0, BufferSize);
-        test::Barrier(commands, {BarrierBufferDescriptor{.Target = &readback, .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+        test::Barrier(commands, {MakeBufferBarrier(&readback, BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
         test::SubmitAndWait(GetDevice(), recording);
     }
 };
 
 #if defined(RADRAY_ENABLE_VULKAN)
 class VulkanBufferMappingTest : public test::GpuTest {};
+
+struct VulkanBarrierTrace {
+    template <class T>
+    struct Entry {
+        VkPipelineStageFlags Src, Dst;
+        T Barrier;
+    };
+    size_t Calls{};
+    vector<Entry<VkBufferMemoryBarrier>> Buffers;
+    vector<Entry<VkImageMemoryBarrier>> Images;
+};
+
+// The temporary dispatch consumes the trace as its opaque handle. No commands reach the driver.
+template <class Record>
+VulkanBarrierTrace CapturePipelineBarriers(CommandBuffer& command, Record&& record) {
+    VulkanBarrierTrace trace;
+    auto* native = static_cast<vulkan::CommandBufferVulkan*>(detail::UnwrapValidationObject(&command).Get());
+    auto& entry = native->Device->Ftb.vkCmdPipelineBarrier;
+    const auto original = entry;
+    const auto handle = native->CmdBuffer;
+    auto restore = MakeScopeGuard([&] {
+        entry = original;
+        native->CmdBuffer = handle;
+    });
+    native->CmdBuffer = reinterpret_cast<VkCommandBuffer>(&trace);
+    entry = +[](VkCommandBuffer handle, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags,
+                uint32_t memoryCount, const VkMemoryBarrier*, uint32_t bufferCount, const VkBufferMemoryBarrier* buffers,
+                uint32_t imageCount, const VkImageMemoryBarrier* images) {
+        auto& result = *reinterpret_cast<VulkanBarrierTrace*>(handle);
+        ++result.Calls;
+        EXPECT_EQ(memoryCount, 0u);
+        for (uint32_t i = 0; i < bufferCount; ++i) result.Buffers.push_back({src, dst, buffers[i]});
+        for (uint32_t i = 0; i < imageCount; ++i) result.Images.push_back({src, dst, images[i]});
+    };
+    record();
+    return trace;
+}
+
+TEST_F(VulkanBufferMappingTest, StorageBarriersKeepTheirStagePairAndResourceRanges) {
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto buffer = device->CreateBuffer({.Size = BufferSize, .Usage = BufferUse::UnorderedAccess | BufferUse::CopyDestination}).Unwrap();
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::UnorderedAccess}).Unwrap();
+    auto recording = test::BeginRecording(*device);
+    constexpr auto compute = PipelineStage::ComputeShader;
+    const ResourceBarrierDescriptor barriers[]{
+        MakeBufferBarrier(buffer.get(), BufferSyncState::StorageWrite(compute), BufferSyncState::StorageRead(compute), {32, 64}),
+        MakeTextureBarrier(image.get(), TextureSyncState::StorageWrite(compute), TextureSyncState::StorageReadWrite(compute), {0, 1, 1, 1}),
+        MakeBufferBarrier(buffer.get(), BufferSyncState::Common(), BufferSyncState::CopyDest(), {128, 64})};
+    const auto trace = CapturePipelineBarriers(*recording.Commands, [&] { recording.Commands->ResourceBarrier(barriers); });
+    recording.Commands->End();
+    ASSERT_EQ(trace.Buffers.size(), 2u);
+    ASSERT_EQ(trace.Images.size(), 1u);
+    const auto& storage = trace.Buffers[0];
+    EXPECT_EQ(storage.Src, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    EXPECT_EQ(storage.Dst, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    EXPECT_EQ(storage.Barrier.offset, 32u);
+    EXPECT_EQ(storage.Barrier.size, 64u);
+    EXPECT_EQ(storage.Barrier.srcAccessMask, VK_ACCESS_SHADER_WRITE_BIT);
+    EXPECT_EQ(storage.Barrier.dstAccessMask, VK_ACCESS_SHADER_READ_BIT);
+    const auto& texture = trace.Images[0];
+    EXPECT_EQ(texture.Src, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    EXPECT_EQ(texture.Dst, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    EXPECT_EQ(texture.Barrier.oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+    EXPECT_EQ(texture.Barrier.newLayout, VK_IMAGE_LAYOUT_GENERAL);
+    EXPECT_EQ(texture.Barrier.subresourceRange.baseMipLevel, 1u);
+    EXPECT_EQ(texture.Barrier.subresourceRange.levelCount, 1u);
+    EXPECT_EQ(texture.Barrier.srcAccessMask, VK_ACCESS_SHADER_WRITE_BIT);
+    EXPECT_EQ(texture.Barrier.dstAccessMask, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    const auto& copy = trace.Buffers[1];
+    EXPECT_EQ(copy.Src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    EXPECT_EQ(copy.Dst, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    EXPECT_EQ(copy.Barrier.offset, 128u);
+}
+
+TEST_F(VulkanBufferMappingTest, WaitNarrowsGpuBarriersButPreservesHostAndOwnershipDependencies) {
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto buffer = device->CreateBuffer({.Size = BufferSize, .Usage = BufferUse::Resource}).Unwrap();
+    auto upload = device->CreateBuffer({.Size = BufferSize, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CopySource}).Unwrap();
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource}).Unwrap();
+    auto recording = test::BeginRecording(*device);
+    constexpr auto compute = PipelineStage::ComputeShader;
+    const ResourceBarrierDescriptor barriers[]{
+        BarrierBufferDescriptor{.Target = buffer.get(), .Before = BufferSyncState::Common(), .After = BufferSyncState::ShaderRead(compute), .AfterQueueWait = true},
+        BarrierTextureDescriptor{.Target = image.get(), .Before = TextureSyncState::Common(), .After = TextureSyncState::ShaderRead(compute), .AfterQueueWait = true},
+        BarrierBufferDescriptor{.Target = upload.get(), .Before = BufferSyncState::HostWrite(), .After = BufferSyncState::CopySource(), .AfterQueueWait = true},
+    };
+    const ResourceBarrierDescriptor local[]{
+        MakeBufferBarrier(buffer.get(), BufferSyncState::Common(), BufferSyncState::ShaderRead(compute)),
+        MakeTextureBarrier(image.get(), TextureSyncState::Common(), TextureSyncState::ShaderRead(compute))};
+    const ExternalResourceBarrier shared[]{ExternalBufferBarrier{buffer.get()}, ExternalTextureBarrier{image.get()}};
+    const auto extension = device->GetExtension<ExternalResourceExtension>();
+    ASSERT_TRUE(extension);
+    const auto trace = CapturePipelineBarriers(*recording.Commands, [&] {
+        recording.Commands->ResourceBarrier(barriers);
+        EXPECT_TRUE(extension->AcquireOwnership(recording.Commands.get(), shared));
+        recording.Commands->ResourceBarrier(local);
+    });
+    recording.Commands->End();
+    ASSERT_EQ(trace.Buffers.size(), 4u);
+    ASSERT_EQ(trace.Images.size(), 3u);
+    const auto checkRead = [](const auto& entry) {
+        EXPECT_EQ(entry.Src, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        EXPECT_EQ(entry.Dst, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        EXPECT_EQ(entry.Barrier.srcAccessMask, 0u);
+        EXPECT_EQ(entry.Barrier.dstAccessMask, VK_ACCESS_SHADER_READ_BIT);
+    };
+    checkRead(trace.Buffers[0]);
+    checkRead(trace.Images[0]);
+    EXPECT_EQ(trace.Images[0].Barrier.oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+    const auto& host = trace.Buffers[1];
+    EXPECT_EQ(host.Src, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+    EXPECT_EQ(host.Dst, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    EXPECT_EQ(host.Barrier.srcAccessMask, VK_ACCESS_HOST_WRITE_BIT);
+    const auto checkAcquire = [](const auto& acquire, const auto& transition) {
+        EXPECT_EQ(acquire.Src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        EXPECT_EQ(acquire.Dst, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        EXPECT_EQ(acquire.Barrier.srcQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+        EXPECT_EQ(acquire.Barrier.dstAccessMask, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        EXPECT_EQ(transition.Src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        EXPECT_EQ(transition.Dst, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        EXPECT_EQ(transition.Barrier.srcQueueFamilyIndex, VK_QUEUE_FAMILY_IGNORED);
+        EXPECT_EQ(transition.Barrier.srcAccessMask, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    };
+    checkAcquire(trace.Buffers[2], trace.Buffers[3]);
+    checkAcquire(trace.Images[1], trace.Images[2]);
+    EXPECT_EQ(trace.Images[2].Barrier.oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+}
+
+TEST_F(VulkanBufferMappingTest, OwnershipValidatesTheWholeBatchAndEmitsOneCallPerDirection) {
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto ext = device->GetExtension<ExternalResourceExtension>();
+    ASSERT_TRUE(ext);
+    const TextureDescriptor desc{.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 4, .DepthOrArraySize = 2, .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource};
+    auto a = device->CreateBuffer({.Size = BufferSize, .Usage = BufferUse::Resource}).Unwrap();
+    auto b = device->CreateBuffer({.Size = BufferSize, .Usage = BufferUse::Resource}).Unwrap();
+    auto x = device->CreateTexture(desc).Unwrap();
+    auto y = device->CreateTexture(desc).Unwrap();
+    const ExternalResourceBarrier mixed[]{ExternalBufferBarrier{a.get(), {32, 64}}, ExternalTextureBarrier{x.get(), {1, 1, 1, 1}},
+                                          ExternalBufferBarrier{b.get(), {64, BufferRange::All()}}, ExternalTextureBarrier{y.get()}};
+    auto recording = test::BeginRecording(*device);
+    auto* cmd = recording.Commands.get();
+    const auto trace = CapturePipelineBarriers(*cmd, [&] {
+        const ExternalResourceBarrier invalid[]{mixed[0], mixed[1], ExternalBufferBarrier{b.get(), {BufferSize - 1, 2}}};
+        EXPECT_FALSE(ext->AcquireOwnership(cmd, invalid));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+        EXPECT_TRUE(ext->AcquireOwnership(cmd, {}));
+        EXPECT_TRUE(ext->AcquireOwnership(cmd, mixed));
+        EXPECT_TRUE(ext->ReleaseOwnership(cmd, mixed));
+    });
+    cmd->End();
+    EXPECT_EQ(trace.Calls, 2u);
+    ASSERT_EQ(trace.Buffers.size(), 4u);
+    ASSERT_EQ(trace.Images.size(), 4u);
+    const auto family = static_cast<vulkan::CommandBufferVulkan*>(detail::UnwrapValidationObject(cmd).Get())->CmdPool->Queue->Family.Family;
+    constexpr VkAccessFlags memory = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    for (size_t i = 0; i < 4; ++i) {
+        const auto check = [&](const auto& entry) {
+            const bool acquire = i < 2;
+            EXPECT_EQ(entry.Src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            EXPECT_EQ(entry.Dst, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            EXPECT_EQ(entry.Barrier.srcQueueFamilyIndex, acquire ? VK_QUEUE_FAMILY_EXTERNAL : family);
+            EXPECT_EQ(entry.Barrier.dstQueueFamilyIndex, acquire ? family : VK_QUEUE_FAMILY_EXTERNAL);
+            EXPECT_EQ(entry.Barrier.srcAccessMask, acquire ? 0u : memory);
+            EXPECT_EQ(entry.Barrier.dstAccessMask, acquire ? memory : 0u);
+        };
+        check(trace.Buffers[i]);
+        check(trace.Images[i]);
+        const auto& image = trace.Images[i].Barrier;
+        EXPECT_EQ(image.oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+        EXPECT_EQ(image.newLayout, VK_IMAGE_LAYOUT_GENERAL);
+        EXPECT_EQ(image.subresourceRange.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT);
+        EXPECT_EQ(image.subresourceRange.baseArrayLayer, i % 2 ? 0u : 1u);
+        EXPECT_EQ(image.subresourceRange.layerCount, i % 2 ? 2u : 1u);
+        EXPECT_EQ(image.subresourceRange.baseMipLevel, i % 2 ? 0u : 1u);
+        EXPECT_EQ(image.subresourceRange.levelCount, i % 2 ? 2u : 1u);
+        EXPECT_EQ(trace.Buffers[i].Barrier.offset, i % 2 ? 64u : 32u);
+        EXPECT_EQ(trace.Buffers[i].Barrier.size, i % 2 ? BufferSize - 64 : 64u);
+    }
+}
+
+TEST_F(VulkanBufferMappingTest, OwnershipRejectsSplitPackedPlanesAndTracksRecordedResources) {
+    DisableSeparateDepthStencilLayouts = true;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    const auto extension = device->GetExtension<ExternalResourceExtension>();
+    ASSERT_TRUE(extension);
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::D32_FLOAT_S8_UINT, .Usage = TextureUse::DepthStencilWrite}).Unwrap();
+    auto recording = test::BeginRecording(*device);
+    auto* cmd = recording.Commands.get();
+    const auto trace = CapturePipelineBarriers(*cmd, [&] {
+        const ExternalResourceBarrier partial[]{ExternalTextureBarrier{image.get(), {0, 1, 0, 1, TextureAspect::Depth}}};
+        EXPECT_FALSE(extension->AcquireOwnership(cmd, partial));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+        const ExternalResourceBarrier combined[]{ExternalTextureBarrier{image.get()}};
+        EXPECT_TRUE(extension->ReleaseOwnership(cmd, combined));
+    });
+    cmd->End();
+    ASSERT_EQ(trace.Calls, 1u);
+    ASSERT_EQ(trace.Images.size(), 1u);
+    EXPECT_EQ(trace.Images.front().Barrier.subresourceRange.aspectMask, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    image->Destroy();
+    EXPECT_FALSE(test::DirectQueue(*device).Submit({.CmdBuffers = {&cmd, 1}}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+}
 
 TEST_F(VulkanBufferMappingTest, HostUploadUsesUncachedHostMemoryWhenCompatible) {
     if (!OpenDevice(GpuBackend::Vulkan)) return;
@@ -204,7 +419,7 @@ TEST_P(BufferTest, PartialUploadFeedsAConcurrentReadbackConsumer) {
     for (uint64_t value = 1; value <= 32; ++value) {
         auto recording = test::BeginRecording(device);
         recording.Commands->CopyBufferToBuffer(readback.get(), 0, upload.get(), 0, BufferSize / 2);
-        test::Barrier(*recording.Commands, {BarrierBufferDescriptor{readback.get(), BufferState::CopyDestination, BufferState::HostRead}});
+        test::Barrier(*recording.Commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
         recording.Commands->End();
         CommandBuffer* commands[]{recording.Commands.get()};
         FenceSignalDescriptor signals[]{{fence.get(), value}};

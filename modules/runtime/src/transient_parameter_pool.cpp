@@ -10,39 +10,24 @@
 
 #include <radray/hash.h>
 #include <radray/profiler.h>
-#ifdef RADRAY_ENABLE_D3D12
-#include <radray/gpu_impl/backend/d3d12_impl.h>
-#endif
-
 namespace radray {
 namespace {
 
 constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
 
 uint64_t Identity(const TransientParameterBinding& binding) noexcept {
-#ifdef RADRAY_ENABLE_D3D12
     return std::visit([](const auto& value) -> uint64_t {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, gpu::Sampler*>)
-            return static_cast<gpu::d3d12::SamplerD3D12*>(value)->SamplerId;
-        else if constexpr (std::is_same_v<T, gpu::TextureView*>)
-            return static_cast<gpu::d3d12::TextureViewD3D12*>(value)->BindingIdentity;
+        if constexpr (std::is_pointer_v<std::decay_t<decltype(value)>>)
+            return value->GetBindingIdentity();
         else
-            return static_cast<gpu::d3d12::BufferD3D12*>(value.Target)->BindingIdentity;
+            return value.Target->GetBindingIdentity();
     },
                       binding.Value);
-#else
-    (void)binding;
-    return 0;
-#endif
 }
 }  // namespace
 
 TransientParameterSetPool::TransientParameterSetPool(gpu::Device& device) noexcept : _device(device) {
-#ifdef RADRAY_ENABLE_D3D12
-    // Validation wrappers retain resource references and must reset on retirement.
-    _retain = dynamic_cast<gpu::d3d12::DeviceD3D12*>(&device) != nullptr;
-#endif
+    _retain = device.GetCapabilities().CanRetainParameterBindings;
 }
 
 Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
@@ -134,7 +119,7 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
             if (entry.Hash != hash || entry.Count != activeBindings.size() || entry.Index < group.Used) continue;
             auto& previous = group.Sets[entry.Index];
             if (previous.Previous != index || !std::equal(activeBindings.begin(), activeBindings.end(), group.PreviousKeys.begin() + entry.Offset) ||
-                !std::equal(activeBindings.begin(), activeBindings.end(), previous.Identities.begin(), [](const auto& b, uint64_t id) { return Identity(b) == id; })) continue;
+                !std::equal(activeBindings.begin(), activeBindings.end(), previous.Identities.begin(), [](const auto& b, uint64_t id) { return id != 0 && Identity(b) == id; })) continue;
             previous.Previous.reset();
             set = previous.Set.get();
             RADRAY_PROFILE_COUNTER_INC(_previousSetReuses);
@@ -246,7 +231,7 @@ std::optional<UploadAllocation> AllocateDynamicUniform(DynamicBufferArena& arena
     const auto alignment = std::max<uint64_t>(1, caps.Limits.CBufferOffsetAlignment);
     const auto padding = (alignment - bytes.size() % alignment) % alignment;
     if (padding > std::numeric_limits<uint64_t>::max() - bytes.size()) return std::nullopt;
-    auto allocation = arena.Allocate(bytes.size(), alignment, bytes.size() + padding, gpu::BufferState::CBuffer);
+    auto allocation = arena.Allocate(bytes.size(), alignment, bytes.size() + padding, gpu::BufferSyncState::CBuffer());
     if (allocation) std::memcpy(allocation->Data.Get(), bytes.data(), bytes.size());
     return allocation;
 }

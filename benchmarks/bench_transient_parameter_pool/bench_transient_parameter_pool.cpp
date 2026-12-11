@@ -1,5 +1,7 @@
 #include <radray/profiler.h>
-#include <benchmark/benchmark.h>
+#include <benchmark/benchmark_api.h>
+#include <benchmark/state.h>
+#include <benchmark/utils.h>
 
 #include <algorithm>
 #include <bit>
@@ -26,7 +28,9 @@ constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
 
 class BenchBuffer final : public gpu::Buffer {
 public:
-    explicit BenchBuffer(uint64_t size) noexcept : _desc{.Size = size, .Usage = gpu::BufferUse::CBuffer} {}
+    uint64_t GetBindingIdentity() const noexcept override { return _identity; }
+    explicit BenchBuffer(uint64_t size, uint64_t identity = 0) noexcept
+        : _desc{.Size = size, .Usage = gpu::BufferUse::CBuffer}, _identity(identity) {}
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
     void SetDebugName(std::string_view) noexcept override {}
@@ -38,6 +42,7 @@ public:
 
 private:
     gpu::BufferDescriptor _desc;
+    uint64_t _identity;
 };
 
 class BenchLayout final : public gpu::BindingGroupLayout {
@@ -48,7 +53,7 @@ public:
     gpu::BindingGroupLayoutDescriptor GetDesc() const noexcept override { return {}; }
 };
 
-class BenchParameterSet final : public gpu::ShaderParameterSet {
+class BenchParameterSet : public gpu::ShaderParameterSet {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
@@ -59,7 +64,7 @@ public:
     uint64_t Resets{0};
 };
 
-class BenchDevice final : public gpu::Device {
+class BenchDevice : public gpu::Device {
 public:
     bool IsValid() const noexcept override { return true; }
     void Destroy() noexcept override {}
@@ -75,7 +80,6 @@ public:
     Nullable<unique_ptr<gpu::CommandBuffer>> CreateCommandBuffer(gpu::CommandAllocator*) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::QueryPool>> CreateQueryPool(const gpu::QueryPoolDescriptor&) noexcept override { return nullptr; }
-    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Buffer>> CreateBuffer(const gpu::BufferDescriptor&) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::Texture>> CreateTexture(const gpu::TextureDescriptor&) noexcept override { return nullptr; }
     Nullable<unique_ptr<gpu::TextureView>> CreateTextureView(const gpu::TextureViewDescriptor&) noexcept override { return nullptr; }
@@ -96,6 +100,57 @@ public:
 private:
     gpu::GpuDeviceCapabilities _caps{};
 };
+
+class CountingSet final : public BenchParameterSet {
+public:
+    bool Set(uint32_t, uint32_t, gpu::ShaderParameterValue) noexcept override {
+        ++Writes;
+        return true;
+    }
+    uint64_t Writes{};
+};
+
+class RetentionDevice final : public BenchDevice {
+public:
+    explicit RetentionDevice(bool retain) noexcept { _capabilities.CanRetainParameterBindings = retain; }
+    const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return _capabilities; }
+    Nullable<unique_ptr<gpu::ShaderParameterSet>> CreateShaderParameterSet(const gpu::ShaderParameterSetDescriptor&) noexcept override {
+        ++SetCreates;
+        return make_unique<CountingSet>();
+    }
+
+private:
+    gpu::GpuDeviceCapabilities _capabilities{};
+};
+
+void RunRetention(benchmark::State& state, bool retain, uint64_t identity) {
+    RetentionDevice device{retain};
+    BenchBuffer buffer{1024, identity};
+    auto layout = make_shared<BenchLayout>();
+    TransientParameterSetPool pool{device};
+    array<TransientParameterBinding, 4> bindings{};
+    for (uint32_t i = 0; i < bindings.size(); ++i)
+        bindings[i] = {i, 0, gpu::ShaderBufferBinding{&buffer, {i * 256u, 256}, 0}};
+    auto initial = pool.AcquireParameterSet(layout, bindings);
+    if (!initial) return state.SkipWithError("parameter set warmup failed");
+    auto* set = static_cast<CountingSet*>(initial.Get());
+    constexpr uint32_t frames = 1000;
+    const auto writes = set->Writes;
+    for (auto _ : state) {
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            pool.BeginFrame();
+            auto current = pool.AcquireParameterSet(layout, bindings);
+            if (current.Get() != set) return state.SkipWithError("physical parameter set was not reused");
+            auto* result = current.Get();
+            benchmark::DoNotOptimize(result);
+        }
+    }
+    const auto count = state.iterations() * frames;
+    state.counters["writes_per_frame"] = static_cast<double>(set->Writes - writes) / static_cast<double>(count);
+    if (device.SetCreates != 1 || set->Writes - writes != (retain && identity ? 0u : bindings.size() * count))
+        state.SkipWithError("unexpected descriptor write count");
+    state.SetItemsProcessed(count);
+}
 
 enum class AcquirePath { Baseline,
                          Sorted,
@@ -504,6 +559,9 @@ int main(int argc, char** argv) {
         ->UseManualTime()
         ->Unit(benchmark::kMicrosecond);
 
+    benchmark::RegisterBenchmark("TransientParameterPool/CrossFrame/Disabled", [](benchmark::State& s) { RunRetention(s, false, 1); });
+    benchmark::RegisterBenchmark("TransientParameterPool/CrossFrame/StableIdentity", [](benchmark::State& s) { RunRetention(s, true, 1); });
+    benchmark::RegisterBenchmark("TransientParameterPool/CrossFrame/ZeroIdentity", [](benchmark::State& s) { RunRetention(s, true, 0); });
     RegisterAcquires<ReferenceParameterPool<AcquirePath::Baseline>>("Baseline");
     RegisterAcquires<ReferenceParameterPool<AcquirePath::Sorted>>("R3a");
     RegisterAcquires<ReferenceParameterPool<AcquirePath::Mru>>("R3b");

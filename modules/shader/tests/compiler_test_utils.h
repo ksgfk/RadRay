@@ -115,7 +115,7 @@ inline shader::DiagnosticResult<shader::ShaderArtifactView> DecodeLane(
         }
         return shader::DecodeShaderArtifact(
             lane.Metadata,
-            {.Target = target, .ExpectedGpuArtifact = envelope.GpuArtifact, .ExpectedToolchainIdentity = shader::kShaderToolchainIdentity});
+            {.Target = target, .ExpectedGpuArtifact = envelope.GpuArtifact, .ExpectedToolchainIdentity = shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)});
     }
     return {std::nullopt, "compile result has no lane for the requested target"};
 }

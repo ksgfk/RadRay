@@ -292,7 +292,7 @@ void RunPrepareComponent(benchmark::State& state, uint32_t component, bool& fail
     const auto fill = [&]() {
         uploads.BeginFrame();
         for (auto& source : sources) {
-            const auto allocation = uploads.Allocate(80, 256, 256, BufferState::CBuffer);
+            const auto allocation = uploads.Allocate(80, 256, 256, BufferSyncState::CBuffer());
             if (!allocation) return false;
             RDGUploadWriteContext write{{allocation->Data.Get(), 80}, 80};
             if (!source.Write(write)) return false;
@@ -468,7 +468,7 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
             failed = true;
             return;
         }
-        tex->CommitSubmittedState(TextureState::ShaderRead);
+        tex->CommitSubmittedState(TextureSyncState::ShaderRead());
         textures.push_back(tex.Release());
     }
     auto colorTex = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
@@ -489,7 +489,7 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
         start(Stage::Frame);
         start(Stage::Build);
         RDGBuilder graph{slot, context.GetRDGConstraints(), {.FullValidation = true}};
-        const auto color = graph.ImportTexture(colorTex.get(), TextureState::Undefined, TextureState::Common);
+        const auto color = graph.ImportTexture(colorTex.get(), TextureSyncState::Undefined(), TextureSyncState::Common());
         struct PassData {
             array<RDGTextureHandle, kTextures> TexHandles{};
             uint32_t ResolvedCount{0};
@@ -515,14 +515,14 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
             });
         pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
         for (uint32_t i = 0; i < kPages; ++i) {
-            pass.ReadBuffer(pageHandles[i], BufferState::Vertex);
+            pass.ReadBuffer(pageHandles[i], BufferSyncState::Vertex());
         }
         for (uint32_t i = 0; i < kTextures; ++i) {
-            pass.ReadTexture(passData.TexHandles[i], TextureState::ShaderRead);
+            pass.ReadTexture(passData.TexHandles[i], TextureSyncState::ShaderRead());
         }
         for (uint32_t i = 0; i < kFeatureReads; ++i) {
-            pass.ReadBuffer(pageHandles[i % kPages], BufferState::Vertex);
-            pass.ReadTexture(passData.TexHandles[i % kTextures], TextureState::ShaderRead);
+            pass.ReadBuffer(pageHandles[i % kPages], BufferSyncState::Vertex());
+            pass.ReadTexture(passData.TexHandles[i % kTextures], TextureSyncState::ShaderRead());
         }
         graph.MarkOutput(color);
         stop(Stage::Build);
@@ -578,6 +578,38 @@ void RunRdgDensePass(benchmark::State& state, Stage stage, bool memoryProbe, boo
     }
 }
 
+// Keep allocation and frame-slot recycling outside the measured compile step.
+// The same graph exercises one cell or a large whole-array SRV.
+void RunWholeArrayCompile(benchmark::State& state, bool& failed) {
+    Probe probe;
+    auto device = make_shared<Device>(probe);
+    device->EnableTextures = true;
+    DeviceContext context{device, &device->Queue};
+    auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
+    const auto layers = static_cast<uint32_t>(state.range(0));
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = 16, .Height = 16, .DepthOrArraySize = layers, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource}).Unwrap();
+    for (auto _ : state) {
+        state.PauseTiming();
+        RDGBuilder graph{scheduler->BeginFrame()};
+        const auto source = graph.ImportTexture(image.get(), TextureSyncState::ShaderRead());
+        for (uint32_t i = 0; i < 16; ++i)
+            graph.AddComputePass("sample", 0u, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; }).ReadTexture(source).NeverCull();
+        state.ResumeTiming();
+        auto compiled = graph.Compile();
+        benchmark::DoNotOptimize(compiled);
+        state.PauseTiming();
+        if (!compiled) {
+            state.ResumeTiming();
+            state.SkipWithError("whole array compile failed");
+            failed = true;
+            break;
+        }
+        scheduler->RunFrame();
+        state.ResumeTiming();
+    }
+    scheduler->WaitIdle();
+}
+
 // C4: 1,024 个稀疏用户 CopyPass 各读一个高编号 Buffer[4095] 基准（含 --rdg_memory_probe 内存指标）。
 void RunRdgSparseCopy1024(benchmark::State& state, Stage stage, bool memoryProbe, bool& failed) {
     constexpr uint32_t kPaddingBuffers = 4095;
@@ -612,7 +644,7 @@ void RunRdgSparseCopy1024(benchmark::State& state, Stage stage, bool memoryProbe
         for (uint32_t i = 0; i < kPaddingBuffers; ++i) {
             (void)graph.CreateBuffer({.Size = 64, .Usage = BufferUse::CopySource});
         }
-        const auto highHandle = graph.ImportBuffer(&highBuffer, BufferState::CopySource);
+        const auto highHandle = graph.ImportBuffer(&highBuffer, BufferSyncState::CopySource());
         for (uint32_t i = 0; i < kCopyPasses; ++i) {
             graph.AddCopyPass("sparse_copy", uint32_t{0}, +[](const uint32_t&, RDGCopyPassContext&) noexcept { return true; })
                 .ReadBuffer(highHandle)
@@ -800,6 +832,7 @@ int main(int argc, char** argv) {
         benchmark::RegisterBenchmark(label.c_str(), [&, stage](benchmark::State& state) { RunRdgSparseCopy1024(state, stage, memoryProbe, failed); })->UseRealTime();
     }
     if (!memoryProbe) {
+        benchmark::RegisterBenchmark("RDGHotpath/WholeArray/Compile", [&](benchmark::State& state) { RunWholeArrayCompile(state, failed); })->Arg(1)->Arg(256)->UseRealTime();
         const array<std::string_view, 3> components{"PrepareLayout", "AllocateFill", "Flush"};
         for (uint32_t i = 0; i < components.size(); ++i) {
             const auto label = radray::format("RDGUploadComponent/{}", components[i]);

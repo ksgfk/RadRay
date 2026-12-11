@@ -239,6 +239,7 @@ enum class PipelineStage : uint32_t {
     BottomOfPipe = 1u << 9,
     AllGraphics = 1u << 10,
     AllCommands = 1u << 11,
+    Host = 1u << 12,
 };
 
 enum class SampleCount : uint32_t {
@@ -356,41 +357,49 @@ enum class TextureUse : uint32_t {
     DepthStencilRead = RenderTarget << 1,
     DepthStencilWrite = DepthStencilRead << 1,
     UnorderedAccess = DepthStencilWrite << 1,
+    PixelLocal = UnorderedAccess << 1
 };
 
-enum class BufferState : uint32_t {
-    UNKNOWN = 0x0,
-    Undefined = 0x1,
-    Common = Undefined << 1,
-    CopySource = Common << 1,
-    CopyDestination = CopySource << 1,
-    Vertex = CopyDestination << 1,
-    Index = Vertex << 1,
-    CBuffer = Index << 1,
-    ShaderRead = CBuffer << 1,
-    UnorderedAccess = ShaderRead << 1,
-    Indirect = UnorderedAccess << 1,
-    HostRead = Indirect << 1,
-    HostWrite = HostRead << 1
+// A layout describes physical placement. Access and synchronization scope are independent.
+enum class TextureLayout : uint32_t {
+    Undefined,
+    Common,
+    Present,
+    CopySource,
+    CopyDest,
+    ShaderRead,
+    RenderTarget,
+    DepthStencilRead,
+    DepthStencilWrite,
+    UnorderedAccess,
+    ResolveSource,
+    ResolveDest,
+    DepthReadStencilWrite,
+    DepthWriteStencilRead,
+    AttachmentResolveDest,
+    PixelLocalRead
 };
 
-enum class TextureState : uint32_t {
-    UNKNOWN = 0x0,
-    Undefined = 0x1,
-    Common = Undefined << 1,
-    Present = Common << 1,
-    CopySource = Present << 1,
-    CopyDestination = CopySource << 1,
-    ShaderRead = CopyDestination << 1,
-    RenderTarget = ShaderRead << 1,
-    DepthRead = RenderTarget << 1,
-    DepthWrite = DepthRead << 1,
-    UnorderedAccess = DepthWrite << 1,
-    ResolveSource = UnorderedAccess << 1,
-    ResolveDestination = ResolveSource << 1,
-    DepthReadStencilWrite = ResolveDestination << 1,
-    DepthWriteStencilRead = DepthReadStencilWrite << 1,
-    AttachmentResolveDestination = DepthWriteStencilRead << 1
+enum class AccessFlag : uint32_t {
+    None = 0,
+    IndirectRead = 1u << 0,
+    IndexRead = 1u << 1,
+    VertexRead = 1u << 2,
+    ConstantRead = 1u << 3,
+    ShaderRead = 1u << 4,
+    ShaderWrite = 1u << 5,
+    PixelLocalRead = 1u << 6,
+    ColorRead = 1u << 7,
+    ColorWrite = 1u << 8,
+    DepthStencilRead = 1u << 9,
+    DepthStencilWrite = 1u << 10,
+    CopyRead = 1u << 11,
+    CopyWrite = 1u << 12,
+    HostRead = 1u << 13,
+    HostWrite = 1u << 14,
+    MemoryRead = 1u << 15,
+    MemoryWrite = 1u << 16,
+    StorageRead = 1u << 17
 };
 
 enum class ResolveMode : uint32_t {
@@ -410,12 +419,14 @@ enum class TextureViewUsage : uint32_t {
     UnorderedAccess,
     DepthReadStencilWrite,
     DepthWriteStencilRead,
+    PixelLocal,
 };
 
 enum class ResourceHint : uint32_t {
     None = 0x0,
     Dedicated = 0x1,
     External = Dedicated << 1,
+    Memoryless = External << 1,
 };
 
 enum class LoadAction : int32_t {
@@ -471,7 +482,8 @@ enum class TimestampClockCalibrationStatus : uint32_t {
 
 enum class TimestampCpuClockDomain : uint32_t {
     Unknown,
-    QueryPerformanceCounter
+    QueryPerformanceCounter,
+    ClockMonotonic  // POSIX CLOCK_MONOTONIC in nanoseconds.
 };
 
 enum class PhysicalDeviceType : int32_t {
@@ -512,12 +524,6 @@ enum class VulkanBufferDescriptorPlacement : uint32_t {
     Dynamic = 1
 };
 
-enum class ExternalOwnershipTransfer : uint32_t {
-    None,
-    Acquire,
-    Release
-};
-
 enum class GpuObjectTag : uint32_t {
     UNKNOWN = 0x0,
     Device = 0x1,
@@ -525,8 +531,8 @@ enum class GpuObjectTag : uint32_t {
     CmdBuffer = CmdQueue << 1,
     CmdEncoder = CmdBuffer << 1,
     CmdAllocator = CmdEncoder << 1,
-    GraphicsCmdEncoder = CmdAllocator | (CmdAllocator << 1),
-    ComputeCmdEncoder = CmdAllocator | (CmdAllocator << 2),
+    GraphicsCmdEncoder = CmdEncoder | (CmdAllocator << 1),
+    ComputeCmdEncoder = CmdEncoder | (CmdAllocator << 2),
     Fence = CmdAllocator << 3,
     Shader = Fence << 1,
     BindingGroupLayout = Shader << 1,
@@ -535,20 +541,14 @@ enum class GpuObjectTag : uint32_t {
     PipelineState = ShaderParameterSet << 1,
     GraphicsPipelineState = PipelineState | (PipelineState << 1),
     ComputePipelineState = PipelineState | (PipelineState << 2),
-    SwapChain = PipelineState << 3,
-    Resource = SwapChain << 1,
+    Resource = PipelineState << 3,
     Buffer = Resource | (Resource << 1),
     Texture = Resource | (Resource << 2),
     ResourceView = Resource << 3,
     TextureView = ResourceView | (ResourceView << 1),
     Sampler = ResourceView << 2,
     QueryPool = Sampler << 1,
-    RenderPass = QueryPool << 1,
-    Framebuffer = RenderPass << 1,
-    VkInstance = Framebuffer << 1,
-    DXGIFactory = VkInstance << 1,
-    PipelineCache = DXGIFactory << 1,
-    VulkanBinarySemaphore = PipelineCache << 1
+    PipelineCache = QueryPool << 1
 };
 
 }  // namespace radray::gpu
@@ -575,15 +575,12 @@ struct is_flags<gpu::TextureUse> : public std::true_type {};
 template <>
 struct is_flags<gpu::SampleCount> : public std::true_type {};
 template <>
-struct is_flags<gpu::BufferState> : public std::true_type {};
-template <>
-struct is_flags<gpu::TextureState> : public std::true_type {};
-
-template <>
 struct is_flags<gpu::ResolveMode> : public std::true_type {};
 
 template <>
 struct is_flags<gpu::TextureAspect> : public std::true_type {};
+template <>
+struct is_flags<gpu::AccessFlag> : public std::true_type {};
 template <>
 struct is_flags<gpu::PipelineStage> : public std::true_type {};
 template <>
@@ -599,9 +596,8 @@ using GpuObjectTags = EnumFlags<gpu::GpuObjectTag>;
 using BufferUses = EnumFlags<gpu::BufferUse>;
 using TextureUses = EnumFlags<gpu::TextureUse>;
 using SampleCountMask = EnumFlags<gpu::SampleCount>;
-using BufferStates = EnumFlags<gpu::BufferState>;
-using TextureStates = EnumFlags<gpu::TextureState>;
 using ResolveModes = EnumFlags<ResolveMode>;
+using AccessFlags = EnumFlags<AccessFlag>;
 using PipelineStages = EnumFlags<PipelineStage>;
 using ShaderStages = EnumFlags<ShaderStage>;
 using TextureAspects = EnumFlags<TextureAspect>;
@@ -612,7 +608,6 @@ using TextureAspects = EnumFlags<TextureAspect>;
 
 namespace radray::gpu {
 
-class DXGIDiagnosticContext;
 class Device;
 class CommandQueue;
 class CommandBuffer;
@@ -620,7 +615,6 @@ class CommandAllocator;
 class GraphicsCommandEncoder;
 class ComputeCommandEncoder;
 class Fence;
-class VulkanBinarySemaphore;
 class Resource;
 class Buffer;
 class Texture;
@@ -634,7 +628,6 @@ class PipelineCache;
 class ComputePipelineState;
 class Sampler;
 class QueryPool;
-class DXGIFactory;
 
 // Structures
 
@@ -658,6 +651,10 @@ using ClearValue = std::variant<ColorClearValue, DepthStencilClearValue>;
 
 using GpuLogCallback = void (*)(LogLevel level, std::string_view message, void* userData);
 
+/// The RHI wrapper diagnoses invalid descriptors, object ownership, lifetime and command order.
+/// Enabled by default in debug builds. Driver diagnostics are configured independently.
+/// With the wrapper disabled these are caller preconditions in every build configuration.
+/// Use live objects from the same public device throughout a call, including borrowed resources.
 struct GpuValidationOptions {
 #if defined(RADRAY_IS_DEBUG)
     bool IsEnabled{true};
@@ -666,66 +663,6 @@ struct GpuValidationOptions {
 #endif
     GpuLogCallback LogCallback{nullptr};
     void* LogUserData{nullptr};
-};
-
-struct VulkanInstanceDescriptor {
-    std::string_view AppName{};
-    uint32_t AppVersion{0};
-    std::string_view EngineName{};
-    uint32_t EngineVersion{0};
-    bool IsEnableDebugLayer{false};
-    bool IsEnableGpuBasedValid{false};
-    bool IsEnableSynchronizationValidation{false};
-    GpuLogCallback LogCallback{nullptr};
-    void* LogUserData{nullptr};
-};
-
-struct DXGIFactoryDescriptor {
-    bool IsEnableDebugLayer{false};
-    bool IsEnableGpuBasedValid{false};
-    GpuLogCallback LogCallback{nullptr};
-    void* LogUserData{nullptr};
-    // Required with the debug layer. All concurrently live debug factories in
-    // the process must share this context, including factories retained by devices.
-    shared_ptr<DXGIDiagnosticContext> DiagnosticContext;
-};
-
-struct VulkanPhysicalDeviceInfo {
-    uint32_t Index{0};
-    string Name{};
-    PhysicalDeviceType Type{PhysicalDeviceType::Other};
-    uint32_t VendorId{0};
-    uint32_t DeviceId{0};
-    uint32_t ApiVersionMajor{0};
-    uint32_t ApiVersionMinor{0};
-    uint32_t ApiVersionPatch{0};
-    uint64_t DeviceLocalMemoryBytes{0};
-    bool IsUma{false};
-};
-
-struct DXGIAdapterInfo {
-    uint32_t Index{0};
-    string Name{};
-    PhysicalDeviceType Type{PhysicalDeviceType::Other};
-    uint32_t VendorId{0};
-    uint32_t DeviceId{0};
-    uint64_t DedicatedVideoMemoryBytes{0};
-    uint64_t DedicatedSystemMemoryBytes{0};
-    uint64_t SharedSystemMemoryBytes{0};
-    bool IsSoftware{false};
-    bool IsD3D12Supported{false};
-};
-
-struct D3D12DeviceDescriptor {
-    DXGIFactory* Factory{nullptr};
-    std::optional<uint32_t> AdapterIndex{};
-    array<uint32_t, static_cast<size_t>(QueueType::MAX_COUNT)> QueueCounts{1, 0, 0};
-};
-
-struct VulkanCommandQueueDescriptor {
-    QueueType Type{QueueType::Direct};
-    uint32_t Count{0};
-    std::optional<uint32_t> QueueFamilyIndex{};
 };
 
 struct QueryPoolDescriptor {
@@ -826,6 +763,8 @@ struct TimestampClockCalibrationResult {
     uint64_t CpuTick{0}, CpuFrequencyHz{0};
     uint64_t CpuCallBeginTick{0}, CpuCallEndTick{0};
     int64_t NativeError{0};
+    /// Maximum deviation of this clock pair in nanoseconds, if reported by the backend.
+    std::optional<uint64_t> MaxDeviationNs{};
 };
 
 struct FenceWaitDescriptor {
@@ -839,17 +778,10 @@ struct FenceSignalDescriptor {
     uint64_t Value{0};
 };
 
-struct VulkanBinarySemaphoreWaitDescriptor {
-    VulkanBinarySemaphore* Target{nullptr};
-    PipelineStages DstStages{PipelineStage::AllCommands};
-};
-
 struct CommandQueueSubmitDescriptor {
     std::span<CommandBuffer* const> CmdBuffers{};
     std::span<const FenceWaitDescriptor> WaitFences{};
     std::span<const FenceSignalDescriptor> SignalFences{};
-    std::span<const VulkanBinarySemaphoreWaitDescriptor> VulkanWaitSemaphores{};
-    std::span<VulkanBinarySemaphore* const> VulkanSignalSemaphores{};
     std::optional<uint64_t> LatencyFrameId{};
 };
 
@@ -864,15 +796,36 @@ struct BufferRange {
     friend bool operator==(const BufferRange&, const BufferRange&) noexcept = default;
 };
 
+struct BufferSyncState {
+    PipelineStages Stages{};
+    AccessFlags Access{};
+
+    constexpr bool IsDefined() const noexcept { return bool(Stages) || bool(Access); }
+    friend constexpr bool operator==(const BufferSyncState&, const BufferSyncState&) noexcept = default;
+
+    static constexpr BufferSyncState Undefined() noexcept { return {}; }
+    static constexpr BufferSyncState Common() noexcept { return {PipelineStage::AllCommands, AccessFlag::MemoryRead | AccessFlag::MemoryWrite}; }
+    static constexpr BufferSyncState HostRead() noexcept { return {PipelineStage::Host, AccessFlag::HostRead}; }
+    static constexpr BufferSyncState HostWrite() noexcept { return {PipelineStage::Host, AccessFlag::HostWrite}; }
+    static constexpr BufferSyncState CopySource() noexcept { return {PipelineStage::Copy, AccessFlag::CopyRead}; }
+    static constexpr BufferSyncState CopyDest() noexcept { return {PipelineStage::Copy, AccessFlag::CopyWrite}; }
+    static constexpr BufferSyncState Vertex() noexcept { return {PipelineStage::VertexInput, AccessFlag::VertexRead}; }
+    static constexpr BufferSyncState Index() noexcept { return {PipelineStage::VertexInput, AccessFlag::IndexRead}; }
+    static constexpr BufferSyncState Indirect() noexcept { return {PipelineStage::DrawIndirect, AccessFlag::IndirectRead}; }
+    static constexpr BufferSyncState CBuffer(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::ConstantRead}; }
+    static constexpr BufferSyncState ShaderRead(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::ShaderRead}; }
+    static constexpr BufferSyncState StorageRead(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::StorageRead}; }
+    static constexpr BufferSyncState StorageWrite(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::ShaderWrite}; }
+    static constexpr BufferSyncState StorageReadWrite(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::StorageRead | AccessFlag::ShaderWrite}; }
+};
+
 struct BarrierBufferDescriptor {
     Buffer* Target{nullptr};
-    BufferStates Before{BufferState::UNKNOWN};
-    BufferStates After{BufferState::UNKNOWN};
-    // D3D12 legacy barriers widen this range to the whole buffer.
+    // Legacy D3D12 transitions cover the entire buffer. Vulkan uses the byte range.
     BufferRange Range{BufferRange::AllRange()};
-    ShaderStages BeforeStages{ShaderStage::UNKNOWN}, AfterStages{ShaderStage::UNKNOWN};
-    ExternalOwnershipTransfer ExternalTransfer{ExternalOwnershipTransfer::None};
-    // Include the destination stages in the source scope to chain a preceding queue wait.
+    BufferSyncState Before{}, After{};
+    // Chain the Vulkan source scope to a submit-level fence/semaphore wait targeting After.Stages.
+    // Set only on the first barrier for this range after that wait, never on an ownership acquire.
     bool AfterQueueWait{false};
 };
 
@@ -890,22 +843,52 @@ struct SubresourceRange {
     friend bool operator==(const SubresourceRange&, const SubresourceRange&) noexcept = default;
 };
 
+struct TextureSyncState {
+    PipelineStages Stages{};
+    AccessFlags Access{};
+    TextureLayout Layout{TextureLayout::Undefined};
+
+    constexpr bool IsDefined() const noexcept { return Layout != TextureLayout::Undefined; }
+    friend constexpr bool operator==(const TextureSyncState&, const TextureSyncState&) noexcept = default;
+
+    static constexpr TextureSyncState Undefined() noexcept { return {}; }
+    static constexpr TextureSyncState Common() noexcept { return {PipelineStage::AllCommands, AccessFlag::MemoryRead | AccessFlag::MemoryWrite, TextureLayout::Common}; }
+    static constexpr TextureSyncState Present() noexcept { return {PipelineStage::BottomOfPipe, {}, TextureLayout::Present}; }
+    static constexpr TextureSyncState CopySource() noexcept { return {PipelineStage::Copy, AccessFlag::CopyRead, TextureLayout::CopySource}; }
+    static constexpr TextureSyncState CopyDest() noexcept { return {PipelineStage::Copy, AccessFlag::CopyWrite, TextureLayout::CopyDest}; }
+    static constexpr TextureSyncState ResolveSource() noexcept { return {PipelineStage::Copy, AccessFlag::CopyRead, TextureLayout::ResolveSource}; }
+    static constexpr TextureSyncState ResolveDest() noexcept { return {PipelineStage::Copy, AccessFlag::CopyWrite, TextureLayout::ResolveDest}; }
+    static constexpr TextureSyncState AttachmentResolveDest() noexcept { return {PipelineStage::ColorAttachment | PipelineStage::DepthStencil, AccessFlag::ColorWrite | AccessFlag::DepthStencilWrite, TextureLayout::AttachmentResolveDest}; }
+    static constexpr TextureSyncState RenderTarget() noexcept { return {PipelineStage::ColorAttachment, AccessFlag::ColorRead | AccessFlag::ColorWrite, TextureLayout::RenderTarget}; }
+    static constexpr TextureSyncState PixelLocalRead() noexcept { return {PipelineStage::PixelShader, AccessFlag::PixelLocalRead, TextureLayout::PixelLocalRead}; }
+    static constexpr TextureSyncState DepthStencilWrite() noexcept { return {PipelineStage::DepthStencil, AccessFlag::DepthStencilRead | AccessFlag::DepthStencilWrite, TextureLayout::DepthStencilWrite}; }
+    static constexpr TextureSyncState DepthStencilRead(PipelineStages sampledStages = {}) noexcept {
+        return {PipelineStage::DepthStencil | sampledStages, AccessFlag::DepthStencilRead | (sampledStages ? AccessFlag::ShaderRead : AccessFlag::None), TextureLayout::DepthStencilRead};
+    }
+    static constexpr TextureSyncState DepthReadStencilWrite(PipelineStages sampledStages = {}) noexcept {
+        return {PipelineStage::DepthStencil | sampledStages, AccessFlag::DepthStencilRead | AccessFlag::DepthStencilWrite | (sampledStages ? AccessFlag::ShaderRead : AccessFlag::None), TextureLayout::DepthReadStencilWrite};
+    }
+    static constexpr TextureSyncState DepthWriteStencilRead(PipelineStages sampledStages = {}) noexcept {
+        return {PipelineStage::DepthStencil | sampledStages, AccessFlag::DepthStencilRead | AccessFlag::DepthStencilWrite | (sampledStages ? AccessFlag::ShaderRead : AccessFlag::None), TextureLayout::DepthWriteStencilRead};
+    }
+    static constexpr TextureSyncState ShaderRead(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::ShaderRead, TextureLayout::ShaderRead}; }
+    static constexpr TextureSyncState StorageRead(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::StorageRead, TextureLayout::UnorderedAccess}; }
+    static constexpr TextureSyncState StorageWrite(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::ShaderWrite, TextureLayout::UnorderedAccess}; }
+    static constexpr TextureSyncState StorageReadWrite(PipelineStages stages = PipelineStage::AllCommands) noexcept { return {stages, AccessFlag::StorageRead | AccessFlag::ShaderWrite, TextureLayout::UnorderedAccess}; }
+};
+
 struct BarrierTextureDescriptor {
     Texture* Target{nullptr};
-    TextureStates Before{TextureState::UNKNOWN};
-    TextureStates After{TextureState::UNKNOWN};
     SubresourceRange Range{SubresourceRange::AllSub()};
-    ShaderStages BeforeStages{ShaderStage::UNKNOWN}, AfterStages{ShaderStage::UNKNOWN};
-    ExternalOwnershipTransfer ExternalTransfer{ExternalOwnershipTransfer::None};
-    // Include the destination stages in the source scope to chain a preceding queue wait.
+    TextureSyncState Before{}, After{};
+    // Discard never changes the tracked physical Before.Layout.
+    bool DiscardContent{false};
+    // Chain the Vulkan source scope to a submit-level fence/semaphore wait targeting After.Stages.
+    // Set only on the first barrier for this range after that wait, never on an ownership acquire.
     bool AfterQueueWait{false};
 };
 
-struct BarrierUavDescriptor {
-    Resource* Target;
-};
-
-using ResourceBarrierDescriptor = std::variant<BarrierBufferDescriptor, BarrierTextureDescriptor, BarrierUavDescriptor>;
+using ResourceBarrierDescriptor = std::variant<BarrierBufferDescriptor, BarrierTextureDescriptor>;
 
 struct RenderPassColorAttachment {
     TextureView* View;
@@ -968,6 +951,7 @@ struct TextureViewDescriptor {
     TextureFormat Format{TextureFormat::UNKNOWN};
     SubresourceRange Range{};
     TextureViewUsage Usage{TextureViewUsage::UNKNOWN};
+    TextureLayout PixelLocalLayout{TextureLayout::Undefined};
 };
 
 struct BufferDescriptor {
@@ -1055,9 +1039,18 @@ struct D3D12BindingDescriptor {
 };
 
 struct VulkanBindingDescriptor {
+    enum class InputAttachmentType : uint32_t {
+        Float = 1,
+        Sint = 2,
+        Uint = 3
+    };
+
     uint32_t Set{0};
     uint32_t Binding{0};
     VulkanBufferDescriptorPlacement Placement{VulkanBufferDescriptorPlacement::Regular};
+    std::optional<uint32_t> InputAttachmentIndex{};
+    InputAttachmentType InputType{InputAttachmentType::Float};
+    bool MultisampledInput{};
 
     friend bool operator==(const VulkanBindingDescriptor&, const VulkanBindingDescriptor&) noexcept = default;
 };
@@ -1294,6 +1287,7 @@ struct DeviceDetail {
 struct QueueCapabilities {
     uint32_t CreatedCount{0};
     bool Dedicated{false};
+    PipelineStages SupportedQueueStages{};
 };
 
 struct DeviceLimits {
@@ -1327,13 +1321,17 @@ struct DeviceFeatures {
     bool IndirectDispatch{false};
     bool SubresourceBarriers{false};
     bool IndependentDepthStencilTransitions{false};
-    bool UavMemoryBarrier{false};
+    bool SampleRateShading{false};
     ShaderStages UavWriteStages{ShaderStage::UNKNOWN};
     bool SamplerAnisotropy{false}, SamplerMirrorClampToEdge{false}, SamplerFilterMinmax{false};
     bool SamplerAnisotropyPointMip{false};
     bool SamplerUnnormalizedCoordinates{false}, SamplerIntegerBorderColor{false};
     bool IsLayeredRenderingFromVertexShaderSupported{false};
     bool NarrowQuadrilateralLines{false};
+    bool SupportsNativeTiledPass{false};
+    bool SupportsMemorylessAttachments{false};
+    ResolveModes DepthResolveModes{}, StencilResolveModes{};
+    uint32_t MaxMultiviewViewCount{};
 };
 
 struct DeviceMemoryInfo {
@@ -1367,6 +1365,9 @@ struct GpuDeviceCapabilities {
     DeviceLimits Limits;
     DeviceFeatures Features;
     array<QueueCapabilities, static_cast<size_t>(QueueType::MAX_COUNT)> Queues{};
+    // Allows a completed frame slot to reuse descriptor contents for identical bindings.
+    // Validation devices always require fresh writes for resource tracking.
+    bool CanRetainParameterBindings{false};
 };
 
 struct TextureSupportQuery {
@@ -1396,14 +1397,6 @@ struct AttachmentResolveSupport {
 
 // Classes
 
-class VulkanDeviceDescriptor {
-public:
-    std::optional<uint32_t> PhysicalDeviceIndex{};
-    std::span<const VulkanCommandQueueDescriptor> Queues{};
-};
-
-using DeviceDescriptor = std::variant<D3D12DeviceDescriptor, VulkanDeviceDescriptor>;
-
 class GpuObject {
 public:
     GpuObject() noexcept = default;
@@ -1413,7 +1406,7 @@ public:
     GpuObject& operator=(const GpuObject&) = delete;
     GpuObject& operator=(GpuObject&&) = delete;
 
-    virtual GpuObjectTags GetTag() const noexcept = 0;
+    virtual GpuObjectTags GetTag() const noexcept;
 
     virtual bool IsValid() const noexcept = 0;
 
@@ -1423,6 +1416,7 @@ public:
 class PipelineCache : public GpuObject {
 public:
     GpuObjectTags GetTag() const noexcept final;
+
     // Device/driver-specific bytes. An empty result is valid when persistence is unavailable.
     virtual vector<byte> GetData() const noexcept = 0;
 };
@@ -1434,14 +1428,13 @@ public:
     virtual void SetDebugName(std::string_view name) noexcept = 0;
 };
 
-class DXGIDiagnosticContext {
+class IBindableGpuResource {
 public:
-    virtual ~DXGIDiagnosticContext() noexcept = default;
-    DXGIDiagnosticContext(const DXGIDiagnosticContext&) = delete;
-    DXGIDiagnosticContext& operator=(const DXGIDiagnosticContext&) = delete;
+    virtual ~IBindableGpuResource() noexcept = default;
 
-protected:
-    DXGIDiagnosticContext() noexcept = default;
+    // A nonzero identity is stable for the object's lifetime and changes on address reuse.
+    // Zero forbids reusing its descriptor contents across frames.
+    virtual uint64_t GetBindingIdentity() const noexcept = 0;
 };
 
 class DeviceExtension {
@@ -1489,8 +1482,6 @@ public:
 
     virtual Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept = 0;
 
-    virtual Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept = 0;
-
     virtual Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept = 0;
 
     virtual Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept = 0;
@@ -1527,6 +1518,7 @@ public:
     virtual void Wait() noexcept = 0;
 
     virtual QueueType GetQueueType() const noexcept = 0;
+
     // Zero means this queue cannot record regular timestamp queries.
     virtual uint32_t GetTimestampValidBits() const noexcept;
 
@@ -1567,7 +1559,8 @@ public:
 
     virtual void ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept = 0;
 
-    /// Returns null on invalid recording state, invalid attachments or native acquisition failure, without recording a pass.
+    /// Requires a recording direct command buffer outside a pass and a valid render scope.
+    /// Returns null on native acquisition failure or when RHI validation rejects the scope.
     virtual Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept = 0;
 
     /// Takes ownership of encoder on entry and destroys it before returning; validation failure aborts.
@@ -1583,6 +1576,7 @@ public:
     virtual void CopyBufferToTexture(Texture* dst, SubresourceRange dstRange, Buffer* src, uint64_t srcOffset) noexcept = 0;
 
     virtual bool CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor&) noexcept = 0;
+
     virtual bool CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor&) noexcept = 0;
 
     virtual void CopyTextureToBuffer(Buffer* dst, uint64_t dstOffset, Texture* src, SubresourceRange srcRange) noexcept = 0;
@@ -1611,6 +1605,8 @@ public:
     virtual TimestampQueryCalibration GetTimestampCalibration(CommandQueue* queue) const noexcept = 0;
 };
 
+/// Use only during the corresponding pass. Bind a matching pipeline before setting parameters.
+/// After a layout change or subpass transition, bind all required groups before drawing or dispatching.
 class CommandEncoder : public GpuObject {
 public:
     virtual ~CommandEncoder() noexcept = default;
@@ -1690,12 +1686,6 @@ public:
     virtual void Wait(uint64_t value) noexcept = 0;
 };
 
-class VulkanBinarySemaphore : public GpuObject, public IDebugName {
-public:
-    ~VulkanBinarySemaphore() noexcept override = default;
-    GpuObjectTags GetTag() const noexcept final;
-};
-
 class Resource : public GpuObject, public IDebugName {
 public:
     virtual ~Resource() noexcept = default;
@@ -1706,7 +1696,7 @@ public:
     virtual ~ResourceView() noexcept = default;
 };
 
-class Buffer : public Resource {
+class Buffer : public Resource, public IBindableGpuResource {
 public:
     virtual ~Buffer() noexcept = default;
 
@@ -1734,7 +1724,7 @@ public:
     virtual TextureDescriptor GetDesc() const noexcept = 0;
 };
 
-class TextureView : public ResourceView {
+class TextureView : public ResourceView, public IBindableGpuResource {
 public:
     virtual ~TextureView() noexcept = default;
 
@@ -1771,6 +1761,8 @@ public:
     virtual PipelineLayoutDescriptor GetDesc() const noexcept = 0;
 };
 
+/// Supply resources compatible with the declared binding, usage, range and alignment.
+/// Finish writes before binding. Keep the set and resources alive until the command epoch ends.
 class ShaderParameterSet : public GpuObject {
 public:
     virtual ~ShaderParameterSet() noexcept = default;
@@ -1779,6 +1771,8 @@ public:
 
     virtual bool Set(uint32_t bindingId, uint32_t arrayElement, ShaderParameterValue value) noexcept = 0;
 
+    /// Flush all descriptor table updates successfully before binding. Vulkan also flushes
+    /// pending descriptor writes on bind. A failed flush can be retried after freeing storage.
     virtual bool FlushWrites() noexcept = 0;
 
     /// Caller must have ended every command epoch using this set before reuse.
@@ -1809,42 +1803,24 @@ public:
     GpuObjectTags GetTag() const noexcept final;
 };
 
-class Sampler : public GpuObject, public IDebugName {
+class Sampler : public GpuObject, public IDebugName, public IBindableGpuResource {
 public:
     virtual ~Sampler() noexcept = default;
 
     GpuObjectTags GetTag() const noexcept final;
 };
 
-class InstanceVulkan : public GpuObject {
-public:
-    virtual ~InstanceVulkan() noexcept = default;
-
-    GpuObjectTags GetTag() const noexcept final;
-
-    virtual vector<VulkanPhysicalDeviceInfo> GetPhysicalDevices() const noexcept = 0;
-
-    virtual std::optional<uint32_t> SelectHighPerformancePhysicalDevice() const noexcept = 0;
-    virtual bool IsValidationEnabled() const noexcept = 0;
-};
-
-class DXGIFactory : public GpuObject {
-public:
-    virtual ~DXGIFactory() noexcept = default;
-
-    GpuObjectTags GetTag() const noexcept final;
-
-    virtual vector<DXGIAdapterInfo> GetAdapters() const noexcept = 0;
-
-    virtual std::optional<uint32_t> SelectHighPerformanceAdapter() const noexcept = 0;
-    virtual bool IsValidationEnabled() const noexcept = 0;
-};
-
 // Function declarations
+
+constexpr BufferSyncState MergeReadOnlyBufferSync(BufferSyncState a, BufferSyncState b) noexcept {
+    RADRAY_ASSERT(!((a.Access | b.Access) & (AccessFlag::ShaderWrite | AccessFlag::CopyWrite | AccessFlag::HostWrite | AccessFlag::MemoryWrite)));
+    return {a.Stages | b.Stages, a.Access | b.Access};
+}
 
 AttachmentSignature GetAttachmentSignature(const GraphicsPipelineStateDescriptor& desc);
 SubresourceRange ResolveSubresourceRange(const TextureDescriptor& desc, SubresourceRange range) noexcept;
 std::optional<SubresourceRange> NormalizeSubresourceRange(const TextureDescriptor& desc, SubresourceRange range) noexcept;
+bool ValidTextureHints(const TextureDescriptor& desc) noexcept;
 bool AreWaitStagesSupported(QueueType queue, PipelineStages stages) noexcept;
 bool IsValidShaderStages(ShaderStages stages) noexcept;
 bool IsValidSamplerDescriptor(const SamplerDescriptor& s) noexcept;
@@ -1854,7 +1830,7 @@ bool IsValidPushConstantRange(const PushConstantDescriptor& p, GpuBackend backen
 BindingRegisterClass GetBindingRegisterClass(BindingKind kind) noexcept;
 bool IsWritableBinding(BindingKind kind) noexcept;
 bool CanBeRootDescriptor(BindingKind kind) noexcept;
-TextureStates TextureStateForAspect(TextureStates states, TextureAspect aspect) noexcept;
+TextureSyncState TextureSyncForAspect(TextureSyncState state, TextureAspect aspect) noexcept;
 bool IsDepthStencilViewUsage(TextureViewUsage usage) noexcept;
 bool IsDepthReadOnly(TextureViewUsage usage) noexcept;
 bool IsStencilReadOnly(TextureViewUsage usage) noexcept;
@@ -1868,6 +1844,14 @@ IndexFormat SizeInBytesToIndexFormat(uint32_t size) noexcept;
 TextureFormatBlockInfo GetTextureFormatBlockInfo(TextureFormat format) noexcept;
 bool IsBlockCompressedFormat(TextureFormat format) noexcept;
 uint32_t GetTextureFormatBytesPerPixel(TextureFormat format) noexcept;
+PipelineStages SupportedStages(QueueType queue) noexcept;
+BarrierTextureDescriptor MakeTextureBarrier(
+    Texture* target, TextureSyncState before, TextureSyncState after,
+    SubresourceRange range = SubresourceRange::AllSub(), bool discardContent = false,
+    bool afterWait = false) noexcept;
+BarrierBufferDescriptor MakeBufferBarrier(
+    Buffer* target, BufferSyncState before, BufferSyncState after,
+    BufferRange range = BufferRange::AllRange(), bool afterWait = false) noexcept;
 
 std::string_view format_as(ShaderStage v) noexcept;
 std::string_view format_as(ShaderBlobCategory v) noexcept;
@@ -1881,9 +1865,9 @@ std::string_view format_as(PolygonMode v) noexcept;
 std::string_view format_as(LineRasterizationMode v) noexcept;
 std::string_view format_as(TextureDimension v) noexcept;
 std::string_view format_as(PipelineStage v) noexcept;
-std::string_view format_as(BufferState v) noexcept;
+std::string_view format_as(AccessFlag v) noexcept;
 std::string_view format_as(ResolveMode v) noexcept;
-std::string_view format_as(TextureState v) noexcept;
+std::string_view format_as(TextureLayout v) noexcept;
 std::string_view format_as(TextureViewUsage v) noexcept;
 std::string_view format_as(GpuObjectTag v) noexcept;
 std::string_view format_as(FenceStatus v) noexcept;

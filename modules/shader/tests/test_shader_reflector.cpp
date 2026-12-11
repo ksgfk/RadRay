@@ -25,7 +25,7 @@ vector<byte> Fixture(std::string_view name, bool dxil) {
 shader::ShaderArtifactDecodeOptions Options(std::span<const byte> bytes, bool dxil) {
     shader::WireMetadataEnvelope envelope{};
     if (bytes.size() >= sizeof(envelope)) shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
+    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
 }
 
 class Pair {
@@ -298,7 +298,7 @@ std::optional<CompiledDualVariant> CompileDual(const Client& client, std::string
     for (const auto& lane : *compiled.Value) {
         WireMetadataEnvelope envelope{};
         if (lane.Metadata.size() >= sizeof(envelope)) DecodeShaderMetadataEnvelope(std::span<const byte>{lane.Metadata}.first(152), envelope);
-        const ShaderArtifactDecodeOptions opts{lane.Target, envelope.GpuArtifact, kShaderToolchainIdentity};
+        const ShaderArtifactDecodeOptions opts{lane.Target, envelope.GpuArtifact, ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
         if (lane.Target == ShaderTarget::DXIL) {
             out.DxBytes = lane.Metadata;
             auto decoded = DecodeDxilShaderArtifact(out.DxBytes, opts);

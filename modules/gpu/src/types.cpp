@@ -14,6 +14,8 @@ namespace radray::gpu {
 
 GpuObjectTags PipelineCache::GetTag() const noexcept { return GpuObjectTag::PipelineCache; }
 
+GpuObjectTags GpuObject::GetTag() const noexcept { return GpuObjectTag::UNKNOWN; }
+
 GpuObjectTags Device::GetTag() const noexcept { return GpuObjectTag::Device; }
 
 Nullable<DeviceExtension*> Device::QueryExtension(std::string_view) noexcept { return nullptr; }
@@ -38,8 +40,6 @@ GpuObjectTags ComputeCommandEncoder::GetTag() const noexcept { return GpuObjectT
 
 GpuObjectTags Fence::GetTag() const noexcept { return GpuObjectTag::Fence; }
 
-GpuObjectTags VulkanBinarySemaphore::GetTag() const noexcept { return GpuObjectTag::VulkanBinarySemaphore; }
-
 GpuObjectTags Buffer::GetTag() const noexcept { return GpuObjectTag::Buffer; }
 
 GpuObjectTags Texture::GetTag() const noexcept { return GpuObjectTag::Texture; }
@@ -61,10 +61,6 @@ GpuObjectTags GraphicsPipelineState::GetTag() const noexcept { return GpuObjectT
 GpuObjectTags ComputePipelineState::GetTag() const noexcept { return GpuObjectTag::ComputePipelineState; }
 
 GpuObjectTags Sampler::GetTag() const noexcept { return GpuObjectTag::Sampler; }
-
-GpuObjectTags InstanceVulkan::GetTag() const noexcept { return GpuObjectTag::VkInstance; }
-
-GpuObjectTags DXGIFactory::GetTag() const noexcept { return GpuObjectTag::DXGIFactory; }
 
 AttachmentSignature GetAttachmentSignature(const GraphicsPipelineStateDescriptor& desc) {
     AttachmentSignature result{{}, {}, desc.MultiSample.Count};
@@ -93,17 +89,37 @@ std::optional<SubresourceRange> NormalizeSubresourceRange(const TextureDescripto
     return range;
 }
 
-bool AreWaitStagesSupported(QueueType queue, PipelineStages stages) noexcept {
+PipelineStages SupportedStages(QueueType queue) noexcept {
     using enum PipelineStage;
     constexpr auto copy = TopOfPipe | Copy | BottomOfPipe | AllCommands;
     constexpr auto compute = copy | DrawIndirect | ComputeShader;
     constexpr auto direct = compute | VertexInput | VertexShader | PixelShader | DepthStencil | ColorAttachment | AllGraphics;
     switch (queue) {
-        case QueueType::Direct: return stages && !(stages & ~direct);
-        case QueueType::Compute: return stages && !(stages & ~compute);
-        case QueueType::Copy: return stages && !(stages & ~copy);
-        default: return false;
+        case QueueType::Direct: return direct;
+        case QueueType::Compute: return compute;
+        case QueueType::Copy: return copy;
+        default: return {};
     }
+}
+
+bool AreWaitStagesSupported(QueueType queue, PipelineStages stages) noexcept {
+    return stages && !(stages & ~SupportedStages(queue));
+}
+
+bool ValidTextureHints(const TextureDescriptor& desc) noexcept {
+    constexpr auto attachments = TextureUse::RenderTarget | TextureUse::DepthStencilWrite | TextureUse::DepthStencilRead | TextureUse::PixelLocal;
+    return !desc.Hints.HasFlag(ResourceHint::Memoryless) ||
+           (desc.Usage && !(desc.Usage & ~attachments) && !desc.Hints.HasFlag(ResourceHint::External));
+}
+
+BarrierTextureDescriptor MakeTextureBarrier(Texture* target, TextureSyncState before, TextureSyncState after,
+                                            SubresourceRange range, bool discardContent, bool afterWait) noexcept {
+    return {target, range, before, after, discardContent, afterWait};
+}
+
+BarrierBufferDescriptor MakeBufferBarrier(Buffer* target, BufferSyncState before, BufferSyncState after,
+                                          BufferRange range, bool afterWait) noexcept {
+    return {target, range, before, after, afterWait};
 }
 
 bool IsValidShaderStages(ShaderStages stages) noexcept {
@@ -136,7 +152,8 @@ bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexc
     }
     if (backend == GpuBackend::Vulkan && b.Vulkan) {
         const auto& v = *b.Vulkan;
-        return EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
+        return (!v.InputAttachmentIndex || (b.Kind == BindingKind::Texture && b.Count == 1 && b.Stages == ShaderStage::Pixel && EnumContains(v.InputType))) &&
+               EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
                (v.Placement != VulkanBufferDescriptorPlacement::Dynamic || singleRootBuffer);
     }
     return false;
@@ -174,15 +191,14 @@ bool CanBeRootDescriptor(BindingKind kind) noexcept {
            kind == BindingKind::RWStructuredBuffer || kind == BindingKind::RawBuffer || kind == BindingKind::RWRawBuffer;
 }
 
-TextureStates TextureStateForAspect(TextureStates states, TextureAspect aspect) noexcept {
-    const bool depthRead = states.HasFlag(TextureState::DepthReadStencilWrite);
-    const bool stencilRead = states.HasFlag(TextureState::DepthWriteStencilRead);
-    if (!depthRead && !stencilRead) return states;
-    const bool read = aspect == TextureAspect::Depth ? depthRead : stencilRead;
-    auto result = TextureStates{states.value() & ~(uint32_t(TextureState::DepthReadStencilWrite) | uint32_t(TextureState::DepthWriteStencilRead))};
-    if (!read) result = TextureStates{result.value() & ~uint32_t(TextureState::ShaderRead)};
-    result |= read ? TextureState::DepthRead : TextureState::DepthWrite;
-    return result;
+TextureSyncState TextureSyncForAspect(TextureSyncState state, TextureAspect aspect) noexcept {
+    const bool depthRead = state.Layout == TextureLayout::DepthReadStencilWrite;
+    if (!depthRead && state.Layout != TextureLayout::DepthWriteStencilRead) return state;
+    if (aspect != TextureAspect::Depth && aspect != TextureAspect::Stencil) return state;
+    if ((aspect == TextureAspect::Depth) != depthRead) return TextureSyncState::DepthStencilWrite();
+    state.Layout = TextureLayout::DepthStencilRead;
+    state.Access &= ~AccessFlags{AccessFlag::DepthStencilWrite};
+    return state;
 }
 
 bool IsDepthStencilViewUsage(TextureViewUsage usage) noexcept {
@@ -477,15 +493,15 @@ std::string_view format_as(PipelineStage v) noexcept {
     return v == PipelineStage::NONE ? "NONE" : EnumFlagBitNameOr(v);
 }
 
-std::string_view format_as(BufferState v) noexcept {
+std::string_view format_as(AccessFlag v) noexcept {
     // 位标志枚举, 取值超出默认反射范围, 需按位反射。
-    return EnumFlagBitNameOr(v);
+    return v == AccessFlag::None ? "None" : EnumFlagBitNameOr(v);
 }
 
 std::string_view format_as(ResolveMode v) noexcept { return magic_enum::enum_name(v); }
 
-std::string_view format_as(TextureState v) noexcept {
-    return EnumFlagBitNameOr(v);
+std::string_view format_as(TextureLayout v) noexcept {
+    return EnumNameOr(v);
 }
 
 std::string_view format_as(TextureViewUsage v) noexcept {
@@ -511,18 +527,13 @@ std::string_view format_as(GpuObjectTag v) noexcept {
         case GpuObjectTag::PipelineState: return "PipelineState";
         case GpuObjectTag::GraphicsPipelineState: return "GraphicsPipelineState";
         case GpuObjectTag::ComputePipelineState: return "ComputePipelineState";
-        case GpuObjectTag::VulkanBinarySemaphore: return "VulkanBinarySemaphore";
-        case GpuObjectTag::SwapChain: return "SwapChain";
         case GpuObjectTag::Resource: return "Resource";
         case GpuObjectTag::Buffer: return "Buffer";
         case GpuObjectTag::Texture: return "Texture";
-        case GpuObjectTag::RenderPass: return "RenderPass";
-        case GpuObjectTag::Framebuffer: return "Framebuffer";
         case GpuObjectTag::ResourceView: return "ResourceView";
         case GpuObjectTag::TextureView: return "TextureView";
         case GpuObjectTag::Sampler: return "Sampler";
-        case GpuObjectTag::VkInstance: return "VkInstance";
-        case GpuObjectTag::DXGIFactory: return "DXGIFactory";
+        case GpuObjectTag::PipelineCache: return "PipelineCache";
         default: return "UNKNOWN";
     }
 }

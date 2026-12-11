@@ -136,12 +136,22 @@ INSTANTIATE_TEST_SUITE_P(Backends, DeviceContextGpuTest, testing::ValuesIn(gpu::
 
 class DeviceContextFactoryGpuTest : public testing::TestWithParam<gpu::GpuBackend> {};
 
+TEST_P(DeviceContextFactoryGpuTest, DisablesValidationEvenInDebug) {
+    auto env = Environment::Create(GetParam(), false, "DeviceContextFactoryGpuTest");
+    if (!env && !gpu::test::IsBackendRequired(GetParam())) GTEST_SKIP() << "Backend unavailable";
+    ASSERT_TRUE(env);
+    auto context = DeviceContext::Create(*env);
+    ASSERT_TRUE(context);
+    EXPECT_EQ(gpu::detail::UnwrapValidationObject(&context->GetDevice()).Get(), &context->GetDevice());
+}
+
 TEST_P(DeviceContextFactoryGpuTest, FactoryCreatesExportablePipelineCacheAndDestroysCleanly) {
     auto env = Environment::Create(GetParam(), true, "DeviceContextFactoryGpuTest");
     if (!env) GTEST_SKIP() << "backend environment unavailable";
     auto context = DeviceContext::Create(*env);
     ASSERT_TRUE(context);
     auto owner = context.Release();
+    EXPECT_NE(gpu::detail::UnwrapValidationObject(&owner->GetDevice()).Get(), &owner->GetDevice());
     ASSERT_TRUE(owner->GetPipelineCache());
     EXPECT_TRUE(owner->GetPipelineCache()->IsValid());
     const auto data = owner->GetPipelineCacheData();

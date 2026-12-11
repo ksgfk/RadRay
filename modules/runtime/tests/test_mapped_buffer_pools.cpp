@@ -59,13 +59,13 @@ TEST(MappedBufferPools, GrowthPreservesEarlierAddressesAndResetReusesMappedPages
     uint32_t maps = 0;
     device.OnMap = [&] { ++maps; };
     DynamicBufferArena arena{device, 16};
-    auto first = arena.Allocate(16, 4, 16, BufferState::Vertex);
+    auto first = arena.Allocate(16, 4, 16, BufferSyncState::Vertex());
     ASSERT_TRUE(first);
     const auto desc = first->Buffer->GetDesc();
     EXPECT_EQ(desc.Memory, MemoryType::HostUpload);
     EXPECT_TRUE(desc.Usage.HasFlag(BufferUse::MapWrite | BufferUse::CopySource | BufferUse::Vertex | BufferUse::CBuffer));
     EXPECT_EQ(desc.Hints, ResourceHint::None);
-    auto second = arena.Allocate(32, 4, 32, BufferState::CopySource);
+    auto second = arena.Allocate(32, 4, 32, BufferSyncState::CopySource());
     ASSERT_TRUE(second);
     EXPECT_NE(first->Buffer, second->Buffer);
     first->Data.Get()[0] = byte{42};
@@ -77,7 +77,7 @@ TEST(MappedBufferPools, GrowthPreservesEarlierAddressesAndResetReusesMappedPages
     arena.BeginFrame();
     EXPECT_EQ(arena.GetUsedBytes(), 0u);
     EXPECT_EQ(arena.GetCapacity(), 48u);
-    auto reused = arena.Allocate(16, 4, 16, BufferState::Vertex);
+    auto reused = arena.Allocate(16, 4, 16, BufferSyncState::Vertex());
     ASSERT_TRUE(reused);
     EXPECT_EQ(arena.GetUsedBytes(), 16u);
     EXPECT_EQ(reused->Buffer, first->Buffer);
@@ -91,9 +91,9 @@ TEST(MappedBufferPools, SharedPageUnifiesReadStatesAndPaddingDoesNotOverlap) {
     vector<BufferRange> flushed;
     device.OnFlush = [&](BufferRange range) { flushed.push_back(range); };
     DynamicBufferArena arena{device, 1024};
-    const auto constants = arena.Allocate(80, 256, 256, BufferState::CBuffer);
-    const auto vertices = arena.Allocate(16, 4, 16, BufferState::Vertex);
-    const auto copy = arena.Allocate(4, 4, 4, BufferState::CopySource);
+    const auto constants = arena.Allocate(80, 256, 256, BufferSyncState::CBuffer());
+    const auto vertices = arena.Allocate(16, 4, 16, BufferSyncState::Vertex());
+    const auto copy = arena.Allocate(4, 4, 4, BufferSyncState::CopySource());
     ASSERT_TRUE(constants && vertices && copy);
     EXPECT_EQ(constants->Buffer, vertices->Buffer);
     EXPECT_EQ(copy->Buffer, vertices->Buffer);
@@ -106,7 +106,7 @@ TEST(MappedBufferPools, SharedPageUnifiesReadStatesAndPaddingDoesNotOverlap) {
     vector<ResourceBarrierDescriptor> barriers;
     arena.AppendReadBarriers(barriers);
     ASSERT_EQ(barriers.size(), 1u);
-    EXPECT_EQ(std::get<BarrierBufferDescriptor>(barriers[0]).After, BufferState::CBuffer | BufferState::Vertex | BufferState::CopySource);
+    EXPECT_EQ(std::get<BarrierBufferDescriptor>(barriers[0]).After, MergeReadOnlyBufferSync(MergeReadOnlyBufferSync(BufferSyncState::CBuffer(), BufferSyncState::Vertex()), BufferSyncState::CopySource()));
 }
 
 TEST(MappedBufferPools, StagingAndDynamicPagesRemainSeparateWithExactBufferUsage) {
@@ -116,8 +116,8 @@ TEST(MappedBufferPools, StagingAndDynamicPagesRemainSeparateWithExactBufferUsage
     StagingBufferPool stagingPool{device, 63};
     const auto staging = stagingPool.Allocate(5, 4);
     const auto aligned = stagingPool.Allocate(3, 8);
-    const auto vertex = arena.Allocate(4, 4, 4, BufferState::Vertex);
-    const auto index = arena.Allocate(4, 4, 4, BufferState::Index);
+    const auto vertex = arena.Allocate(4, 4, 4, BufferSyncState::Vertex());
+    const auto index = arena.Allocate(4, 4, 4, BufferSyncState::Index());
     ASSERT_TRUE(staging && aligned && vertex && index);
     EXPECT_EQ(aligned->Offset, 8u);
     EXPECT_EQ(stagingPool.GetUsedBytes(), 11u);
@@ -134,19 +134,19 @@ TEST(MappedBufferPools, StagingAndDynamicPagesRemainSeparateWithExactBufferUsage
     stagingPool.AppendReadBarriers(barriers);
     arena.AppendReadBarriers(barriers);
     ASSERT_EQ(barriers.size(), 2u);
-    const auto hasBarrier = [&](const UploadAllocation& slice, BufferStates reads) {
+    const auto hasBarrier = [&](const UploadAllocation& slice, BufferSyncState reads) {
         return std::ranges::any_of(barriers, [&](const auto& entry) {
             const auto& barrier = std::get<BarrierBufferDescriptor>(entry);
-            return barrier.Target == slice.Buffer.Get() && barrier.Before == BufferState::HostWrite && barrier.After == reads;
+            return barrier.Target == slice.Buffer.Get() && barrier.Before == BufferSyncState::HostWrite() && barrier.After == reads;
         });
     };
-    EXPECT_TRUE(hasBarrier(*staging, BufferState::CopySource));
-    EXPECT_TRUE(hasBarrier(*vertex, BufferState::Vertex | BufferState::Index));
+    EXPECT_TRUE(hasBarrier(*staging, BufferSyncState::CopySource()));
+    EXPECT_TRUE(hasBarrier(*vertex, MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::Index())));
     stagingPool.CommitSubmittedStates();
     arena.CommitSubmittedStates();
     stagingPool.BeginFrame();
     arena.BeginFrame();
-    const auto nextVertex = arena.Allocate(4, 4, 4, BufferState::Vertex);
+    const auto nextVertex = arena.Allocate(4, 4, 4, BufferSyncState::Vertex());
     const auto nextStaging = stagingPool.Allocate(4, 4);
     ASSERT_TRUE(nextVertex && nextStaging);
     EXPECT_EQ(nextVertex->Data, vertex->Data);
@@ -160,16 +160,16 @@ TEST(MappedBufferPools, ZeroAndInvalidAllocationsDoNotMap) {
     device.OnMap = [&] { ++maps; };
     DynamicBufferArena arena{device, 64};
     StagingBufferPool stagingPool{device, 64};
-    const auto empty = arena.Allocate(0, 1, 0, BufferState::Vertex);
+    const auto empty = arena.Allocate(0, 1, 0, BufferSyncState::Vertex());
     ASSERT_TRUE(empty);
     EXPECT_FALSE(empty->Buffer);
     const auto emptyStaging = stagingPool.Allocate(0, 0);
     ASSERT_TRUE(emptyStaging);
     EXPECT_FALSE(emptyStaging->Buffer);
     EXPECT_FALSE(stagingPool.Allocate(16, 0));
-    EXPECT_FALSE(arena.Allocate(16, 0, 16, BufferState::Vertex));
-    EXPECT_FALSE(arena.Allocate(16, 1, 8, BufferState::Vertex));
-    EXPECT_FALSE(arena.Allocate(16, 1, 16, BufferState::UnorderedAccess));
+    EXPECT_FALSE(arena.Allocate(16, 0, 16, BufferSyncState::Vertex()));
+    EXPECT_FALSE(arena.Allocate(16, 1, 8, BufferSyncState::Vertex()));
+    EXPECT_FALSE(arena.Allocate(16, 1, 16, BufferSyncState::StorageReadWrite()));
     EXPECT_EQ(maps, 0u);
     EXPECT_EQ(arena.GetCapacity(), 0u);
 }
@@ -179,7 +179,7 @@ TEST(MappedBufferPools, FailedPageCreationOrMappingPreservesExistingAllocation) 
     device.EnableHostBuffers = true;
     DynamicBufferArena arena{device, 16};
     StagingBufferPool stagingPool{device, 16};
-    const auto first = arena.Allocate(16, 4, 16, BufferState::Vertex);
+    const auto first = arena.Allocate(16, 4, 16, BufferSyncState::Vertex());
     ASSERT_TRUE(first);
     first->Data.Get()[0] = byte{42};
 
@@ -194,7 +194,7 @@ TEST(MappedBufferPools, FailedPageCreationOrMappingPreservesExistingAllocation) 
 
     stagingPool.BeginFrame();
     arena.BeginFrame();
-    const auto reused = arena.Allocate(16, 4, 16, BufferState::Vertex);
+    const auto reused = arena.Allocate(16, 4, 16, BufferSyncState::Vertex());
     ASSERT_TRUE(reused);
     EXPECT_EQ(reused->Buffer, first->Buffer);
     EXPECT_EQ(reused->Data, first->Data);
@@ -206,7 +206,7 @@ TEST(MappedBufferPools, ClearAndDestructionReleasePages) {
     {
         DynamicBufferArena arena{device, 16};
         StagingBufferPool stagingPool{device, 16};
-        ASSERT_TRUE(arena.Allocate(16, 4, 16, BufferState::Vertex));
+        ASSERT_TRUE(arena.Allocate(16, 4, 16, BufferSyncState::Vertex()));
         ASSERT_TRUE(stagingPool.Allocate(32, 4));
         stagingPool.BeginFrame();
         arena.BeginFrame();
@@ -217,7 +217,7 @@ TEST(MappedBufferPools, ClearAndDestructionReleasePages) {
         EXPECT_EQ(probe.LiveBuffers, 0u);
         stagingPool.Clear();
         arena.Clear();
-        ASSERT_TRUE(arena.Allocate(16, 4, 16, BufferState::CBuffer));
+        ASSERT_TRUE(arena.Allocate(16, 4, 16, BufferSyncState::CBuffer()));
     }
     EXPECT_EQ(probe.LiveBuffers, 0u);
 }
@@ -229,7 +229,7 @@ TEST(MappedBufferPools, DeviceBudgetGatesNewPagesButAllowsReuse) {
     device.Budget.DeviceUpload = {1000, 750};
     DynamicBufferArena arena{device, 100};
     const auto allocate = [&](DynamicBufferResidency residency) {
-        return arena.Allocate(50, 1, 50, BufferState::Vertex, residency);
+        return arena.Allocate(50, 1, 50, BufferSyncState::Vertex(), residency);
     };
     auto local = allocate(DynamicBufferResidency::PreferDevice);
     auto stream = allocate(DynamicBufferResidency::HostOnly);
@@ -259,8 +259,8 @@ TEST(MappedBufferPools, EighthIdleRecycleKeepsOneStandardPagePerDynamicMemoryTyp
     DynamicBufferArena arena{device, 128};
     StagingBufferPool staging{device, 128};
     for (auto residency : {DynamicBufferResidency::HostOnly, DynamicBufferResidency::PreferDevice}) {
-        ASSERT_TRUE(arena.Allocate(64, 1, 64, BufferState::Vertex, residency));
-        ASSERT_TRUE(arena.Allocate(64, 1, 64, BufferState::Vertex, residency));
+        ASSERT_TRUE(arena.Allocate(64, 1, 64, BufferSyncState::Vertex(), residency));
+        ASSERT_TRUE(arena.Allocate(64, 1, 64, BufferSyncState::Vertex(), residency));
     }
     ASSERT_TRUE(staging.Allocate(64, 1));
     arena.BeginFrame();
@@ -276,8 +276,8 @@ TEST(MappedBufferPools, EighthIdleRecycleKeepsOneStandardPagePerDynamicMemoryTyp
     EXPECT_EQ(arena.GetCapacity(), 2u * 64);
     EXPECT_EQ(staging.GetCapacity(), 0u);
     device.Requests.clear();
-    const auto host = arena.Allocate(64, 1, 64, BufferState::Vertex, DynamicBufferResidency::HostOnly);
-    const auto local = arena.Allocate(64, 1, 64, BufferState::Vertex, DynamicBufferResidency::PreferDevice);
+    const auto host = arena.Allocate(64, 1, 64, BufferSyncState::Vertex(), DynamicBufferResidency::HostOnly);
+    const auto local = arena.Allocate(64, 1, 64, BufferSyncState::Vertex(), DynamicBufferResidency::PreferDevice);
     ASSERT_TRUE(host && local);
     EXPECT_EQ(host->Buffer->GetDesc().Memory, MemoryType::HostUpload);
     EXPECT_EQ(local->Buffer->GetDesc().Memory, MemoryType::DeviceUpload);
@@ -288,7 +288,7 @@ TEST(MappedBufferPools, OversizedOnlyPageExpiresWithoutCreatingAStandardPage) {
     MappingProbe probe;
     ObservedDevice device{probe};
     DynamicBufferArena arena{device, 64};
-    ASSERT_TRUE(arena.Allocate(4, 1, 128, BufferState::CBuffer));
+    ASSERT_TRUE(arena.Allocate(4, 1, 128, BufferSyncState::CBuffer()));
     arena.BeginFrame();
     for (int i = 0; i < 7; ++i) arena.BeginFrame();
     EXPECT_EQ(arena.GetCapacity(), 128u);
@@ -303,7 +303,7 @@ TEST(MappedBufferPools, FailedDeviceAllocationRetriesOnlyWithFallbackPolicy) {
     device.Capabilities.Memory.HostVisibleDeviceLocalBytes = 1024;
     device.RejectDeviceUpload = true;
     DynamicBufferArena arena{device, 64};
-    auto slice = arena.Allocate(64, 4, 64, BufferState::CBuffer);
+    auto slice = arena.Allocate(64, 4, 64, BufferSyncState::CBuffer());
     ASSERT_TRUE(slice);
     EXPECT_EQ(slice->Buffer->GetDesc().Memory, MemoryType::HostUpload);
     EXPECT_EQ(device.Requests, (vector<MemoryType>{MemoryType::DeviceUpload, MemoryType::HostUpload}));
@@ -323,7 +323,7 @@ TEST(MappedBufferPools, FailedDeviceAllocationRetriesOnlyWithFallbackPolicy) {
     auto strict = GpuBuffer::Create(device, {64, BufferUse::Vertex, GpuBufferMemory::DeviceUploadStrict});
     ASSERT_TRUE(strict);
     EXPECT_TRUE(strict->GetMemoryProperties().IsDeviceLocal);
-    EXPECT_EQ(strict->GetSubmittedState(), BufferState::HostWrite);
+    EXPECT_EQ(strict->GetSubmittedState(), BufferSyncState::HostWrite());
 }
 
 }  // namespace radray::mapped_buffer_pool_tests

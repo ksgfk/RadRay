@@ -32,6 +32,7 @@ uint32_t Get32(std::span<const byte> bytes, size_t offset) noexcept {
 
 std::optional<gpu::BindingKind> DecodeBindingKind(uint32_t wireCode) noexcept {
     constexpr auto kinds = Schema10BindingKinds();
+    if (wireCode == 11) return gpu::BindingKind::Texture;
     if (wireCode == 0 || wireCode > kinds.size()) return std::nullopt;
     return kinds[wireCode - 1];
 }
@@ -80,11 +81,15 @@ bool EncodeShaderMetadataRecord(const ShaderArtifactBindingRecord& record, std::
     Put32(output, 4, record.Name.Size);
     Put32(output, 8, record.Group);
     Put32(output, 12, record.Binding);
-    Put32(output, 16, (uint32_t(record.Type) << 0) | (uint32_t(record.StageMask) << 4) | (uint32_t(record.Placement) << 7));
+    if ((record.Type == 11) != record.InputAttachmentIndex.has_value()) return false;
+    const auto scalar = static_cast<uint32_t>(record.InputScalarKind);
+    if (record.InputAttachmentIndex ? (scalar < 1 || scalar > 3 || record.BufferByteSize != 0)
+                                    : (scalar != 0 || record.MultisampledInput)) return false;
+    Put32(output, 16, record.Type | (record.StageMask << 4) | (record.Placement << 7) | (scalar << 9) | (uint32_t(record.MultisampledInput) << 12));
     Put32(output, 20, record.Count);
     Put32(output, 24, record.SamplerIndex);
     Put32(output, 28, record.TypeIndex);
-    Put32(output, 32, record.BufferByteSize);
+    Put32(output, 32, record.InputAttachmentIndex.value_or(record.BufferByteSize));
     return true;
 }
 bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactBindingRecord& output) noexcept {
@@ -95,14 +100,22 @@ bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactBindi
     record.Group = Get32(input, 8);
     record.Binding = Get32(input, 12);
     const uint32_t packed4 = Get32(input, 16);
-    if (packed4 & ~511u) return false;
     record.Type = (packed4 >> 0) & 15u;
     record.StageMask = (packed4 >> 4) & 7u;
     record.Placement = (packed4 >> 7) & 3u;
     record.Count = Get32(input, 20);
     record.SamplerIndex = Get32(input, 24);
     record.TypeIndex = Get32(input, 28);
-    record.BufferByteSize = Get32(input, 32);
+    if (record.Type == 11) {
+        const auto scalar = (packed4 >> 9) & 7u;
+        if ((packed4 >> 13) || scalar < 1 || scalar > 3) return false;
+        record.InputScalarKind = static_cast<ShaderScalarKind>(scalar);
+        record.MultisampledInput = (packed4 & (1u << 12)) != 0;
+        record.InputAttachmentIndex = Get32(input, 32);
+    } else {
+        if (packed4 >> 9) return false;
+        record.BufferByteSize = Get32(input, 32);
+    }
     output = record;
     return true;
 }
@@ -330,7 +343,7 @@ bool ValidateWireMetadataEnvelope(
 
     WireMetadataEnvelope envelope{};
     DecodeShaderMetadataEnvelope(blob.first(152), envelope);
-    if (envelope.Magic != kShaderWireMagic || envelope.SchemaVersion != kShaderMetadataSchemaVersion) {
+    if (envelope.Magic != kShaderWireMagic || (envelope.SchemaVersion != 10 && envelope.SchemaVersion != kShaderMetadataSchemaVersion)) {
         return false;
     }
 
@@ -352,6 +365,10 @@ bool ValidateWireMetadataEnvelope(
            envelope.SamplerRecords.IsWithin(envelope.TotalSize) &&
            envelope.RootSignature.IsWithin(envelope.TotalSize) &&
            envelope.Bytecode.IsWithin(envelope.TotalSize) && envelope.Bytecode.Size > 0;
+}
+
+uint64_t ShaderToolchainIdentityForSchema(uint16_t schema) noexcept {
+    return schema == 10 ? 0x10a0219ull : kShaderToolchainIdentity;
 }
 
 bool IsLogicalSourceName(std::string_view sourceName) noexcept {

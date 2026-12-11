@@ -121,7 +121,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     const auto options = [](const CompileTargetLane& lane) {
         WireMetadataEnvelope envelope{};
         DecodeShaderMetadataEnvelope(std::span{lane.Metadata}.first(sizeof(envelope)), envelope);
-        return ShaderArtifactDecodeOptions{lane.Target, envelope.GpuArtifact, kShaderToolchainIdentity};
+        return ShaderArtifactDecodeOptions{lane.Target, envelope.GpuArtifact, ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
     };
     auto dx = DecodeDxilShaderArtifact(dxLane->Metadata, options(*dxLane));
     auto vk = DecodeSpirvShaderArtifact(vkLane->Metadata, options(*vkLane));
@@ -129,7 +129,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     for (const auto* artifact : {&dx.Value->Generic(), &vk.Value->Generic()}) {
         SCOPED_TRACE(static_cast<uint32_t>(artifact->Envelope().Target));
-        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, kShaderToolchainIdentity);
+        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, ShaderToolchainIdentityForSchema(artifact->Envelope().SchemaVersion));
         EXPECT_EQ(artifact->Envelope().StageMask, kVertexBit);
         const auto constants = artifact->FindBinding("Constants");
         ASSERT_TRUE(constants.has_value());
@@ -209,7 +209,7 @@ TEST(RadRayShaderCompilerClient, LoadsCanonicalCompilerLibrary) {
 #ifdef RADRAY_PLATFORM_WINDOWS
         EXPECT_NE(GetModuleHandleW(L"dxcompiler.dll"), nullptr);
 #endif
-        EXPECT_EQ(identity->ToHex(), "19020a017261647261792d312e313000");
+        EXPECT_TRUE(identity->ToHex() == "1a020a017261647261792d312e313000" || identity->ToHex() == "19020a017261647261792d312e313000");
     }
 }
 

@@ -1,4 +1,10 @@
 #include "gpu_test_fixture.h"
+#include <radray/gpu/types.h>
+#include <radray/types.h>
+#include <limits>
+#include <utility>
+#include <gtest/gtest.h>
+#include <variant>
 
 #include <radray/platform.h>
 
@@ -103,16 +109,6 @@ protected:
     Nullable<ExternalResourceExtension*> _importer;
 };
 
-ResourceBarrierDescriptor BufferBarrier(Buffer& buffer, BufferStates before, BufferStates after,
-                                        ExternalOwnershipTransfer transfer = ExternalOwnershipTransfer::None) {
-    return BarrierBufferDescriptor{.Target = &buffer, .Before = before, .After = after, .ExternalTransfer = transfer};
-}
-
-ResourceBarrierDescriptor TextureBarrier(Texture& texture, TextureStates before, TextureStates after,
-                                         ExternalOwnershipTransfer transfer = ExternalOwnershipTransfer::None) {
-    return BarrierTextureDescriptor{.Target = &texture, .Before = before, .After = after, .ExternalTransfer = transfer};
-}
-
 // One side's turn. With `acquire` it takes ownership and returns the current content;
 // otherwise the content is undefined and the first write initializes it. A non-empty
 // `next` is then written and ownership is released for the other side.
@@ -122,16 +118,20 @@ vector<byte> BufferTurn(Device& device, Buffer& shared, bool acquire, std::span<
     if (!next.empty()) upload = test::CreateUploadBuffer(device, next, BufferUse::CopySource).Unwrap();
     auto recording = test::BeginRecording(device);
     auto& commands = *recording.Commands;
+    auto extension = device.GetExtension<ExternalResourceExtension>();
+    const ExternalResourceBarrier ownership[]{ExternalBufferBarrier{&shared}};
     if (acquire) {
-        test::Barrier(commands, {BufferBarrier(shared, BufferState::Common, BufferState::CopySource, ExternalOwnershipTransfer::Acquire)});
+        EXPECT_TRUE(extension->AcquireOwnership(&commands, ownership));
+        test::Barrier(commands, {MakeBufferBarrier(&shared, BufferSyncState::Common(), BufferSyncState::CopySource())});
         commands.CopyBufferToBuffer(readback.get(), 0, &shared, 0, BufferSize);
-        test::Barrier(commands, {BufferBarrier(*readback, BufferState::CopyDestination, BufferState::HostRead)});
+        test::Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     }
     if (upload) {
-        test::Barrier(commands, {BufferBarrier(shared, acquire ? BufferState::CopySource : BufferState::Undefined, BufferState::CopyDestination),
-                                 BufferBarrier(*upload, BufferState::HostWrite, BufferState::CopySource)});
+        test::Barrier(commands, {MakeBufferBarrier(&shared, acquire ? BufferSyncState::CopySource() : BufferSyncState::Undefined(), BufferSyncState::CopyDest()),
+                                 MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource())});
         commands.CopyBufferToBuffer(&shared, 0, upload.get(), 0, BufferSize);
-        test::Barrier(commands, {BufferBarrier(shared, BufferState::CopyDestination, BufferState::Common, ExternalOwnershipTransfer::Release)});
+        test::Barrier(commands, {MakeBufferBarrier(&shared, BufferSyncState::CopyDest(), BufferSyncState::Common())});
+        EXPECT_TRUE(extension->ReleaseOwnership(&commands, ownership));
     }
     test::SubmitAndWait(device, recording);
     return acquire ? test::MapAndRead(*readback) : vector<byte>{};
@@ -146,16 +146,20 @@ vector<byte> TextureTurn(Device& device, Texture& shared, bool acquire, std::spa
     auto readback = test::CreateReadbackBuffer(device, pitched.size()).Unwrap();
     auto recording = test::BeginRecording(device);
     auto& commands = *recording.Commands;
+    auto extension = device.GetExtension<ExternalResourceExtension>();
+    const ExternalResourceBarrier ownership[]{ExternalTextureBarrier{&shared}};
     if (acquire) {
-        test::Barrier(commands, {TextureBarrier(shared, TextureState::Common, TextureState::CopySource, ExternalOwnershipTransfer::Acquire)});
+        EXPECT_TRUE(extension->AcquireOwnership(&commands, ownership));
+        test::Barrier(commands, {MakeTextureBarrier(&shared, TextureSyncState::Common(), TextureSyncState::CopySource())});
         commands.CopyTextureToBuffer(readback.get(), 0, &shared, {0, 1, 0, 1});
-        test::Barrier(commands, {BufferBarrier(*readback, BufferState::CopyDestination, BufferState::HostRead)});
+        test::Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     }
     if (!next.empty()) {
-        test::Barrier(commands, {TextureBarrier(shared, acquire ? TextureState::CopySource : TextureState::Undefined, TextureState::CopyDestination),
-                                 BufferBarrier(*upload, BufferState::HostWrite, BufferState::CopySource)});
+        test::Barrier(commands, {MakeTextureBarrier(&shared, acquire ? TextureSyncState::CopySource() : TextureSyncState::Undefined(), TextureSyncState::CopyDest()),
+                                 MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource())});
         commands.CopyBufferToTexture(&shared, {0, 1, 0, 1}, upload.get(), 0);
-        test::Barrier(commands, {TextureBarrier(shared, TextureState::CopyDestination, TextureState::Common, ExternalOwnershipTransfer::Release)});
+        test::Barrier(commands, {MakeTextureBarrier(&shared, TextureSyncState::CopyDest(), TextureSyncState::Common())});
+        EXPECT_TRUE(extension->ReleaseOwnership(&commands, ownership));
     }
     test::SubmitAndWait(device, recording);
     if (!acquire) return {};
@@ -167,6 +171,151 @@ vector<byte> TextureTurn(Device& device, Texture& shared, bool acquire, std::spa
     }
     return texels;
 }
+
+class ExternalOwnershipTest : public test::BackendTest {};
+
+TEST_P(ExternalOwnershipTest, ValidationRejectsInvalidCommandsObjectsAndRanges) {
+    auto other = OpenDevice(GetParam(), 1, false);
+    if (!other) return;
+    const BufferDescriptor desc{.Size = 64, .Usage = BufferUse::Resource};
+    const TextureDescriptor image{.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource};
+    auto foreign = other->CreateBuffer(desc).Unwrap();
+    auto foreignImage = other->CreateTexture(image).Unwrap();
+    auto foreignRecording = test::BeginRecording(*other);
+    {
+        auto* local = &GetDevice();
+        auto ext = local->GetExtension<ExternalResourceExtension>();
+        ASSERT_TRUE(ext);
+        auto buffer = local->CreateBuffer(desc).Unwrap();
+        auto texture = local->CreateTexture(image).Unwrap();
+        auto allocator = local->CreateCommandAllocator(&test::DirectQueue(*local)).Unwrap();
+        auto cmd = local->CreateCommandBuffer(allocator.get()).Unwrap();
+        const ExternalResourceBarrier good = ExternalBufferBarrier{buffer.get(), {32, 32}};
+        const auto reject = [&](CommandBuffer* command) {
+            EXPECT_FALSE(ext->AcquireOwnership(command, {&good, 1}));
+            EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+        };
+        EXPECT_TRUE(ext->AcquireOwnership(nullptr, {}));
+        EXPECT_TRUE(ext->ReleaseOwnership(cmd.get(), {}));
+        reject(nullptr);
+        reject(cmd.get());
+        reject(foreignRecording.Commands.get());
+        cmd->Begin();
+        const ExternalResourceBarrier invalid[]{
+            ExternalBufferBarrier{}, ExternalTextureBarrier{},
+            ExternalBufferBarrier{foreign.get()}, ExternalTextureBarrier{foreignImage.get()},
+            ExternalBufferBarrier{buffer.get(), {0, 0}}, ExternalBufferBarrier{buffer.get(), {64, BufferRange::All()}},
+            ExternalBufferBarrier{buffer.get(), {1, std::numeric_limits<uint64_t>::max() - 1}},
+            ExternalTextureBarrier{texture.get(), {1, 1, 0, 1}}, ExternalTextureBarrier{texture.get(), {0, 1, 1, 2}},
+            ExternalTextureBarrier{texture.get(), {0, 1, 0, 1, TextureAspect::Stencil}}};
+        for (const auto& bad : invalid) {
+            const ExternalResourceBarrier batch[]{good, bad};
+            EXPECT_FALSE(ext->ReleaseOwnership(cmd.get(), batch));
+            EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+        }
+        auto encoder = cmd->BeginComputePass().Unwrap();
+        reject(cmd.get());
+        cmd->EndComputePass(std::move(encoder));
+        texture->Destroy();
+        const ExternalResourceBarrier dead[]{ExternalTextureBarrier{texture.get()}};
+        EXPECT_FALSE(ext->ReleaseOwnership(cmd.get(), dead));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+        buffer->Destroy();
+        reject(cmd.get());
+        cmd->End();
+        reject(cmd.get());
+        {
+            // A failed batch must not retain its valid prefix in the command's submission checks.
+            CommandBuffer* commands[]{cmd.get()};
+            auto& queue = test::DirectQueue(*local);
+            EXPECT_TRUE(queue.Submit({.CmdBuffers = commands}));
+            queue.Wait();
+        }
+    }
+    foreignRecording.Commands->End();
+}
+
+TEST_P(ExternalOwnershipTest, DescriptorErrorsAreDiagnosedBeforeExternalAllocationOrImport) {
+    auto& device = GetDevice();
+    auto ext = device.GetExtension<ExternalResourceExtension>();
+    ASSERT_TRUE(ext);
+    auto buffer = SharedBuffer;
+    buffer.Size = 0;
+    auto texture = SharedTexture;
+    texture.Format = TextureFormat::UNKNOWN;
+    const auto badFence = static_cast<ExternalFenceHandleType>(255);
+    const auto invalid = [&](auto result) {
+        EXPECT_TRUE(std::holds_alternative<ExternalError>(result));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    };
+    // Capability queries report an unsupported request without logging or creating an object.
+    EXPECT_FALSE(ext->QueryBufferSupport(buffer).CanCreateExportable);
+    EXPECT_FALSE(ext->QueryTextureSupport(texture).CanImport);
+    EXPECT_FALSE(ext->QueryFenceSupport(badFence).CanCreateExportable);
+    EXPECT_EQ(TakeRhiValidationErrors(), 0u);
+    invalid(ext->CreateExportableBuffer(buffer));
+    ExternalBufferInfo bufferInfo{};
+    bufferInfo.Descriptor = buffer;
+    invalid(ext->ImportBuffer({}, bufferInfo));
+    invalid(ext->CreateExportableTexture(texture));
+    ExternalTextureInfo textureInfo{};
+    textureInfo.Descriptor = texture;
+    invalid(ext->ImportTexture({}, textureInfo));
+    invalid(ext->CreateExportableFence({badFence}));
+    ExternalFenceInfo fenceInfo{};
+    fenceInfo.HandleType = badFence;
+    invalid(ext->ImportFence({}, fenceInfo));
+    invalid(ext->CreateExportableFence({.InitialValue = std::numeric_limits<uint64_t>::max()}));
+    texture = SharedTexture;
+    texture.Usage = TextureUse::RenderTarget;
+    texture.Hints = ResourceHint::Memoryless;
+    invalid(ext->CreateExportableTexture(texture));
+    invalid(ext->CreateExportableBuffer(SharedBuffer, {static_cast<ExternalMemoryHandleType>(255)}));
+}
+
+TEST_P(ExternalOwnershipTest, EmptyOwnershipBatchesSucceedOnBothPaths) {
+    auto raw = OpenDevice(GetParam(), 1, false);
+    if (!raw) return;
+    for (auto* device : {raw.Get(), &GetDevice()}) {
+        auto ext = device->GetExtension<ExternalResourceExtension>();
+        ASSERT_TRUE(ext);
+        EXPECT_TRUE(ext->AcquireOwnership(nullptr, {}));
+        EXPECT_TRUE(ext->ReleaseOwnership(nullptr, {}));
+    }
+}
+
+TEST_P(ExternalOwnershipTest, ExportRejectsMissingHandlesAndInvalidObjects) {
+    auto raw = OpenDevice(GetParam(), 1, false);
+    if (!raw) return;
+    auto& wrapped = GetDevice();
+    for (bool validation : {false, true}) {
+        SCOPED_TRACE(validation);
+        auto& device = validation ? wrapped : *raw;
+        auto& other = validation ? *raw : wrapped;
+        auto ext = device.GetExtension<ExternalResourceExtension>();
+        auto foreign = other.GetExtension<ExternalResourceExtension>();
+        ASSERT_TRUE(ext);
+        ASSERT_TRUE(foreign);
+        auto buffer = device.CreateBuffer(SharedBuffer).Unwrap();
+        auto texture = device.CreateTexture(SharedTexture).Unwrap();
+        auto fence = device.CreateFence().Unwrap();
+        const auto reject = [&](ExternalResourceExtension& extension, Buffer* b, Texture* t, Fence* f, uint32_t diagnostics) {
+            EXPECT_TRUE(std::holds_alternative<ExternalError>(extension.ExportBuffer(b)));
+            EXPECT_TRUE(std::holds_alternative<ExternalError>(extension.ExportTexture(t)));
+            EXPECT_TRUE(std::holds_alternative<ExternalError>(extension.ExportFence(f)));
+            EXPECT_EQ(TakeRhiValidationErrors(), diagnostics);
+        };
+        if (validation) reject(*ext, nullptr, nullptr, nullptr, 3u);
+        reject(*ext, buffer.get(), texture.get(), fence.get(), 0u);
+        if (!validation) reject(*foreign, buffer.get(), texture.get(), fence.get(), 3u);
+        buffer->Destroy();
+        texture->Destroy();
+        fence->Destroy();
+        if (validation) reject(*ext, buffer.get(), texture.get(), fence.get(), 3u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, ExternalOwnershipTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);
 
 TEST_P(ExternalResourceTest, MappableDomainsCannotBeShared) {
     for (auto memory : {MemoryType::DeviceUpload, MemoryType::HostUpload, MemoryType::HostReadBack}) {
@@ -196,6 +345,9 @@ TEST_P(ExternalResourceTest, BufferRoundTrip) {
     ASSERT_TRUE(handle);
     auto imported = Take(_importer->ImportBuffer(handle->Handle.Borrow(), handle->Info));
     ASSERT_TRUE(imported);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportBuffer(exported.get())));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportBuffer(imported.get())));
     handle.reset();
 
     _destination->Destroy();
@@ -222,6 +374,9 @@ TEST_P(ExternalResourceTest, TextureRoundTrip) {
     ASSERT_TRUE(handle);
     auto imported = Take(_importer->ImportTexture(handle->Handle.Borrow(), handle->Info));
     ASSERT_TRUE(imported);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportTexture(exported.get())));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportTexture(imported.get())));
     handle.reset();
 
     EXPECT_EQ(TextureTurn(*_destination, *imported, true, backward), forward);
@@ -258,8 +413,27 @@ TEST_P(ExternalResourceTest, FenceRoundTrip) {
     ASSERT_TRUE(handle);
     auto imported = Take(_importer->ImportFence(handle->Handle.Borrow(), handle->Info));
     ASSERT_TRUE(imported);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportFence(exported.get())));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_TRUE(std::holds_alternative<ExternalError>(_importer->ExportFence(imported.get())));
     handle.reset();
     EXPECT_EQ(imported->GetCompletedValue(), initialValue);
+
+    // The importing device must see the initial value and subsequent signals made by its peer.
+    auto& queue = test::DirectQueue(*_destination);
+    for (const auto value : {initialValue, initialValue + 1}) {
+        if (value != initialValue) {
+            ASSERT_TRUE(exported->Signal(value));
+        }
+        ASSERT_EQ(imported->GetCompletedValue(), value);
+        const FenceSignalDescriptor stale{imported.get(), value};
+        EXPECT_FALSE(queue.Submit({.SignalFences = {&stale, 1}}));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    }
+    const FenceSignalDescriptor next{imported.get(), initialValue + 2};
+    ASSERT_TRUE(queue.Submit({.SignalFences = {&next, 1}}));
+    queue.Wait();
+    EXPECT_EQ(exported->GetCompletedValue(), next.Value);
 }
 
 INSTANTIATE_TEST_SUITE_P(Routes, ExternalResourceTest, testing::ValuesIn(AllRoutes), RouteName);

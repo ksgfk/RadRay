@@ -52,7 +52,7 @@ Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
             desc.AdapterIndex = adapter;
             desc.QueueCounts = {1, 0, 0};
             RADRAY_INFO_LOG("DeviceContext: creating D3D12 device on adapter {}", *adapter);
-            auto createdDevice = gpu::CreateDevice(gpu::DeviceDescriptor{desc});
+            auto createdDevice = gpu::CreateDevice(gpu::DeviceDescriptor{desc}, gpu::GpuValidationOptions{.IsEnabled = environment.IsValidationEnabled()});
             if (!createdDevice) {
                 RADRAY_ERR_LOG("D3D12: device creation failed; see preceding RadRay diagnostics");
                 return nullptr;
@@ -99,7 +99,7 @@ Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
             desc.PhysicalDeviceIndex = adapter;
             desc.Queues = queues;
             RADRAY_INFO_LOG("DeviceContext: creating Vulkan device on adapter {}", *adapter);
-            auto createdDevice = gpu::CreateDevice(gpu::DeviceDescriptor{desc});
+            auto createdDevice = gpu::CreateDevice(gpu::DeviceDescriptor{desc}, gpu::GpuValidationOptions{.IsEnabled = environment.IsValidationEnabled()});
             if (!createdDevice) {
                 RADRAY_ERR_LOG("Vulkan: device creation failed; see preceding RadRay diagnostics");
                 return nullptr;
@@ -123,9 +123,9 @@ Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
         RADRAY_ERR_LOG("Cannot allocate DeviceContext");
         return nullptr;
     }
-    RADRAY_INFO_LOG("DeviceContext: ready backend={} GPU={} Direct queues=1 RHI validation={} driver validation={}",
+    RADRAY_INFO_LOG("DeviceContext: ready backend={} GPU={} Direct queues=1 validation={}",
                     runtime->_device->GetBackend(), runtime->_device->GetCapabilities().Detail.GpuName,
-                    gpu::GpuValidationOptions{}.IsEnabled, environment.IsValidationEnabled());
+                    environment.IsValidationEnabled());
     return runtime;
 }
 

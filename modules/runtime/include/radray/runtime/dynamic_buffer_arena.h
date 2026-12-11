@@ -14,7 +14,7 @@ enum class DynamicBufferResidency : uint8_t { PreferDevice,
 class DynamicBufferArena final : public detail::MappedBufferPages {
 public:
     explicit DynamicBufferArena(gpu::Device& device, uint64_t pageSize = 1024 * 1024) noexcept;
-    std::optional<UploadAllocation> Allocate(uint64_t size, uint64_t alignment, uint64_t reservedSize, gpu::BufferStates reads,
+    std::optional<UploadAllocation> Allocate(uint64_t size, uint64_t alignment, uint64_t reservedSize, gpu::BufferSyncState reads,
                                              DynamicBufferResidency residency = DynamicBufferResidency::PreferDevice);
 };
 

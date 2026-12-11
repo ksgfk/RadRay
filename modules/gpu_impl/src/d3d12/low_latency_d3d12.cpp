@@ -2,7 +2,7 @@
 
 #ifdef RADRAY_ENABLE_NVAPI
 #include <algorithm>
-#include <radray/gpu_impl/backend/swap_chain_d3d12.h>
+#include <radray/gpu_impl/backend/d3d12_impl.h>
 #include <nvapi.h>
 #include "../nvapi/nvapi_loader.h"
 
@@ -24,7 +24,6 @@ public:
     size_t GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept override;
 
 private:
-    bool Owns(SwapChain* chain) const noexcept;
     DeviceD3D12* _device;
     unique_ptr<nvapi::NvapiLoader> _loader;
     ReflexFunctions _functions;
@@ -33,13 +32,8 @@ private:
 LowLatencyD3D12::LowLatencyD3D12(DeviceD3D12* device, unique_ptr<nvapi::NvapiLoader> loader, ReflexFunctions functions) noexcept
     : _device(device), _loader(std::move(loader)), _functions(functions) {}
 
-bool LowLatencyD3D12::Owns(SwapChain* chain) const noexcept {
-    auto* dx = dynamic_cast<SwapChainD3D12*>(chain);
-    return dx && dx->Device == _device && dx->IsValid() && !_device->IsDeviceLost();
-}
-
-bool LowLatencyD3D12::SetSleepMode(SwapChain* chain, const LatencySleepMode& mode) noexcept {
-    if (!Owns(chain)) return false;
+bool LowLatencyD3D12::SetSleepMode(SwapChain*, const LatencySleepMode& mode) noexcept {
+    if (_device->IsDeviceLost()) return false;
     NV_SET_SLEEP_MODE_PARAMS params{};
     params.version = NV_SET_SLEEP_MODE_PARAMS_VER;
     params.bLowLatencyMode = mode.Enabled;
@@ -48,14 +42,13 @@ bool LowLatencyD3D12::SetSleepMode(SwapChain* chain, const LatencySleepMode& mod
     return _functions.SetMode(_device->Device.Get(), &params) == NVAPI_OK;
 }
 
-SwapChainResultCode LowLatencyD3D12::Sleep(SwapChain* chain, std::optional<uint64_t>) noexcept {
+SwapChainResultCode LowLatencyD3D12::Sleep(SwapChain*, std::optional<uint64_t>) noexcept {
     if (_device->IsDeviceLost()) return SwapChainResultCode::DeviceLost;
-    if (!Owns(chain)) return SwapChainResultCode::InvalidArgument;
     return _functions.Sleep(_device->Device.Get()) == NVAPI_OK ? SwapChainResultCode::Ok : SwapChainResultCode::Error;
 }
 
-void LowLatencyD3D12::SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarker marker) noexcept {
-    if (!Owns(chain) || !frameId || marker > LatencyMarker::TriggerFlash) return;
+void LowLatencyD3D12::SetMarker(SwapChain*, uint64_t frameId, LatencyMarker marker) noexcept {
+    if (_device->IsDeviceLost()) return;
     NV_LATENCY_MARKER_PARAMS params{};
     params.version = NV_LATENCY_MARKER_PARAMS_VER;
     params.frameID = frameId;
@@ -63,8 +56,8 @@ void LowLatencyD3D12::SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarke
     _functions.Mark(_device->Device.Get(), &params);
 }
 
-size_t LowLatencyD3D12::GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept {
-    if (!Owns(chain) || out.empty()) return 0;
+size_t LowLatencyD3D12::GetTimings(SwapChain*, std::span<LatencyTimingSample> out) noexcept {
+    if (_device->IsDeviceLost() || out.empty()) return 0;
     NV_LATENCY_RESULT_PARAMS params{};
     params.version = NV_LATENCY_RESULT_PARAMS_VER;
     if (_functions.Timings(_device->Device.Get(), &params) != NVAPI_OK) return 0;

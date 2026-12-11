@@ -1,9 +1,27 @@
+#include <radray/platform.h>
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <errhandlingapi.h>
+#include <profileapi.h>
+#include <winnt.h>
+#elif defined(RADRAY_PLATFORM_POSIX)
+#include <cerrno>
+#include <time.h>
+#endif
+
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <vulkan/vulkan_core.h>
 #include "low_latency_vulkan.h"
 
-#include <radray/platform.h>
 #include <radray/utility.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/nullable.h>
+#include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/validation.h>
+#include <radray/gpu/vulkan_extension.h>
+#include <radray/gpu_impl/backend/vulkan_render_pass.h>
+#include <radray/gpu_impl/rhi_validation.h>
 #include "external_resource_vulkan.h"
 #include <radray/profiler.h>
 #include "vulkan_wsi.h"
@@ -638,6 +656,7 @@ RenderPassExecutionKeyVulkan RenderPassExecutionKeyVulkan::Representative(const 
 }
 size_t RenderPassKeyHashVulkan::operator()(const RenderPassExecutionKeyVulkan& key) const noexcept {
     HashCode h;
+    h.Add(key.Layout.Hash);
     h.Add(key.ColorAttachments.size());
     for (const auto& c : key.ColorAttachments) {
         h.Add(c.Format);
@@ -663,6 +682,7 @@ size_t RenderPassKeyHashVulkan::operator()(const RenderPassExecutionKeyVulkan& k
 }
 size_t FramebufferKeyHashVulkan::operator()(const FramebufferKeyVulkan& key) const noexcept {
     HashCode h;
+    h.Add(key.Layout.Hash);
     h.Add(key.Signature.Colors.size());
     for (auto f : key.Signature.Colors) h.Add(f);
     h.Add(key.Signature.DepthStencil.has_value());
@@ -701,7 +721,8 @@ void VulkanRenderPassCache::UnpinViews(std::span<const uint64_t> views) noexcept
     for (auto id : views) {
         const auto found = _viewCommandUses.find(id);
         if (found == _viewCommandUses.end() || !found->second) RADRAY_ABORT("invalid Vulkan attachment view use count");
-        if (--found->second == 0) _viewCommandUses.erase(found);
+        // Keep the counter until the view is destroyed, including between command epochs.
+        --found->second;
     }
 }
 IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::Acquire(const RenderPassExecutionKeyVulkan& key, std::string_view name) {
@@ -722,6 +743,7 @@ IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::AcquireLocked(const 
         entry->Key = key;
         entry->Native = native;
         found = _passes.emplace(key, std::move(entry)).first;
+        found->second->Position = _idlePasses.insert(_idlePasses.end(), found->second.get());
         RADRAY_PROFILE_COUNTER_INC(_passCreates);
         RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassCreates", static_cast<int64_t>(_passCreates));
         RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.Passes", static_cast<int64_t>(_passes.size()));
@@ -734,11 +756,7 @@ IntrusivePtr<NativeRenderPassVulkan> VulkanRenderPassCache::AcquireLocked(const 
         entry->Name = name;
         _device->SetObjectName(entry->Name, entry->Native);
     }
-    if (entry->Idle) {
-        _idlePasses.erase(*entry->Idle);
-        entry->Idle.reset();
-    }
-    ++entry->Uses;
+    if (entry->Uses++ == 0) _activePasses.splice(_activePasses.end(), _idlePasses, entry->Position);
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.PassEntries", static_cast<int64_t>(_passes.size()));
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdlePasses", static_cast<int64_t>(_idlePasses.size()));
     auto owner = IntrusivePtr<NativeRenderPassVulkan>::Adopt(entry);
@@ -796,6 +814,7 @@ IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::AcquireLocked(const
         entry->Native = native;
         auto* ptr = entry.get();
         found = _framebuffers.emplace(key, std::move(entry)).first;
+        found->second->Position = _idleFramebuffers.insert(_idleFramebuffers.end(), found->second.get());
         RADRAY_PROFILE_COUNTER_INC(_framebufferCreates);
         RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferCreates", static_cast<int64_t>(_framebufferCreates));
         for (auto id : key.Views) _byView[id].insert(ptr);
@@ -809,22 +828,26 @@ IntrusivePtr<NativeFramebufferVulkan> VulkanRenderPassCache::AcquireLocked(const
         entry->Name = name;
         _device->SetObjectName(entry->Name, entry->Native);
     }
-    if (entry->Idle) {
-        _idleFramebuffers.erase(*entry->Idle);
-        entry->Idle.reset();
-    }
-    ++entry->Uses;
+    if (entry->Uses++ == 0) _activeFramebuffers.splice(_activeFramebuffers.end(), _idleFramebuffers, entry->Position);
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.FramebufferEntries", static_cast<int64_t>(_framebuffers.size()));
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdleFramebuffers", static_cast<int64_t>(_idleFramebuffers.size()));
     auto owner = IntrusivePtr<NativeFramebufferVulkan>::Adopt(entry);
     return owner;
 }
 std::pair<IntrusivePtr<NativeRenderPassVulkan>, IntrusivePtr<NativeFramebufferVulkan>> VulkanRenderPassCache::AcquireScope(
-    const RenderPassExecutionKeyVulkan& pass, const FramebufferKeyVulkan& framebuffer,
+    const RenderPassExecutionKeyVulkan& pass, Nullable<NativeRenderPassVulkan*> reserved, const FramebufferKeyVulkan& framebuffer,
     std::span<const VkImageView> views, std::span<const uint64_t> pins, std::string_view name) {
     std::lock_guard lock{_mutex};
-    auto p = AcquireLocked(pass, name);
-    if (!p) return {};
+    IntrusivePtr<NativeRenderPassVulkan> p;
+    if (reserved) {
+        auto* entry = reserved.Get();
+        if (entry->Cache != this || !entry->Native || !entry->Uses) return {};
+        ++entry->Uses;
+        p = IntrusivePtr<NativeRenderPassVulkan>::Adopt(entry);
+    } else {
+        p = AcquireLocked(pass, name);
+        if (!p) return {};
+    }
     auto f = AcquireLocked(framebuffer, p->Native, views, name);
     if (f)
         for (const auto id : pins) ++_viewCommandUses[id];
@@ -841,20 +864,14 @@ void VulkanRenderPassCache::AddRef(NativeFramebufferVulkan* entry) noexcept {
 void VulkanRenderPassCache::Release(NativeRenderPassVulkan* entry) noexcept {
     std::lock_guard lock{_mutex};
     if (!entry->Uses) RADRAY_ABORT("invalid render pass use count");
-    if (--entry->Uses == 0) {
-        _idlePasses.push_back(entry);
-        entry->Idle = std::prev(_idlePasses.end());
-    }
+    if (--entry->Uses == 0) _idlePasses.splice(_idlePasses.end(), _activePasses, entry->Position);
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdlePasses", static_cast<int64_t>(_idlePasses.size()));
     TrimLocked();
 }
 void VulkanRenderPassCache::Release(NativeFramebufferVulkan* entry) noexcept {
     std::lock_guard lock{_mutex};
     if (!entry->Uses) RADRAY_ABORT("invalid framebuffer use count");
-    if (--entry->Uses == 0) {
-        _idleFramebuffers.push_back(entry);
-        entry->Idle = std::prev(_idleFramebuffers.end());
-    }
+    if (--entry->Uses == 0) _idleFramebuffers.splice(_idleFramebuffers.end(), _activeFramebuffers, entry->Position);
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.RenderPassCache.IdleFramebuffers", static_cast<int64_t>(_idleFramebuffers.size()));
     TrimLocked();
 }
@@ -864,7 +881,7 @@ void NativeFramebufferVulkan::Retain() noexcept { Cache->AddRef(this); }
 void NativeFramebufferVulkan::Release() noexcept { Cache->Release(this); }
 void VulkanRenderPassCache::ErasePass(NativeRenderPassVulkan* entry) {
     if (entry->Uses) RADRAY_ABORT("cannot evict a pinned Vulkan render pass");
-    if (entry->Idle) _idlePasses.erase(*entry->Idle);
+    _idlePasses.erase(entry->Position);
     _device->DestroyNative(entry->Native, _device->Ftb.vkDestroyRenderPass);
     _passes.erase(entry->Key);
     RADRAY_PROFILE_COUNTER_INC(_passEvictions);
@@ -878,7 +895,7 @@ void VulkanRenderPassCache::EraseFramebuffer(NativeFramebufferVulkan* entry) {
         it->second.erase(entry);
         if (it->second.empty()) _byView.erase(it);
     }
-    if (entry->Idle) _idleFramebuffers.erase(*entry->Idle);
+    _idleFramebuffers.erase(entry->Position);
     _device->DestroyNative(entry->Native, _device->Ftb.vkDestroyFramebuffer);
     _framebuffers.erase(entry->Key);
     RADRAY_PROFILE_COUNTER_INC(_framebufferEvictions);
@@ -887,7 +904,10 @@ void VulkanRenderPassCache::EraseFramebuffer(NativeFramebufferVulkan* entry) {
 }
 void VulkanRenderPassCache::InvalidateView(uint64_t id) {
     std::lock_guard lock{_mutex};
-    if (_viewCommandUses.contains(id)) RADRAY_ABORT("Vulkan view destruction precedes command epoch completion");
+    if (const auto pin = _viewCommandUses.find(id); pin != _viewCommandUses.end()) {
+        if (pin->second) RADRAY_ABORT("Vulkan view destruction precedes command epoch completion");
+        _viewCommandUses.erase(pin);
+    }
     auto found = _byView.find(id);
     if (found == _byView.end()) return;
     for (auto* entry : found->second)
@@ -909,13 +929,16 @@ void VulkanRenderPassCache::Trim() {
 }
 void VulkanRenderPassCache::Clear() {
     std::lock_guard lock{_mutex};
-    if (!_viewCommandUses.empty() || _idlePasses.size() != _passes.size() || _idleFramebuffers.size() != _framebuffers.size()) RADRAY_ABORT("Vulkan device closes with command render pass/framebuffer pins");
+    if (!_activePasses.empty() || !_activeFramebuffers.empty() || std::ranges::any_of(_viewCommandUses, [](const auto& pin) { return pin.second != 0; }))
+        RADRAY_ABORT("Vulkan device closes with command render pass/framebuffer pins");
+    _viewCommandUses.clear();
     while (!_idleFramebuffers.empty()) EraseFramebuffer(_idleFramebuffers.front());
     while (!_idlePasses.empty()) ErasePass(_idlePasses.front());
 }
 
 VkRenderPass VulkanRenderPassCache::CreatePass(const RenderPassExecutionKeyVulkan& desc) {
     RADRAY_PROFILE_SCOPE_N("VulkanRenderPassCache::CreateRenderPass");
+    if (desc.Layout.Description) return CreateNativeRenderPassVulkan(*_device, *desc.Layout.Description);
     if (desc.ColorAttachments.empty() && !desc.DepthStencilAttachment.has_value()) {
         RADRAY_ERR_LOG("vk render pass must have at least one attachment");
         return VK_NULL_HANDLE;
@@ -956,7 +979,7 @@ VkRenderPass VulkanRenderPassCache::CreatePass(const RenderPassExecutionKeyVulka
     VkAttachmentReferenceStencilLayout stencilReference{};
     stencilReference.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT;
     if (desc.DepthStencilAttachment.has_value()) {
-        const RenderPassDepthStencilAttachmentDescriptor& depth = desc.DepthStencilAttachment.value();
+        const auto& depth = *desc.DepthStencilAttachment;
         if (!IsDepthStencilFormat(depth.Format) || depth.SampleCount == 0) {
             RADRAY_ERR_LOG("vk render pass has invalid depth attachment format or sample count");
             return VK_NULL_HANDLE;
@@ -969,9 +992,9 @@ VkRenderPass VulkanRenderPassCache::CreatePass(const RenderPassExecutionKeyVulka
             return VK_NULL_HANDLE;
         }
         const bool separate = _device->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0;
-        const VkImageLayout layout = separate ? TextureStateToLayout(IsDepthReadOnly(depth.Usage) ? TextureState::DepthRead : TextureState::DepthWrite, depth.Format, TextureAspect::Depth, true) : TextureViewUsageToLayout(depth.Usage);
+        const VkImageLayout layout = separate ? TextureLayoutToVulkan(IsDepthReadOnly(depth.Usage) ? TextureLayout::DepthStencilRead : TextureLayout::DepthStencilWrite, depth.Format, TextureAspect::Depth, true) : TextureViewUsageToLayout(depth.Usage);
         if (separate && hasStencil) {
-            stencilDescription.stencilInitialLayout = stencilDescription.stencilFinalLayout = TextureStateToLayout(IsStencilReadOnly(depth.Usage) ? TextureState::DepthRead : TextureState::DepthWrite, depth.Format, TextureAspect::Stencil, true);
+            stencilDescription.stencilInitialLayout = stencilDescription.stencilFinalLayout = TextureLayoutToVulkan(IsStencilReadOnly(depth.Usage) ? TextureLayout::DepthStencilRead : TextureLayout::DepthStencilWrite, depth.Format, TextureAspect::Stencil, true);
             stencilReference.stencilLayout = stencilDescription.stencilInitialLayout;
         }
         attachments.push_back(VkAttachmentDescription2{
@@ -1023,7 +1046,7 @@ VkRenderPass VulkanRenderPassCache::CreatePass(const RenderPassExecutionKeyVulka
         const auto& ds = *desc.DepthStencilAttachment;
         const bool stencil = GetTextureFormatAspects(ds.Format).HasFlag(TextureAspect::Stencil);
         const bool separate = _device->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0;
-        const auto layout = TextureStateToLayout(TextureState::AttachmentResolveDestination, ds.Format, TextureAspect::Depth, separate);
+        const auto layout = TextureLayoutToVulkan(TextureLayout::AttachmentResolveDest, ds.Format, TextureAspect::Depth, separate);
         dsResolveReference.attachment = static_cast<uint32_t>(attachments.size());
         dsResolveReference.layout = layout;
         dsResolveReference.aspectMask = GetTextureFormatAspects(ds.Format).value();
@@ -1074,7 +1097,8 @@ DeviceVulkan::DeviceVulkan(
       PhysicalDevice(physicalDevice),
       Device(device),
       RenderPassCache(make_unique<VulkanRenderPassCache>(this)),
-      DescriptorSetAllocator(this) {}
+      DescriptorSetAllocator(this),
+      _vulkanExtension(*this) {}
 
 DeviceVulkan::~DeviceVulkan() noexcept {
     this->DestroyImpl();
@@ -1090,10 +1114,11 @@ void DeviceVulkan::Destroy() noexcept {
     this->DestroyImpl();
 }
 
-static VkImageUsageFlags _TextureUsageFlags(TextureUses usage) noexcept {
+VkImageUsageFlags TextureUsageFlagsVulkan(TextureUses usage) noexcept {
     VkImageUsageFlags result = 0;
     if (usage.HasFlag(TextureUse::CopySource)) result |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (usage.HasFlag(TextureUse::CopyDestination)) result |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (usage.HasFlag(TextureUse::PixelLocal)) result |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     if (usage.HasFlag(TextureUse::Resource)) result |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (usage.HasFlag(TextureUse::RenderTarget)) result |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (usage & (TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite)) result |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -1120,14 +1145,34 @@ AttachmentResolveSupport DeviceVulkan::QueryAttachmentResolveSupport(TextureForm
 }
 
 TextureSupport DeviceVulkan::QueryTextureSupport(const TextureSupportQuery& query) const noexcept {
-    if (!IsValidTextureSupportQuery(query)) return {};
+    if (IsDeviceLost() || !IsValidTextureSupportQuery(query)) return {};
+    return QueryImageSupport(query, false);
+}
+
+VkImageUsageFlags GetTextureUsageVulkan(Texture& texture) noexcept {
+    const auto* image = dynamic_cast<ImageVulkan*>(detail::UnwrapValidationObject(&texture).Get());
+    return image && image->IsValid() ? image->NativeUsage : 0;
+}
+
+VkImageUsageFlags GetViewUsageVulkan(TextureView& view) noexcept {
+    const auto* native = dynamic_cast<ImageViewVulkan*>(detail::UnwrapValidationObject(&view).Get());
+    return native && native->IsValid() ? native->NativeUsage : 0;
+}
+
+VkImageLayout GetInputLayoutVulkan(TextureView& view) noexcept {
+    const auto* native = dynamic_cast<ImageViewVulkan*>(detail::UnwrapValidationObject(&view).Get());
+    return native && native->IsValid() ? native->InputLayout : VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+TextureSupport DeviceVulkan::QueryImageSupport(const TextureSupportQuery& query, bool memoryless) const noexcept {
     if (IsBlockCompressedFormat(query.Format) && !EnabledFeatures.Core.textureCompressionBC) return {};
     VkPhysicalDeviceImageFormatInfo2 info{};
     info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
     info.format = MapType(query.Format);
     info.type = MapType(query.Dimension);
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = _TextureUsageFlags(query.Usage);
+    info.usage = TextureUsageFlagsVulkan(query.Usage);
+    if (memoryless) info.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (query.Dimension == TextureDimension::Dim3D && query.Usage.HasFlag(TextureUse::RenderTarget)) info.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     if (query.Dimension == TextureDimension::Cube || query.Dimension == TextureDimension::CubeArray) info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -1206,8 +1251,18 @@ Nullable<unique_ptr<CommandBuffer>> DeviceVulkan::CreateCommandBuffer(CommandAll
     return make_unique<CommandBufferVulkan>(this, cmdPool->Queue, cmdPool.Get(), cmdBuf);
 }
 
+TiledPassExtensionVulkan::TiledPassExtensionVulkan(Device& owner) noexcept : _owner(owner) {}
+
+Nullable<shared_ptr<const TiledPassLayout>> TiledPassExtensionVulkan::CreateTiledPassLayout(
+    const TiledPassLayoutDesc& desc, std::string_view name) {
+    if (desc.Mode == TiledPassMode::Auto) return CreateTiledLayoutVulkan(_owner, desc, name);
+    return CreateLoweredLayout(_owner, desc, name);
+}
+
 Nullable<DeviceExtension*> DeviceVulkan::QueryExtension(std::string_view name) noexcept {
     if (!IsValid() || IsDeviceLost()) return nullptr;
+    if (name == VulkanExtension::ExtensionName()) return &_vulkanExtension;
+    if (name == TiledPassExtension::ExtensionName()) return &_tiledPassExtension;
     std::lock_guard lock{_extensionMutex};
 #if defined(RADRAY_PLATFORM_WINDOWS) || defined(RADRAY_PLATFORM_LINUX)
     if (name == ExternalResourceExtension::ExtensionName()) {
@@ -1264,21 +1319,24 @@ Nullable<unique_ptr<QueryPool>> DeviceVulkan::CreateQueryPool(const QueryPoolDes
     return result;
 }
 
-Nullable<unique_ptr<VulkanBinarySemaphore>> DeviceVulkan::CreateVulkanBinarySemaphore() noexcept {
-    if (IsDeviceLost()) return nullptr;
-    auto native = CreateLegacySemaphore(0);
+VulkanExtensionVulkan::VulkanExtensionVulkan(DeviceVulkan& device) noexcept : _device(device) {}
+
+Nullable<unique_ptr<VulkanBinarySemaphore>> VulkanExtensionVulkan::CreateBinarySemaphore() noexcept {
+    if (!_device.IsValid() || _device.IsDeviceLost()) return nullptr;
+    auto native = _device.CreateLegacySemaphore(0);
     if (!native) return nullptr;
     return make_unique<VulkanBinarySemaphoreVulkan>(native.Release());
+}
+
+bool VulkanExtensionVulkan::Submit(
+    CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept {
+    return static_cast<QueueVulkan*>(queue)->SubmitImpl(desc, vulkan);
 }
 
 // == Device: buffer / texture / texture view ==
 
 Nullable<unique_ptr<Buffer>> DeviceVulkan::CreateBuffer(const BufferDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
-    if (!IsBufferMemoryUsageValid(desc)) {
-        RADRAY_ERR_LOG("CreateBuffer: invalid memory, mapping usage or hints");
-        return nullptr;
-    }
     const uint64_t logicalSize = desc.Size;
     VkBufferCreateInfo bufInfo{};
     bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1288,6 +1346,7 @@ Nullable<unique_ptr<Buffer>> DeviceVulkan::CreateBuffer(const BufferDescriptor& 
     if (desc.Usage.HasFlag(BufferUse::CBuffer)) {
         const uint64_t align = std::max<uint64_t>(1, Capabilities.Limits.CBufferOffsetAlignment);
         allocSize = Align(allocSize, align);
+        if (allocSize < logicalSize) return nullptr;
     }
     bufInfo.size = allocSize;
     bufInfo.usage = 0;
@@ -1369,7 +1428,12 @@ Nullable<unique_ptr<Buffer>> DeviceVulkan::CreateBuffer(const BufferDescriptor& 
 }
 
 Nullable<unique_ptr<Texture>> DeviceVulkan::CreateTexture(const TextureDescriptor& desc) noexcept {
-    if (IsDeviceLost() || desc.Memory != MemoryType::DeviceLocal) return nullptr;
+    if (IsDeviceLost()) return nullptr;
+    const bool memoryless = desc.Hints.HasFlag(ResourceHint::Memoryless);
+    if (memoryless) {
+        const auto support = QueryImageSupport({desc.Dim, desc.Format, desc.Usage}, true);
+        if (!ValidateTextureSupportLimits(desc, support).first) return nullptr;
+    }
     VkImageCreateInfo imgInfo{};
     imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imgInfo.pNext = nullptr;
@@ -1394,7 +1458,8 @@ Nullable<unique_ptr<Texture>> DeviceVulkan::CreateTexture(const TextureDescripto
     }
     imgInfo.samples = MapSampleCount(desc.SampleCount);
     imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imgInfo.usage = _TextureUsageFlags(desc.Usage);
+    imgInfo.usage = TextureUsageFlagsVulkan(desc.Usage);
+    if (memoryless) imgInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     imgInfo.queueFamilyIndexCount = 0;
     imgInfo.pQueueFamilyIndices = nullptr;
@@ -1409,7 +1474,7 @@ Nullable<unique_ptr<Texture>> DeviceVulkan::CreateTexture(const TextureDescripto
     }
     vmaInfo.usage = MapType(desc.Memory);
     vmaInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    vmaInfo.preferredFlags = 0;
+    vmaInfo.preferredFlags = memoryless ? VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT : 0;
     vmaInfo.memoryTypeBits = 0;
     vmaInfo.pool = VK_NULL_HANDLE;
     vmaInfo.pUserData = nullptr;
@@ -1439,49 +1504,24 @@ Nullable<unique_ptr<Texture>> DeviceVulkan::CreateTexture(const TextureDescripto
     return result;
 }
 
-std::pair<bool, string> DeviceVulkan::ValidateTextureView(const TextureViewDescriptor& desc) const {
-    const auto* image = static_cast<const ImageVulkan*>(desc.Target);
-    if (!(image->CreateFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
-            ? image->RawFormat != MapType(desc.Format)
-            : !AreViewFormatsCompatibleVulkan(image->Format, desc.Format, image->CreateFlags))
-        return {false, "Vulkan image and view formats are not compatible with the image creation flags"};
-    const auto usage = MapImageViewUsageVulkan(desc.Usage);
-    if (!usage || (image->NativeUsage & usage) != usage)
-        return {false, "Vulkan image was not created with the requested view usage"};
-    if (desc.Dim == TextureDimension::CubeArray && !EnabledFeatures.Core.imageCubeArray)
-        return {false, "Vulkan imageCubeArray is not enabled"};
-    const auto range = ResolveSubresourceRange(image->GetDesc(), desc.Range);
-    if (desc.Usage != TextureViewUsage::Resource && range.MipLevelCount != 1)
-        return {false, "Vulkan attachment and storage views must select one mip level"};
-    if (desc.Usage == TextureViewUsage::RenderTarget && IsDepthStencilFormat(desc.Format))
-        return {false, "Vulkan color attachment view requires a color format"};
-    VkFormatFeatureFlags required{};
-    switch (desc.Usage) {
-        case TextureViewUsage::Resource: required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT; break;
-        case TextureViewUsage::UnorderedAccess: required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT; break;
-        case TextureViewUsage::RenderTarget: required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT; break;
-        case TextureViewUsage::DepthRead:
-        case TextureViewUsage::DepthReadStencilWrite:
-        case TextureViewUsage::DepthWriteStencilRead:
-        case TextureViewUsage::DepthWrite: required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT; break;
-        case TextureViewUsage::UNKNOWN: return {false, "Vulkan view usage is invalid"};
-    }
-    VkFormatProperties2 properties{};
-    properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
-    vkGetPhysicalDeviceFormatProperties2(PhysicalDevice, MapType(desc.Format), &properties);
-    if ((properties.formatProperties.optimalTilingFeatures & required) != required)
-        return {false, "Vulkan view format does not support the requested usage"};
-    return {true, {}};
-}
-
 Nullable<unique_ptr<TextureView>> DeviceVulkan::CreateTextureView(const TextureViewDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
-    auto image = CastVkObject(desc.Target);
+    auto* image = CastVkObject(desc.Target);
+    const bool input = desc.Usage == TextureViewUsage::PixelLocal;
     auto requestedRange = desc.Range;
     if ((desc.Dim == TextureDimension::Dim1D || desc.Dim == TextureDimension::Dim2D || desc.Dim == TextureDimension::Dim3D) && requestedRange.ArrayLayerCount == SubresourceRange::All) requestedRange.ArrayLayerCount = 1;
     if (!requestedRange.Aspects && desc.Usage == TextureViewUsage::Resource && IsDepthStencilFormat(image->Format)) requestedRange.Aspects = TextureAspect::Depth;
     const auto range = ResolveSubresourceRange(image->GetDesc(), requestedRange);
-    const VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, MapImageViewUsageVulkan(desc.Usage)};
+    VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, MapImageViewUsageVulkan(desc.Usage)};
+    // Framebuffer validation checks the view usage for the initial/final
+    // layouts as well as for the roles used by subpasses.
+    if (desc.Usage == TextureViewUsage::RenderTarget || IsDepthStencilViewUsage(desc.Usage) || input) {
+        constexpr auto boundary = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        usage.usage |= image->NativeUsage & boundary;
+        if (input)
+            usage.usage |= image->NativeUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    }
     VkImageViewCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     createInfo.pNext = &usage;
@@ -1512,10 +1552,12 @@ Nullable<unique_ptr<TextureView>> DeviceVulkan::CreateTextureView(const TextureV
     }
     auto result = make_unique<ImageViewVulkan>(this, image, imageView);
     result->Mdesc = desc;
+    result->Mdesc.Range = range;
     result->NativeRange = range;
     result->NativeRange.ArrayLayerCount = createInfo.subresourceRange.layerCount;
     result->RawFormat = createInfo.format;
     result->NativeUsage = usage.usage;
+    result->InputLayout = input ? MapPixelLocalLayout(desc, range.Aspects) : VK_IMAGE_LAYOUT_UNDEFINED;
     return result;
 }
 
@@ -1528,6 +1570,7 @@ Nullable<unique_ptr<Shader>> DeviceVulkan::CreateShader(const ShaderDescriptor& 
     vector<uint32_t> alignedCode;
     const uint32_t* code = reinterpret_cast<const uint32_t*>(desc.Source.data());
     if (reinterpret_cast<uintptr_t>(desc.Source.data()) % alignof(uint32_t)) {
+        if (realSize % sizeof(uint32_t)) return nullptr;  // The aligned copy must fit whole words.
         alignedCode.resize(realSize / sizeof(uint32_t));
         std::memcpy(alignedCode.data(), desc.Source.data(), realSize);
         code = alignedCode.data();
@@ -1547,51 +1590,22 @@ Nullable<unique_ptr<Shader>> DeviceVulkan::CreateShader(const ShaderDescriptor& 
     return make_unique<ShaderModuleVulkan>(this, shaderModule, desc.Stages);
 }
 
-static std::optional<VkDescriptorType> MapPipelineLayoutDescriptorTypeVulkan(
-    BindingKind kind,
-    VulkanBufferDescriptorPlacement placement) noexcept {
-    const bool dynamic = placement == VulkanBufferDescriptorPlacement::Dynamic;
-    switch (kind) {
-        case BindingKind::CBuffer:
-            if (dynamic) {
-                return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            }
-            return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+static VkDescriptorType DescriptorType(const BindingDescriptor& binding) noexcept {
+    const auto& location = *binding.Vulkan;
+    const bool dynamic = location.Placement == VulkanBufferDescriptorPlacement::Dynamic;
+    switch (binding.Kind) {
+        case BindingKind::CBuffer: return dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         case BindingKind::StructuredBuffer:
         case BindingKind::RWStructuredBuffer:
         case BindingKind::RawBuffer:
-        case BindingKind::RWRawBuffer:
-            if (dynamic) {
-                return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
-            }
-            return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        case BindingKind::TypedBuffer:
-            if (dynamic) {
-                return std::nullopt;
-            }
-            return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-        case BindingKind::RWTypedBuffer:
-            if (dynamic) {
-                return std::nullopt;
-            }
-            return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-        case BindingKind::Texture:
-            if (dynamic) {
-                return std::nullopt;
-            }
-            return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        case BindingKind::RWTexture:
-            if (dynamic) {
-                return std::nullopt;
-            }
-            return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        case BindingKind::Sampler:
-            if (dynamic) {
-                return std::nullopt;
-            }
-            return VK_DESCRIPTOR_TYPE_SAMPLER;
+        case BindingKind::RWRawBuffer: return dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case BindingKind::TypedBuffer: return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        case BindingKind::RWTypedBuffer: return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        case BindingKind::Texture: return location.InputAttachmentIndex ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        case BindingKind::RWTexture: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        case BindingKind::Sampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
     }
-    return std::nullopt;
+    Unreachable();
 }
 
 // == Device: pipeline layout and parameter set ==
@@ -1601,7 +1615,7 @@ Nullable<unique_ptr<SamplerVulkan>> DeviceVulkan::CreateSamplerInternal(const Sa
     const auto& limits = Properties.limits;
     if (desc.MipLodBias < Capabilities.Limits.MinSamplerLodBias || desc.MipLodBias > Capabilities.Limits.MaxSamplerLodBias ||
         (desc.AnisotropyClamp > 1 && (!EnabledFeatures.Core.samplerAnisotropy || desc.AnisotropyClamp > limits.maxSamplerAnisotropy)) ||
-        (desc.Reduction != SamplerReductionMode::WeightedAverage && (!EnabledFeatures.Vulkan12.samplerFilterMinmax || desc.Compare)) ||
+        (desc.Reduction != SamplerReductionMode::WeightedAverage && !EnabledFeatures.Vulkan12.samplerFilterMinmax) ||
         ((desc.AddressS == AddressMode::MirrorClampToEdge || desc.AddressT == AddressMode::MirrorClampToEdge || desc.AddressR == AddressMode::MirrorClampToEdge) && !EnabledFeatures.Vulkan12.samplerMirrorClampToEdge)) {
         RADRAY_ERR_LOG("sampler exceeds Vulkan device capabilities");
         return nullptr;
@@ -1641,38 +1655,34 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceVulkan::CreateBindingGroupLayout(
     auto result = make_unique<BindingGroupLayoutVulkan>();
     result->Device = this;
     result->Bindings.assign(desc.Bindings.begin(), desc.Bindings.end());
-    for (const auto& binding : result->Bindings) {
-        if (!binding.Vulkan || !binding.Count) {
-            RADRAY_ERR_LOG("Vulkan binding mapping is missing or empty");
-            return nullptr;
-        }
-    }
     std::sort(result->Bindings.begin(), result->Bindings.end(), [](const auto& a, const auto& b) { return a.Vulkan->Binding < b.Vulkan->Binding; });
     if (!result->Bindings.empty()) result->Set = result->Bindings.front().Vulkan->Set;
     vector<VkDescriptorSetLayoutBinding> native;
     vector<VkSampler> samplers;
     samplers.reserve(result->Bindings.size());
-    size_t texelOffset = 0;
     for (const auto& binding : result->Bindings) {
         const auto& location = *binding.Vulkan;
-        const auto type = MapPipelineLayoutDescriptorTypeVulkan(binding.Kind, location.Placement);
-        if (!type || location.Set != result->Set || (location.Placement == VulkanBufferDescriptorPlacement::Dynamic && binding.Count != 1)) return nullptr;
-        ShaderParameterSetLayoutEntryVulkan entry{binding.BindingId, location.Binding, binding.Kind, location.Placement, binding.Count, *type, texelOffset};
-        if (binding.Kind == BindingKind::TypedBuffer || binding.Kind == BindingKind::RWTypedBuffer) texelOffset += binding.Count;
+        const auto type = DescriptorType(binding);
+        ShaderParameterSetLayoutEntryVulkan entry{binding.BindingId, location.Binding, binding.Kind, location.Placement, binding.Count, type, result->TexelViewCount};
+        if (binding.Kind == BindingKind::TypedBuffer || binding.Kind == BindingKind::RWTypedBuffer) {
+            if (binding.Count > std::numeric_limits<size_t>::max() - result->TexelViewCount) return nullptr;
+            result->TexelViewCount += binding.Count;
+        }
         if (location.Placement == VulkanBufferDescriptorPlacement::Dynamic) result->DynamicOrder.push_back(static_cast<uint32_t>(result->Entries.size()));
         result->Entries.push_back(entry);
-        VkDescriptorSetLayoutBinding item{location.Binding, *type, binding.Count, MapType(binding.Stages), nullptr};
+        VkDescriptorSetLayoutBinding item{location.Binding, type, binding.Count, MapType(binding.Stages), nullptr};
         if (binding.ImmutableSampler) {
-            if (binding.Kind != BindingKind::Sampler || binding.Count != 1) return nullptr;
+            // The native binding points at only one element of the reserved sampler array.
+            if (binding.Count > 1) return nullptr;
             const auto sampler = GetOrCreateSamplerInternal(*binding.ImmutableSampler);
             if (!sampler) return nullptr;
             samplers.push_back(sampler.Get()->Sampler);
             item.pImmutableSamplers = &samplers.back();
         }
         native.push_back(item);
-        auto pool = std::find_if(result->PoolSizes.begin(), result->PoolSizes.end(), [&](const auto& p) { return p.type == *type; });
+        auto pool = std::find_if(result->PoolSizes.begin(), result->PoolSizes.end(), [&](const auto& p) { return p.type == type; });
         if (pool == result->PoolSizes.end())
-            result->PoolSizes.push_back({*type, binding.Count});
+            result->PoolSizes.push_back({type, binding.Count});
         else {
             if (binding.Count > std::numeric_limits<uint32_t>::max() - pool->descriptorCount) return nullptr;
             pool->descriptorCount += binding.Count;
@@ -1705,19 +1715,13 @@ Nullable<unique_ptr<PipelineLayout>> DeviceVulkan::CreatePipelineLayout(const Pi
     uint32_t setCount = 0;
     for (const auto& slot : desc.Groups) {
         const auto index = CastVkObject(slot.Layout)->Set;
-        if (index >= Properties.limits.maxBoundDescriptorSets) {
-            RADRAY_ERR_LOG("Vulkan descriptor set index exceeds device limit");
-            return nullptr;
-        }
+        // Bound the sparse allocation before computing index + 1.
+        if (index >= Properties.limits.maxBoundDescriptorSets) return nullptr;
         setCount = std::max(setCount, index + 1);
     }
     vector<VkDescriptorSetLayout> handles(setCount, VK_NULL_HANDLE);
     for (const auto& slot : desc.Groups) {
         const auto* group = CastVkObject(slot.Layout);
-        if (handles[group->Set] != VK_NULL_HANDLE) {
-            RADRAY_ERR_LOG("Vulkan descriptor set indices overlap");
-            return nullptr;
-        }
         handles[group->Set] = group->Layout;
     }
     if (std::find(handles.begin(), handles.end(), VK_NULL_HANDLE) != handles.end()) {
@@ -1731,19 +1735,17 @@ Nullable<unique_ptr<PipelineLayout>> DeviceVulkan::CreatePipelineLayout(const Pi
         for (auto& handle : handles)
             if (handle == VK_NULL_HANDLE) handle = result->EmptySetLayout;
     }
-    if (desc.PushConstants.size() > 1) return nullptr;
-    vector<VkPushConstantRange> pushes;
-    for (const auto& push : desc.PushConstants) {
-        if (!push.Vulkan || !push.Size || push.Size % 4 || push.Vulkan->Offset % 4 ||
-            uint64_t(push.Vulkan->Offset) + push.Size > Properties.limits.maxPushConstantsSize) return nullptr;
-        pushes.push_back({MapType(push.Stages), push.Vulkan->Offset, push.Size});
+    VkPushConstantRange range{};
+    if (!desc.PushConstants.empty()) {
+        const auto& push = desc.PushConstants.front();
+        range = {MapType(push.Stages), push.Vulkan->Offset, push.Size};
     }
     VkPipelineLayoutCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     info.setLayoutCount = static_cast<uint32_t>(handles.size());
     info.pSetLayouts = handles.data();
-    info.pushConstantRangeCount = static_cast<uint32_t>(pushes.size());
-    info.pPushConstantRanges = pushes.data();
+    info.pushConstantRangeCount = desc.PushConstants.empty() ? 0u : 1u;
+    info.pPushConstantRanges = &range;
     const auto vr = Ftb.vkCreatePipelineLayout(Device, &info, GetAllocationCallbacks(), &result->Layout);
     if (vr != VK_SUCCESS) {
         if (!MarkDeviceLost(vr, "CreatePipelineLayout")) RADRAY_ERR_LOG("vkCreatePipelineLayout failed: {}", vr);
@@ -1757,18 +1759,10 @@ Nullable<unique_ptr<ShaderParameterSet>> DeviceVulkan::CreateShaderParameterSet(
     if (IsDeviceLost()) return nullptr;
     auto* layout = CastVkObject(desc.Layout);
 
-    const auto& entries = layout->Entries;
     auto result = make_unique<ShaderParameterSetVulkan>();
     result->Device = this;
     result->Layout = layout;
-    size_t texelViewCount = 0;
-    for (const auto& entry : entries) {
-        if (entry.LogicalKind == BindingKind::TypedBuffer ||
-            entry.LogicalKind == BindingKind::RWTypedBuffer) {
-            texelViewCount += entry.Count;
-        }
-    }
-    result->TexelBufferViews.resize(texelViewCount);
+    result->TexelBufferViews.resize(layout->TexelViewCount);
 
     const VkDescriptorSetLayout setLayout = layout->Layout;
     const auto allocation = DescriptorSetAllocator.Allocate(
@@ -1817,6 +1811,7 @@ bool ShaderParameterSetVulkan::Set(
     ShaderParameterValue value) noexcept {
     const auto& entries = Layout->Entries;
     const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.BindingId == bindingId; });
+    if (entry == entries.end() || arrayElement >= entry->Count) return false;
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = Allocation.Set;
@@ -1868,9 +1863,12 @@ bool ShaderParameterSetVulkan::Set(
         case BindingKind::RWTexture: {
             const auto* view = CastVkObject(std::get<TextureView*>(value));
             imageInfo.imageView = view->ImageView;
-            imageInfo.imageLayout = entry->LogicalKind == BindingKind::RWTexture
-                                        ? VK_IMAGE_LAYOUT_GENERAL
-                                        : TextureStateToLayout(TextureState::ShaderRead, view->Image->Format, static_cast<TextureAspect>(view->NativeRange.Aspects.value()), Device->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0);
+            if (entry->LogicalKind == BindingKind::RWTexture)
+                imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            else if (entry->DescriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+                imageInfo.imageLayout = view->InputLayout;
+            else
+                imageInfo.imageLayout = TextureLayoutToVulkan(TextureLayout::ShaderRead, view->Image->Format, static_cast<TextureAspect>(view->NativeRange.Aspects.value()), Device->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0);
             break;
         }
         case BindingKind::Sampler: {
@@ -1909,19 +1907,22 @@ bool ShaderParameterSetVulkan::FlushWrites() noexcept {
 
 // == Device: PSO / sampler / 同步原语 ==
 
-PipelineCacheVulkan::PipelineCacheVulkan(DeviceVulkan& device, VkPipelineCache cache) noexcept : Device(device), Cache(cache) {}
+NativePipelineCacheVulkan::NativePipelineCacheVulkan(DeviceVulkan& device, VkPipelineCache cache) noexcept : Device(device), Cache(cache) {}
+NativePipelineCacheVulkan::~NativePipelineCacheVulkan() noexcept { Device.DestroyNative(Cache, Device.Ftb.vkDestroyPipelineCache); }
+PipelineCacheVulkan::PipelineCacheVulkan(DeviceVulkan& device, VkPipelineCache cache) noexcept : Native(radray::make_shared<NativePipelineCacheVulkan>(device, cache)) {}
 PipelineCacheVulkan::~PipelineCacheVulkan() noexcept { Destroy(); }
-bool PipelineCacheVulkan::IsValid() const noexcept { return Cache != VK_NULL_HANDLE; }
+bool PipelineCacheVulkan::IsValid() const noexcept { return bool(Native); }
 void PipelineCacheVulkan::Destroy() noexcept {
-    if (Cache) Device.DestroyNative(Cache, Device.Ftb.vkDestroyPipelineCache);
-    Cache = VK_NULL_HANDLE;
+    Native.reset();
 }
 vector<byte> PipelineCacheVulkan::GetData() const noexcept {
-    std::lock_guard lock{Mutex};
+    if (!Native) return {};
+    auto& device = Native->Device;
+    std::lock_guard lock{Native->Mutex};
     size_t size{};
-    if (!Cache || Device.Ftb.vkGetPipelineCacheData(Device.Device, Cache, &size, nullptr) != VK_SUCCESS) return {};
+    if (device.Ftb.vkGetPipelineCacheData(device.Device, Native->Cache, &size, nullptr) != VK_SUCCESS) return {};
     vector<byte> bytes(size);
-    if (Device.Ftb.vkGetPipelineCacheData(Device.Device, Cache, &size, bytes.data()) != VK_SUCCESS) return {};
+    if (device.Ftb.vkGetPipelineCacheData(device.Device, Native->Cache, &size, bytes.data()) != VK_SUCCESS) return {};
     bytes.resize(size);
     RADRAY_PROFILE_PLOT("RadRay.Vulkan.PipelineCache.SerializedBytes", static_cast<int64_t>(bytes.size()));
     return bytes;
@@ -1953,11 +1954,35 @@ Nullable<unique_ptr<PipelineCache>> DeviceVulkan::CreatePipelineCache(std::span<
 }
 
 Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept {
+    return CreateGraphicsPipelineState(desc, nullptr);
+}
+
+Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc, Nullable<const SubpassTargetVulkan*> target, Nullable<std::string_view*> unsupported) noexcept {
     if (IsDeviceLost()) return nullptr;
-    if (const auto unsupported = GetUnsupportedGraphicsStateVulkan(desc, EnabledFeatures, ExtProperties.ConservativeRasterization.has_value(), Properties.limits.strictLines)) {
-        RADRAY_ERR_LOG("Cannot create Vulkan graphics pipeline: {}", *unsupported);
+    if (const auto reason = GetUnsupportedGraphicsStateVulkan(desc, EnabledFeatures, ExtProperties.ConservativeRasterization.has_value(), Properties.limits.strictLines)) {
+        if (unsupported)
+            *unsupported.Get() = *reason;
+        else
+            RADRAY_ERR_LOG("Cannot create Vulkan graphics pipeline: {}", *reason);
         return nullptr;
     }
+    IntrusivePtr<NativeRenderPassVulkan> representative;
+    if (!target) {
+        representative = RenderPassCache->Acquire(RenderPassExecutionKeyVulkan::Representative(GetAttachmentSignature(desc)));
+        if (!representative) return nullptr;
+    }
+    const auto pass = target ? target.Get()->Layout->GetPass().Native : representative->Native;
+    const auto module = [](const std::optional<ShaderEntry>& stage) -> VkShaderModule {
+        return stage ? CastVkObject(stage->Target)->ShaderModule : VK_NULL_HANDLE;
+    };
+    const auto pipeline = CreateSubpassPipeline(desc, pass, target ? target.Get()->Index : 0, module(desc.VS), module(desc.PS),
+                                                desc.Cache ? static_cast<PipelineCacheVulkan*>(desc.Cache.Get())->Native.get() : nullptr);
+    if (!pipeline) return nullptr;
+    return make_unique<GraphicsPipelineVulkan>(this, CastVkObject(desc.PipelineLayout), pipeline);
+}
+
+VkPipeline DeviceVulkan::CreateSubpassPipeline(const GraphicsPipelineStateDescriptor& desc, VkRenderPass pass, uint32_t subpass,
+                                               VkShaderModule vs, VkShaderModule ps, Nullable<NativePipelineCacheVulkan*> cache) noexcept {
     vector<VkPipelineShaderStageCreateInfo> shaderStages;
     vector<string> entryPointsOwned;
     {
@@ -1977,14 +2002,13 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
         for (const auto& i : ss) {
             if (!i.Shader.has_value()) continue;
             const auto& src = i.Shader.value();
-            auto shaderVulkan = CastVkObject(src.Target);
             entryPointsOwned.emplace_back(src.EntryPoint);
             auto& stage = shaderStages.emplace_back();
             stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stage.pNext = nullptr;
             stage.flags = 0;
             stage.stage = i.Stage;
-            stage.module = shaderVulkan->ShaderModule;
+            stage.module = i.Stage == VK_SHADER_STAGE_VERTEX_BIT ? vs : ps;
             stage.pName = entryPointsOwned.back().c_str();
             stage.pSpecializationInfo = nullptr;
         }
@@ -2139,9 +2163,6 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
     dynStateInfo.flags = 0;
     dynStateInfo.dynamicStateCount = static_cast<uint32_t>(dynStates.size());
     dynStateInfo.pDynamicStates = dynStates.empty() ? nullptr : dynStates.data();
-    const auto signature = GetAttachmentSignature(desc);
-    auto renderPass = RenderPassCache->Acquire(RenderPassExecutionKeyVulkan::Representative(signature));
-    if (!renderPass) return nullptr;
     auto rs = CastVkObject(desc.PipelineLayout);
     VkGraphicsPipelineCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -2159,12 +2180,12 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
     createInfo.pColorBlendState = &blendInfo;
     createInfo.pDynamicState = &dynStateInfo;
     createInfo.layout = rs->GetNative();
-    createInfo.renderPass = renderPass->Native;
-    createInfo.subpass = 0;
+    createInfo.renderPass = pass;
+    createInfo.subpass = subpass;
     createInfo.basePipelineHandle = VK_NULL_HANDLE;
     createInfo.basePipelineIndex = 0;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    auto* cache = static_cast<PipelineCacheVulkan*>(desc.Cache.Get());
+
     std::unique_lock<std::mutex> lock;
     if (cache) lock = std::unique_lock{cache->Mutex};
     if (cache) {
@@ -2176,8 +2197,7 @@ Nullable<unique_ptr<GraphicsPipelineState>> DeviceVulkan::CreateGraphicsPipeline
         if (!MarkDeviceLost(vr, "CreateGraphicsPipelineState")) RADRAY_ERR_LOG("vkCreateGraphicsPipelines failed: {}", vr);
         return nullptr;
     }
-    auto result = make_unique<GraphicsPipelineVulkan>(this, rs, pipeline);
-    return result;
+    return pipeline;
 }
 
 Nullable<unique_ptr<ComputePipelineState>> DeviceVulkan::CreateComputePipelineState(const ComputePipelineStateDescriptor& desc) noexcept {
@@ -2195,7 +2215,7 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceVulkan::CreateComputePipelineSt
     createInfo.stage = stageInfo;
     createInfo.layout = rs->GetNative();
     VkPipeline pipeline = VK_NULL_HANDLE;
-    auto* cache = static_cast<PipelineCacheVulkan*>(desc.Cache.Get());
+    auto* cache = desc.Cache ? static_cast<PipelineCacheVulkan*>(desc.Cache.Get())->Native.get() : nullptr;
     std::unique_lock<std::mutex> lock;
     if (cache) lock = std::unique_lock{cache->Mutex};
     if (cache) {
@@ -2631,6 +2651,48 @@ vector<QueueIndexInFamily> AllocateQueueIndicesVulkan(
     return result;
 }
 
+namespace {
+
+constexpr VkTimeDomainKHR TimestampHostDomain() noexcept {
+#if defined(RADRAY_PLATFORM_WINDOWS)
+    return VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#elif defined(RADRAY_PLATFORM_POSIX)
+    return VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#else
+    return VK_TIME_DOMAIN_MAX_ENUM_KHR;
+#endif
+}
+
+// All queues share the device clock. Only enable an extension when it can sample both clocks.
+VkResult EnableCalibratedTimestamps(VkPhysicalDevice physical, std::span<VkExtensionProperties> available,
+                                    unordered_set<string>& enabled) noexcept {
+    if (TimestampHostDomain() == VK_TIME_DOMAIN_MAX_ENUM_KHR) return VK_SUCCESS;
+    struct Candidate {
+        const char* Name;
+        Nullable<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR> Enumerate;
+    };
+    const Candidate candidates[]{
+        {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, vkGetPhysicalDeviceCalibrateableTimeDomainsKHR},
+        {VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, vkGetPhysicalDeviceCalibrateableTimeDomainsEXT}};
+    VkResult error = VK_SUCCESS;
+    vector<VkTimeDomainKHR> domains;
+    for (const auto& candidate : candidates) {
+        if (!candidate.Enumerate || !IsValidateExtensions(candidate.Name, available)) continue;
+        const auto result = EnumerateVectorFromVkFunc(domains, candidate.Enumerate.Get(), physical);
+        if (result != VK_SUCCESS) {
+            error = result;
+            continue;
+        }
+        if (std::ranges::find(domains, VK_TIME_DOMAIN_DEVICE_KHR) == domains.end() ||
+            std::ranges::find(domains, TimestampHostDomain()) == domains.end()) continue;
+        enabled.emplace(candidate.Name);
+        return VK_SUCCESS;
+    }
+    return error;
+}
+
+}  // namespace
+
 Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescriptor& desc, const FeatureRequestsVulkan& requestedFeatures) {
     if (!g_vkInstance.HasValue()) {
         RADRAY_ERR_LOG("vk env not init");
@@ -2783,6 +2845,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
 
     const bool memoryBudget = IsValidateExtensions(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, deviceExtsAvailable);
     if (memoryBudget) needExts.emplace(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    const auto timestampDomainResult = EnableCalibratedTimestamps(selectPhyDevice.Device, deviceExtsAvailable, needExts);
     const auto externalExtensions = GetVulkanExternalExtensions(deviceExtsAvailable);
     for (const char* extension : externalExtensions) needExts.emplace(extension);
     const bool hasLineRasterization = IsValidateExtensions(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME, deviceExtsAvailable);
@@ -2836,6 +2899,11 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         selectPhyDevice.Device,
         device);
     volkLoadDeviceTable(&deviceR->Ftb, deviceR->Device);
+    deviceR->TimestampDomainResult = timestampDomainResult;
+    if (needExts.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+        deviceR->GetCalibratedTimestamps = deviceR->Ftb.vkGetCalibratedTimestampsKHR;
+    else if (needExts.contains(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+        deviceR->GetCalibratedTimestamps = deviceR->Ftb.vkGetCalibratedTimestampsEXT;
     if (needExts.contains(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
         deviceR->Ftb.vkReleaseSwapchainImagesEXT = deviceR->Ftb.vkReleaseSwapchainImagesKHR;
     deviceR->HasSwapChain = needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -2963,7 +3031,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
             .IndirectDispatch = true,
             .SubresourceBarriers = true,
             .IndependentDepthStencilTransitions = deviceR->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0,
-            .UavMemoryBarrier = true,
+            .SampleRateShading = deviceR->EnabledFeatures.Core.sampleRateShading != 0,
             .UavWriteStages = gpu::ShaderStage::Compute,
             .IsLayeredRenderingFromVertexShaderSupported = false};
         caps.Features.SamplerAnisotropy = deviceR->EnabledFeatures.Core.samplerAnisotropy != 0;
@@ -2976,6 +3044,12 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         const float maxSamplerLodBias = needExts.contains("VK_KHR_portability_subset") ? 0.0f : limits.maxSamplerLodBias;
         caps.Limits.MinSamplerLodBias = -maxSamplerLodBias;
         caps.Limits.MaxSamplerLodBias = maxSamplerLodBias;
+        caps.Features.SupportsNativeTiledPass = true;
+        for (uint32_t j = 0; j < physical.memoryTypeCount; ++j)
+            caps.Features.SupportsMemorylessAttachments |= (physical.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+        caps.Features.DepthResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedDepthResolveModes};
+        caps.Features.StencilResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedStencilResolveModes};
+        caps.Features.MaxMultiviewViewCount = deviceR->EnabledFeatures.Vulkan11.multiview ? deviceR->ExtProperties.Vulkan11.maxMultiviewViewCount : 0;
         if (deviceR->EnabledFeatures.Core.fragmentStoresAndAtomics) {
             caps.Features.UavWriteStages |= gpu::ShaderStage::Pixel;
         }
@@ -2985,10 +3059,12 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         for (size_t index = 0; index < deviceR->Queues.size(); ++index) {
             const auto& queues = deviceR->Queues[index];
             auto& queueCaps = caps.Queues[index];
+            queueCaps.SupportedQueueStages = SupportedStages(static_cast<QueueType>(index));
             queueCaps.CreatedCount = static_cast<uint32_t>(queues.size());
             queueCaps.Dedicated = !queues.empty() && index != static_cast<size_t>(QueueType::Direct);
             for (const auto& queue : queues) {
                 const auto& family = queueFamilyProps[queue->Family.Family];
+                if (!(family.queueFlags & VK_QUEUE_COMPUTE_BIT)) queueCaps.SupportedQueueStages &= ~PipelineStages{PipelineStage::ComputeShader};
                 const VkQueueFlags unwanted = index == static_cast<size_t>(QueueType::Copy)
                                                   ? uint32_t{VK_QUEUE_GRAPHICS_BIT} | uint32_t{VK_QUEUE_COMPUTE_BIT}
                                                   : uint32_t{VK_QUEUE_GRAPHICS_BIT};
@@ -3108,6 +3184,10 @@ void QueueVulkan::Destroy() noexcept {
 }
 
 bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
+    return SubmitImpl(desc, {});
+}
+
+bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept {
     RADRAY_PROFILE_SCOPE_N("QueueVulkan::Submit");
     if (Device->IsDeviceLost()) return false;
     InlineVector<VkCommandBuffer, 8> cmdBufs;
@@ -3124,7 +3204,7 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
     InlineVector<VkPipelineStageFlags, 8> waitStages;
     bool useTimelineSubmit = false;
 
-    for (const auto& wait : desc.VulkanWaitSemaphores) {
+    for (const auto& wait : vulkan.WaitSemaphores) {
         auto* waitSync = static_cast<VulkanBinarySemaphoreVulkan*>(wait.Target);
         waitSemaphores.emplace_back(waitSync->Native->Semaphore);
         waitStages.emplace_back(PipelineStagesToVulkan(wait.DstStages));
@@ -3139,7 +3219,7 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
         waitStages.emplace_back(PipelineStagesToVulkan(wait.DstStages));
     }
 
-    for (auto* syncObj : desc.VulkanSignalSemaphores) {
+    for (auto* syncObj : vulkan.SignalSemaphores) {
         auto* signalSync = static_cast<VulkanBinarySemaphoreVulkan*>(syncObj);
         signalSemaphores.emplace_back(signalSync->Native->Semaphore);
         signalValues.emplace_back(0);
@@ -3204,8 +3284,88 @@ uint32_t QueueVulkan::GetTimestampValidBits() const noexcept {
     return TimestampValidBits;
 }
 
+namespace {
+
+TimestampQueryCalibration TimestampCalibrationFromPeriod(double periodNs) noexcept {
+    if (!(periodNs > 0.0)) return {};
+    const double frequency = 1'000'000'000.0 / periodNs;
+    if (frequency < 1.0 || frequency >= static_cast<double>(std::numeric_limits<uint64_t>::max())) return {};
+    return {.FrequencyHz = static_cast<uint64_t>(frequency), .TickPeriodNs = periodNs};
+}
+
+TimestampClockCalibrationStatus ReadTimestampHostTick(uint64_t& tick, int64_t& error) noexcept {
+    using Status = TimestampClockCalibrationStatus;
+#if defined(RADRAY_PLATFORM_WINDOWS)
+    LARGE_INTEGER counter{};
+    if (!QueryPerformanceCounter(&counter)) {
+        error = GetLastError();
+        return Status::ApiFailure;
+    }
+    if (counter.QuadPart < 0) return Status::InvalidSample;
+    tick = static_cast<uint64_t>(counter.QuadPart);
+#elif defined(RADRAY_PLATFORM_POSIX)
+    timespec time{};
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
+        error = errno;
+        return Status::ApiFailure;
+    }
+    if (time.tv_sec < 0) return Status::InvalidSample;
+    tick = static_cast<uint64_t>(time.tv_sec) * 1'000'000'000 + static_cast<uint64_t>(time.tv_nsec);
+#else
+    RADRAY_UNUSED(tick);
+    RADRAY_UNUSED(error);
+    return Status::Unsupported;
+#endif
+    return Status::Success;
+}
+
+}  // namespace
+
 TimestampClockCalibrationResult QueueVulkan::GetTimestampClockCalibration() const noexcept {
-    return {.Status = TimestampClockCalibrationStatus::Unsupported};
+    using Status = TimestampClockCalibrationStatus;
+    if (!IsValid()) return {.Status = Status::InvalidQueue};
+    if (Device->IsDeviceLost()) return {.Status = Status::ApiFailure, .NativeError = VK_ERROR_DEVICE_LOST};
+    if (!TimestampValidBits) return {.Status = Status::Unsupported};
+    if (Device->TimestampDomainResult != VK_SUCCESS)
+        return {.Status = Status::ApiFailure, .NativeError = Device->TimestampDomainResult};
+    if (!Device->GetCalibratedTimestamps) return {.Status = Status::Unsupported};
+
+    const auto gpu = TimestampCalibrationFromPeriod(Device->Properties.limits.timestampPeriod);
+    if (!gpu.FrequencyHz) return {.Status = Status::InvalidSample};
+#if defined(RADRAY_PLATFORM_WINDOWS)
+    LARGE_INTEGER frequency{};
+    if (!QueryPerformanceFrequency(&frequency)) return {.Status = Status::ApiFailure, .NativeError = GetLastError()};
+    if (frequency.QuadPart <= 0) return {.Status = Status::InvalidSample};
+    const auto cpuFrequency = static_cast<uint64_t>(frequency.QuadPart);
+    constexpr auto cpuDomain = TimestampCpuClockDomain::QueryPerformanceCounter;
+#else
+    constexpr uint64_t cpuFrequency = 1'000'000'000;
+    constexpr auto cpuDomain = TimestampCpuClockDomain::ClockMonotonic;
+#endif
+    const VkCalibratedTimestampInfoKHR clocks[]{
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_DEVICE_KHR},
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, TimestampHostDomain()}};
+    uint64_t before{}, after{}, ticks[2]{}, deviation{};
+    int64_t error{};
+    if (auto status = ReadTimestampHostTick(before, error); status != Status::Success)
+        return {.Status = status, .NativeError = error};
+    const auto vr = Device->GetCalibratedTimestamps.Get()(Device->Device, 2, clocks, ticks, &deviation);
+    if (vr != VK_SUCCESS) {
+        Device->MarkDeviceLost(vr, "vkGetCalibratedTimestamps");
+        return {.Status = Status::ApiFailure, .NativeError = vr};
+    }
+    if (auto status = ReadTimestampHostTick(after, error); status != Status::Success)
+        return {.Status = status, .NativeError = error};
+    if (after < before || !deviation) return {.Status = Status::InvalidSample};
+    return {.Status = Status::Success,
+            .CpuDomain = cpuDomain,
+            .GpuTick = ticks[0],
+            .GpuFrequencyHz = gpu.FrequencyHz,
+            .CpuTick = ticks[1],
+            .CpuFrequencyHz = cpuFrequency,
+            .CpuCallBeginTick = before,
+            .CpuCallEndTick = after,
+            .MaxDeviationNs = deviation};
 }
 
 void QueueVulkan::DestroyImpl() noexcept {
@@ -3349,136 +3509,110 @@ void CommandBufferVulkan::End() noexcept {
     }
 }
 
-void CommandBufferVulkan::ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept {
-    const auto externalTransfer = [](const ResourceBarrierDescriptor& b) {
-        return std::visit([](const auto& value) {
-            if constexpr (requires { value.ExternalTransfer; })
-                return value.ExternalTransfer != ExternalOwnershipTransfer::None;
-            else
-                return false;
-        },
-                          b);
-    };
-    if (std::any_of(barriers.begin(), barriers.end(), externalTransfer)) {
-        for (const auto& b : barriers) {
-            if (!externalTransfer(b)) {
-                ResourceBarrier({&b, 1});
-                continue;
-            }
-            std::visit([&](const auto& value) {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (!std::is_same_v<T, BarrierUavDescriptor>) {
-                    const bool acquire = value.ExternalTransfer == ExternalOwnershipTransfer::Acquire;
-                    auto local = value;
-                    local.ExternalTransfer = ExternalOwnershipTransfer::None;
-                    const ResourceBarrierDescriptor localBarrier = local;
-                    const auto transition = [&] { if (local.Before != local.After) ResourceBarrier({&localBarrier, 1}); };
-                    if (!acquire) transition();
-                    const auto source = acquire ? VK_QUEUE_FAMILY_EXTERNAL : CmdPool->Queue->Family.Family;
-                    const auto destination = acquire ? CmdPool->Queue->Family.Family : VK_QUEUE_FAMILY_EXTERNAL;
-                    const VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-                    if constexpr (std::is_same_v<T, BarrierBufferDescriptor>) {
-                        const auto* buffer = CastVkObject(value.Target);
-                        const VkBufferMemoryBarrier native{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, acquire ? 0u : access, acquire ? access : 0u,
-                                                           source, destination, buffer->Buffer, 0, buffer->ReqSize};
-                        Device->Ftb.vkCmdPipelineBarrier(CmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &native, 0, nullptr);
-                    } else {
-                        const auto* image = CastVkObject(value.Target);
-                        const VkImageMemoryBarrier native{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, acquire ? 0u : access, acquire ? access : 0u, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, source, destination, image->Image, MakeExternalTextureRange(image->GetDesc())};
-                        Device->Ftb.vkCmdPipelineBarrier(CmdBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &native);
-                    }
-                    if (acquire) transition();
-                }
-            },
-                       b);
-        }
-        return;
+bool SupportsLayoutVulkan(VkImageLayout layout, VkImageUsageFlags usage, TextureAspects aspects, bool separate) noexcept {
+    const bool color = aspects == TextureAspect::Color;
+    const bool depth = (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && !color;
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_UNDEFINED: return true;
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: return color;
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return color && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: return usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: return usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL: return separate && depth && aspects == TextureAspect::Depth;
+        case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL: return separate && depth && aspects == TextureAspect::Stencil;
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL: return depth;
+        default: return false;
     }
-    const auto shaderStages = [this](VkPipelineStageFlags native, ShaderStages stages) {
-        return ResolveShaderPipelineStagesVulkan(native, stages, CmdPool->Queue->QueueFlags);
+}
+
+void CommandBufferVulkan::ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept {
+    const auto sourceStages = [](PipelineStages stages) {
+        return PipelineStagesToVulkan(stages ? stages : PipelineStages{PipelineStage::TopOfPipe});
     };
     VkPipelineStageFlags srcStageMask = 0;
     VkPipelineStageFlags dstStageMask = 0;
     InlineVector<VkBufferMemoryBarrier, 8> bufferBarriers;
     InlineVector<VkImageMemoryBarrier, 8> imageBarriers;
-    bool uavMemoryBarrier = false;
-    bufferBarriers.reserve(barriers.size());
-    imageBarriers.reserve(barriers.size());
+    const auto flush = [&] {
+        if (bufferBarriers.empty() && imageBarriers.empty()) return;
+        Device->Ftb.vkCmdPipelineBarrier(
+            CmdBuffer, srcStageMask, dstStageMask, 0, 0, nullptr,
+            static_cast<uint32_t>(bufferBarriers.size()), bufferBarriers.data(),
+            static_cast<uint32_t>(imageBarriers.size()), imageBarriers.data());
+        bufferBarriers.clear();
+        imageBarriers.clear();
+    };
+    // Legacy Vulkan shares a stage pair across every barrier in one call.
+    // Keep unrelated transitions from widening a storage dependency.
+    const auto selectStages = [&](VkPipelineStageFlags src, VkPipelineStageFlags dst) {
+        if (src == srcStageMask && dst == dstStageMask) return;
+        flush();
+        srcStageMask = src;
+        dstStageMask = dst;
+    };
+    const auto selectSource = [&](const auto& barrier, bool swapchainAcquire = false) -> VkAccessFlags {
+        const auto dst = PipelineStagesToVulkan(barrier.After.Stages);
+        // The semaphore wait supplies GPU memory visibility. Chain the first transition
+        // at the wait stage without blocking earlier, unrelated work in this submission.
+        if (swapchainAcquire || (barrier.AfterQueueWait && !barrier.Before.Stages.HasFlag(PipelineStage::Host))) {
+            selectStages(dst, dst);
+            return 0;
+        }
+        // Host writes still need their source scope in addition to the wait.
+        selectStages(sourceStages(barrier.Before.Stages) | (barrier.AfterQueueWait ? dst : 0), dst);
+        return AccessToVulkan(barrier.Before.Access);
+    };
     for (const auto& v : barriers) {
         if (const auto* bb = std::get_if<BarrierBufferDescriptor>(&v)) {
             auto buf = CastVkObject(bb->Target);
+            const auto srcAccess = selectSource(*bb);
             auto& bufBarrier = bufferBarriers.emplace_back();
             bufBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
             bufBarrier.pNext = nullptr;
-            bufBarrier.srcAccessMask = BufferStateToAccessFlags(bb->Before);
-            bufBarrier.dstAccessMask = BufferStateToAccessFlags(bb->After);
+            bufBarrier.srcAccessMask = srcAccess;
+            bufBarrier.dstAccessMask = AccessToVulkan(bb->After.Access);
             bufBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bufBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bufBarrier.buffer = buf->Buffer;
             bufBarrier.offset = bb->Range.Offset;
             bufBarrier.size = bb->Range.Size == BufferRange::All() ? buf->ReqSize - bb->Range.Offset : bb->Range.Size;
-
-            auto srcStage = shaderStages(BufferStateToPipelineStageFlags(bb->Before), bb->BeforeStages);
-            auto dstStage = shaderStages(BufferStateToPipelineStageFlags(bb->After), bb->AfterStages);
-            srcStageMask |= bb->AfterQueueWait ? srcStage | dstStage : srcStage;
-            dstStageMask |= dstStage;
         } else if (const auto* tb = std::get_if<BarrierTextureDescriptor>(&v)) {
             auto tex = CastVkObject(tb->Target);
             const auto normalized = ResolveSubresourceRange(tex->GetDesc(), tb->Range);
             const bool separate = Device->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0;
-            const auto allAspects = GetTextureFormatAspects(tex->Format);
-            if (!separate && allAspects.HasFlag(TextureAspect::Stencil) && normalized.Aspects != allAspects) {
-                RADRAY_ERR_LOG("Independent depth/stencil transition requires separateDepthStencilLayouts");
-                return;
-            }
-            const auto add = [&](TextureAspects aspects, TextureStates before, TextureStates after) {
+            const bool swapchainAcquire = tex->IsSwapchainImage &&
+                                          (tb->Before.Layout == TextureLayout::Undefined || tb->Before.Layout == TextureLayout::Present);
+            const auto srcAccess = selectSource(*tb, swapchainAcquire);
+            const auto add = [&](TextureAspects aspects) {
                 VkImageMemoryBarrier imgBarrier{};
                 imgBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                imgBarrier.srcAccessMask = TextureStateToAccessFlags(before);
-                imgBarrier.dstAccessMask = TextureStateToAccessFlags(after);
+                imgBarrier.srcAccessMask = srcAccess;
+                imgBarrier.dstAccessMask = AccessToVulkan(tb->After.Access);
                 const auto aspect = static_cast<TextureAspect>(aspects.value());
-                imgBarrier.oldLayout = TextureStateToLayout(before, tex->Format, aspect, separate);
-                imgBarrier.newLayout = TextureStateToLayout(after, tex->Format, aspect, separate);
+                imgBarrier.oldLayout = tb->DiscardContent ? VK_IMAGE_LAYOUT_UNDEFINED : TextureLayoutToVulkan(tb->Before.Layout, tex->Format, aspect, separate);
+                imgBarrier.newLayout = TextureLayoutToVulkan(tb->After.Layout, tex->Format, aspect, separate);
                 imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 imgBarrier.image = tex->Image;
                 imgBarrier.subresourceRange = {aspects.value(), normalized.BaseMipLevel, normalized.MipLevelCount, normalized.BaseArrayLayer, normalized.ArrayLayerCount};
-                const auto dstStage = shaderStages(TextureStateToPipelineStageFlags(after, false), tb->AfterStages);
-                if (tex->IsSwapchainImage && (before == TextureState::Undefined || before == TextureState::Present)) {
-                    // Chain the acquire wait to the layout transition at the image's first use.
-                    imgBarrier.srcAccessMask = 0;
-                    Device->Ftb.vkCmdPipelineBarrier(CmdBuffer, dstStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &imgBarrier);
-                    return;
-                }
                 imageBarriers.push_back(imgBarrier);
-                if (tb->AfterQueueWait) srcStageMask |= dstStage;
-                srcStageMask |= shaderStages(TextureStateToPipelineStageFlags(before, true), tb->BeforeStages);
-                dstStageMask |= dstStage;
             };
             if (separate && IsDepthStencilFormat(tex->Format)) {
                 for (auto aspect : {TextureAspect::Depth, TextureAspect::Stencil}) {
-                    if (normalized.Aspects.HasFlag(aspect)) add(aspect, TextureStateForAspect(tb->Before, aspect), TextureStateForAspect(tb->After, aspect));
+                    if (normalized.Aspects.HasFlag(aspect)) add(aspect);
                 }
             } else
-                add(normalized.Aspects, tb->Before, tb->After);
-        } else if (const auto* uav = std::get_if<BarrierUavDescriptor>(&v); uav != nullptr) {
-            uavMemoryBarrier = true;
-            srcStageMask |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            dstStageMask |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                add(normalized.Aspects);
         }
     }
-    if (!bufferBarriers.empty() || !imageBarriers.empty() || uavMemoryBarrier) {
-        const VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-        Device->Ftb.vkCmdPipelineBarrier(
-            CmdBuffer,
-            srcStageMask,
-            dstStageMask,
-            0,
-            uavMemoryBarrier ? 1u : 0u, uavMemoryBarrier ? &memory : nullptr,
-            static_cast<uint32_t>(bufferBarriers.size()), bufferBarriers.empty() ? nullptr : bufferBarriers.data(),
-            static_cast<uint32_t>(imageBarriers.size()), imageBarriers.empty() ? nullptr : imageBarriers.data());
-    }
+    flush();
 }
 
 void CommandBufferVulkan::PushDebugGroup(std::string_view name) noexcept {
@@ -3486,7 +3620,7 @@ void CommandBufferVulkan::PushDebugGroup(std::string_view name) noexcept {
     if (Queue->ProfilerContext != nullptr) {
         ProfilerZones->Zones.emplace_back(
             static_cast<TracyVkCtx>(Queue->ProfilerContext), TracyLine, TracyFile, strlen(TracyFile), TracyFunction, strlen(TracyFunction),
-            name.data(), name.size(), CmdBuffer, true);
+            name.data(), name.size(), CmdBuffer, TimestampQueryWidth == 1);
     }
 #endif
     const auto& extensions = Device->Instance->Exts;
@@ -3509,12 +3643,52 @@ void CommandBufferVulkan::PopDebugGroup() noexcept {
 
 // == 编码器 / RenderPass / Framebuffer ==
 
-Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
+namespace {
+AttachmentSignature RasterSignature(const RenderPassBeginDescriptor& desc) noexcept {
     AttachmentSignature signature;
-    for (const auto& color : desc.Colors) signature.Colors.push_back(color.View->GetDesc().Format);
-    if (desc.DepthStencil) signature.DepthStencil = desc.DepthStencil->View->GetDesc().Format;
-    signature.Samples = (desc.Colors.empty() ? desc.DepthStencil->View : desc.Colors.front().View)->GetDesc().Target->GetDesc().SampleCount;
-    FramebufferKeyVulkan key{signature, {}, desc.Width, desc.Height, desc.Layers, {}, {}};
+    signature.Colors.reserve(desc.Colors.size());
+    for (const auto& color : desc.Colors) signature.Colors.push_back(CastVkObject(color.View)->Mdesc.Format);
+    if (desc.DepthStencil) {
+        const auto* view = CastVkObject(desc.DepthStencil->View);
+        signature.DepthStencil = view->Mdesc.Format;
+        signature.Samples = view->Image->SampleCount;
+    } else if (!desc.Colors.empty()) {
+        signature.Samples = CastVkObject(desc.Colors.front().View)->Image->SampleCount;
+    }
+    return signature;
+}
+}  // namespace
+
+Nullable<IntrusivePtr<RenderPassReservation>> VulkanExtensionVulkan::PrepareRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
+    if (_device.IsDeviceLost()) return nullptr;
+    return _device.RenderPassCache->Acquire(RenderPassExecutionKeyVulkan::Build(desc, RasterSignature(desc)), desc.Name);
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> VulkanExtensionVulkan::BeginRenderPass(
+    CommandBuffer* command, const RenderPassBeginDescriptor& desc, RenderPassReservation& reservation) noexcept {
+    auto* pass = dynamic_cast<NativeRenderPassVulkan*>(&reservation);
+    if (!pass || pass->Cache != _device.RenderPassCache.get()) return nullptr;
+    return CastVkObject(command)->BeginRenderPass(desc, nullptr, pass);
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
+    return BeginRenderPass(desc, nullptr);
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPass(
+    const RenderPassBeginDescriptor& desc, Nullable<const RenderPassInstanceVulkan*> instance,
+    Nullable<NativeRenderPassVulkan*> reserved) noexcept {
+    if (Device->IsDeviceLost()) return nullptr;
+    AttachmentSignature signature;
+    RenderPassExecutionKeyVulkan ordinary;
+    if (instance) {
+        reserved = &instance->Layout->GetPass();
+    } else {
+        signature = RasterSignature(desc);
+        ordinary = RenderPassExecutionKeyVulkan::Build(desc, signature);
+        if (reserved && reserved->Key != ordinary) return nullptr;
+    }
+    FramebufferKeyVulkan key{signature, {}, desc.Width, desc.Height, desc.Layers, {}, {}, {}};
     InlineVector<VkImageView, 8> views;
     InlineVector<uint64_t, 8> newViewPins;
     const bool imageless = Device->RenderPassCache->IsImageless();
@@ -3534,14 +3708,22 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPas
             key.Views.push_back(view->ViewId);
         }
     };
-    for (const auto& color : desc.Colors) addView(color.View);
-    if (desc.DepthStencil) addView(desc.DepthStencil->View);
-    for (const auto& color : desc.Colors)
-        if (color.ResolveTarget) addView(color.ResolveTarget.Get());
-    if (desc.DepthStencil && desc.DepthStencil->Resolve) addView(desc.DepthStencil->Resolve->Target);
-    auto [pass, framebuffer] = Device->RenderPassCache->AcquireScope(RenderPassExecutionKeyVulkan::Build(desc, signature), key, views, newViewPins, desc.Name);
-    if (!framebuffer) return nullptr;
     InlineVector<VkClearValue, 8> clears;
+    if (instance) {
+        key.Layout = instance.Get()->Layout->GetCompatibilityKey();
+        for (const auto& a : instance.Get()->Attachments) {
+            addView(a.View);
+            clears.push_back(a.Clear);
+        }
+    } else {
+        for (const auto& color : desc.Colors) addView(color.View);
+        if (desc.DepthStencil) addView(desc.DepthStencil->View);
+        for (const auto& color : desc.Colors)
+            if (color.ResolveTarget) addView(color.ResolveTarget.Get());
+        if (desc.DepthStencil && desc.DepthStencil->Resolve) addView(desc.DepthStencil->Resolve->Target);
+    }
+    auto [pass, framebuffer] = Device->RenderPassCache->AcquireScope(ordinary, reserved, key, views, newViewPins, desc.Name);
+    if (!framebuffer) return nullptr;
     for (size_t i = 0; i < desc.Colors.size(); ++i) {
         const auto& value = desc.Colors[i].Clear;
         VkClearValue clear{};
@@ -3563,6 +3745,12 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPas
     const auto area = desc.RenderArea.value_or(Rect{0, 0, desc.Width, desc.Height});
     auto encoder = make_unique<SimulateCommandEncoderVulkan>(Device, this);
     encoder->Framebuffer = framebuffer.Get();
+    if (instance) {
+        encoder->RenderLayout = instance.Get()->Layout;
+#ifdef RADRAY_ENABLE_PROFILER
+        TimestampQueryWidth = encoder->RenderLayout->GetDesc().Subpasses.front().GetTimestampQueryWidth();
+#endif
+    }
     const auto nativePass = pass->Native;
     const auto nativeFramebuffer = framebuffer->Native;
     AttachmentViewPins.insert(AttachmentViewPins.end(), newViewPins.begin(), newViewPins.end());
@@ -3586,14 +3774,20 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferVulkan::BeginRenderPas
 }
 
 void CommandBufferVulkan::EndRenderPass(unique_ptr<GraphicsCommandEncoder> encoder) noexcept {
+    // A failed callback still has to close the native render pass at its last subpass.
+    auto& native = *static_cast<SimulateCommandEncoderVulkan*>(encoder.get());
+    while (native.RenderLayout && native.SubpassIndex + 1 < native.RenderLayout->GetDesc().Subpasses.size()) native.NextSubpass();
     const VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
     Device->Ftb.vkCmdEndRenderPass2(CmdBuffer, &end);
+#ifdef RADRAY_ENABLE_PROFILER
+    TimestampQueryWidth = 1;
+#endif
     encoder.reset();
 }
 
 Nullable<unique_ptr<ComputeCommandEncoder>> CommandBufferVulkan::BeginComputePass() noexcept {
-    auto encoder = make_unique<SimulateComputeEncoderVulkan>(Device, this);
-    return encoder;
+    if (Device->IsDeviceLost()) return nullptr;
+    return make_unique<SimulateComputeEncoderVulkan>(Device, this);
 }
 
 void CommandBufferVulkan::EndComputePass(unique_ptr<ComputeCommandEncoder> encoder) noexcept {
@@ -3863,6 +4057,7 @@ void SimulateCommandEncoderVulkan::BindVertexBuffers(std::span<const VertexBuffe
         lowest = std::min(lowest, binding.Binding);
         highest = std::max(highest, binding.Binding);
     }
+    if (highest >= Device->Properties.limits.maxVertexInputBindings) return;
     const uint32_t bindingCount = highest - lowest + 1;
     constexpr uint32_t kInlineBindings = 16;
     std::array<VkBuffer, kInlineBindings> inlineBuffers{};
@@ -3906,7 +4101,28 @@ void SimulateCommandEncoderVulkan::BindGraphicsPipelineState(GraphicsPipelineSta
     BoundLayout = p->Layout;
 }
 
-static bool BindShaderParameterSetVulkan(
+bool SimulateCommandEncoderVulkan::NextSubpass() noexcept {
+    if (!RenderLayout || SubpassIndex + 1 >= RenderLayout->GetDesc().Subpasses.size()) return false;
+    const VkSubpassBeginInfo begin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
+    const VkSubpassEndInfo end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
+    Device->Ftb.vkCmdNextSubpass2(CmdBuffer->CmdBuffer, &begin, &end);
+    ++SubpassIndex;
+#ifdef RADRAY_ENABLE_PROFILER
+    CmdBuffer->TimestampQueryWidth = RenderLayout->GetDesc().Subpasses[SubpassIndex].GetTimestampQueryWidth();
+#endif
+    BoundPso = nullptr;
+    BoundLayout = nullptr;
+    SetStencilReference(0);
+    return true;
+}
+
+bool SimulateCommandEncoderVulkan::SubpassBarrier(const SubpassDependencyVulkan& barrier) noexcept {
+    const VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, barrier.SrcAccess, barrier.DstAccess};
+    Device->Ftb.vkCmdPipelineBarrier(CmdBuffer->CmdBuffer, barrier.SrcStages, barrier.DstStages, barrier.Flags, 1, &memory, 0, nullptr, 0, nullptr);
+    return true;
+}
+
+static void BindShaderParameterSetVulkan(
     DeviceVulkan* device,
     CommandBufferVulkan* commandBuffer,
     PipelineLayoutVulkan* destinationLayout,
@@ -3915,14 +4131,15 @@ static bool BindShaderParameterSetVulkan(
     ShaderParameterSet* parameterSet,
     std::span<const ShaderParameterDynamicOffset> dynamicOffsets) noexcept {
     auto* set = static_cast<ShaderParameterSetVulkan*>(parameterSet);
-    if (!set->FlushWrites()) return false;
+    set->FlushWrites();
     const auto slot = std::find_if(destinationLayout->Groups.begin(), destinationLayout->Groups.end(), [&](const auto& g) { return g.GroupSlot == groupIndex; });
+    if (slot == destinationLayout->Groups.end()) return;
     const auto* group = CastVkObject(slot->Layout);
     const auto& destinationEntries = group->Entries;
     const auto& dynamicEntryOrder = group->DynamicOrder;
 
     constexpr size_t kInlinePackedOffsets = 16;
-    std::array<uint32_t, kInlinePackedOffsets> inlinePacked{};
+    array<uint32_t, kInlinePackedOffsets> inlinePacked{};
     vector<uint32_t> heapPacked;
     uint32_t* packedDynamicOffsets = inlinePacked.data();
     if (dynamicEntryOrder.size() > kInlinePackedOffsets) {
@@ -3932,6 +4149,7 @@ static bool BindShaderParameterSetVulkan(
     // 原生 offsets 必须按 layout 的 dynamic descriptor 顺序排列；调用方保证每项恰好提供一次。
     for (const auto& dynamicOffset : dynamicOffsets) {
         const auto offsetSlot = std::find_if(dynamicEntryOrder.begin(), dynamicEntryOrder.end(), [&](uint32_t index) { return destinationEntries[index].BindingId == dynamicOffset.BindingId; });
+        if (offsetSlot == dynamicEntryOrder.end()) return;
         packedDynamicOffsets[static_cast<size_t>(offsetSlot - dynamicEntryOrder.begin())] = dynamicOffset.Offset;
     }
     device->Ftb.vkCmdBindDescriptorSets(
@@ -3943,7 +4161,6 @@ static bool BindShaderParameterSetVulkan(
         &set->Allocation.Set,
         static_cast<uint32_t>(dynamicEntryOrder.size()),
         dynamicEntryOrder.empty() ? nullptr : packedDynamicOffsets);
-    return true;
 }
 
 void SimulateCommandEncoderVulkan::BindShaderParameterSet(
@@ -3963,6 +4180,7 @@ void SimulateCommandEncoderVulkan::BindShaderParameterSet(
 static bool SetPushConstantsVulkan(DeviceVulkan* device, CommandBufferVulkan* commandBuffer,
                                    PipelineLayoutVulkan* boundLayout, uint32_t pushId, uint32_t byteOffset, std::span<const byte> data) noexcept {
     const auto push = std::find_if(boundLayout->Pushes.begin(), boundLayout->Pushes.end(), [&](const auto& p) { return p.PushId == pushId; });
+    if (push == boundLayout->Pushes.end()) return false;
     device->Ftb.vkCmdPushConstants(commandBuffer->CmdBuffer, boundLayout->GetNative(), MapType(push->Stages),
                                     push->Vulkan->Offset + byteOffset, static_cast<uint32_t>(data.size()), data.data());
     return true;
@@ -4338,13 +4556,7 @@ uint32_t QueryPoolVulkan::GetCount() const noexcept {
 }
 
 TimestampQueryCalibration QueryPoolVulkan::GetTimestampCalibration(CommandQueue*) const noexcept {
-    const double periodNs = static_cast<double>(Device->Properties.limits.timestampPeriod);
-    if (periodNs <= 0.0) {
-        return {};
-    }
-    return TimestampQueryCalibration{
-        .FrequencyHz = static_cast<uint64_t>(1'000'000'000.0 / periodNs),
-        .TickPeriodNs = periodNs};
+    return TimestampCalibrationFromPeriod(Device->Properties.limits.timestampPeriod);
 }
 
 // == Buffer / Image 与其 view ==
@@ -4393,7 +4605,7 @@ Nullable<void*> BufferVulkan::GetMappedData() noexcept {
 }
 
 bool BufferVulkan::FlushMappedRange(BufferRange range) noexcept {
-    if (!Buffer || !Usage.HasFlag(BufferUse::MapWrite) || !BufferRangeFits(ReqSizeLogical, range) || Device->IsDeviceLost()) return false;
+    if (Device->IsDeviceLost()) return false;
     const uint64_t offset = range.Offset;
     const uint64_t size = range.Size == BufferRange::All()
                               ? ReqSizeLogical - offset
@@ -4409,7 +4621,7 @@ bool BufferVulkan::FlushMappedRange(BufferRange range) noexcept {
 }
 
 bool BufferVulkan::InvalidateMappedRange(BufferRange range) noexcept {
-    if (!Buffer || Memory != MemoryType::HostReadBack || !BufferRangeFits(ReqSizeLogical, range) || Device->IsDeviceLost()) return false;
+    if (Device->IsDeviceLost()) return false;
     const uint64_t offset = range.Offset;
     const uint64_t size = range.Size == BufferRange::All()
                               ? ReqSizeLogical - offset
@@ -4707,10 +4919,6 @@ void SamplerVulkan::DestroyImpl() noexcept {
     }
 }
 
-GpuObjectTags VMA::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
-
 bool VulkanRenderPassCache::IsImageless() const noexcept {
     return _mode == FramebufferModeVulkan::Imageless;
 }
@@ -4819,25 +5027,9 @@ const GpuDeviceCapabilities& DeviceVulkan::GetCapabilities() const noexcept {
     return Capabilities;
 }
 
-GpuObjectTags LegacyFenceVulkan::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
-
-GpuObjectTags LegacySemaphoreVulkan::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
-
-GpuObjectTags TimelineSemaphoreVulkan::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
-
-GpuObjectTags SurfaceVulkan::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
-
-GpuObjectTags BufferViewVulkan::GetTag() const noexcept {
-    return GpuObjectTag::UNKNOWN;
-}
+uint64_t BufferVulkan::GetBindingIdentity() const noexcept { return 0; }
+uint64_t ImageViewVulkan::GetBindingIdentity() const noexcept { return 0; }
+uint64_t SamplerVulkan::GetBindingIdentity() const noexcept { return 0; }
 
 TextureViewDescriptor ImageViewVulkan::GetDesc() const noexcept {
     return Mdesc;

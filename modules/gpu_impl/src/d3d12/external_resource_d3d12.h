@@ -9,6 +9,8 @@ class DeviceD3D12;
 class ExternalResourceD3D12 final : public ExternalResourceExtension {
 public:
     explicit ExternalResourceD3D12(DeviceD3D12* device) noexcept;
+    bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override;
+    bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override;
     ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override;
     ExternalSupport QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external) const noexcept override;
     ExternalSupport QueryTextureSupport(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) const noexcept override;

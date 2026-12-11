@@ -42,7 +42,7 @@ public:
     unique_ptr<gpu::Buffer> Readback;
     Nullable<const uint64_t*> MappedTicks{nullptr};
     ~SlotState() noexcept { ClearPending(); }
-    gpu::BufferState ReadbackState{gpu::BufferState::Undefined};
+    gpu::BufferSyncState ReadbackState{gpu::BufferSyncState::Undefined()};
     RDGGpuTimingSnapshot Timing;
     bool TimingReady{};
     bool AbandonIfLost(FrameSlot& slot) noexcept;
@@ -70,13 +70,15 @@ void RenderGraphFramePipeline::SlotState::PrepareTiming(FrameSlot& slot) {
     auto& device = slot.GetDevice();
     if (PendingProfiling == RDGGpuProfilingMode::Off || !device.GetCapabilities().Features.TimestampQueries ||
         !slot.GetQueue().GetTimestampValidBits()) return;
+    uint32_t count = 2;
     if (PendingProfiling == RDGGpuProfilingMode::FrameAndPasses) {
+        const auto required = CompiledGraph->GetTimestampQueryCount();
+        if (required > std::numeric_limits<uint32_t>::max()) return;
+        count = static_cast<uint32_t>(required);
         auto names = CompiledGraph->GetRecordedPassNames();
-        if (names.size() > (std::numeric_limits<uint32_t>::max() - 2u) / 2u) return;
         Timing.Passes.reserve(names.size());
         for (auto& name : names) Timing.Passes.push_back({std::move(name), 0});
     }
-    const auto count = 2u + 2u * static_cast<uint32_t>(Timing.Passes.size());
     if (!Queries || Queries->GetCount() < count) {
         auto queries = device.CreateQueryPool({gpu::QueryType::Timestamp, count, "RDG GPU timings"});
         auto buffer = device.CreateBuffer({.Size = uint64_t{count} * sizeof(uint64_t), .Memory = gpu::MemoryType::HostReadBack,
@@ -90,7 +92,7 @@ void RenderGraphFramePipeline::SlotState::PrepareTiming(FrameSlot& slot) {
         MappedTicks = ticks;
         Queries = queries.Release();
         Readback = buffer.Release();
-        ReadbackState = gpu::BufferState::Undefined;
+        ReadbackState = gpu::BufferSyncState::Undefined();
     }
     QueryCount = count;
 }
@@ -232,10 +234,13 @@ void RenderGraphFramePipeline::Record(FrameSlot& slot) noexcept {
     if (!recorded && !slot.GetDevice().IsDeviceLost()) RADRAY_ABORT("RenderGraphFramePipeline: RDG Record failed");
     if (recorded && state.QueryCount && !slot.GetDevice().IsDeviceLost()) {
         state.Command->WriteTimestamp({state.Queries.get(), gpu::QueryPipelineStage::Bottom, 1});
-        const gpu::ResourceBarrierDescriptor before = gpu::BarrierBufferDescriptor{state.Readback.get(), state.ReadbackState, gpu::BufferState::CopyDestination};
+        const gpu::ResourceBarrierDescriptor before = gpu::MakeBufferBarrier(state.Readback.get(), state.ReadbackState, gpu::BufferSyncState::CopyDest());
         state.Command->ResourceBarrier(std::span{&before, 1});
-        state.Command->ResolveQueryData({state.Queries.get(), 0, state.QueryCount, state.Readback.get(), 0});
-        const gpu::ResourceBarrierDescriptor after = gpu::BarrierBufferDescriptor{state.Readback.get(), gpu::BufferState::CopyDestination, gpu::BufferState::HostRead};
+        if (state.QueryCount == 2)
+            state.Command->ResolveQueryData({state.Queries.get(), 0, 2, state.Readback.get(), 0});
+        else if (!state.CompiledGraph->ResolveTimestamps(*state.Command, *state.Queries, *state.Readback))
+            RADRAY_ABORT("RenderGraphFramePipeline: timestamp storage is too small");
+        const gpu::ResourceBarrierDescriptor after = gpu::MakeBufferBarrier(state.Readback.get(), gpu::BufferSyncState::CopyDest(), gpu::BufferSyncState::HostRead());
         state.Command->ResourceBarrier(std::span{&after, 1});
     }
     state.Command->End();
@@ -243,7 +248,7 @@ void RenderGraphFramePipeline::Record(FrameSlot& slot) noexcept {
 }
 
 bool RenderGraphFramePipeline::SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept {
-    return slot.GetQueue().Submit(plan.Build());
+    return plan.Submit(slot.GetQueue());
 }
 
 bool RenderGraphFramePipeline::Submit(FrameSlot& slot) noexcept {
@@ -253,7 +258,7 @@ bool RenderGraphFramePipeline::Submit(FrameSlot& slot) noexcept {
     auto plan = state.CompiledGraph->CreateSubmitPlan(commands);
     const bool submitted = SubmitFrame(slot, plan);
     if (submitted) {
-        if (state.QueryCount) state.ReadbackState = gpu::BufferState::HostRead;
+        if (state.QueryCount) state.ReadbackState = gpu::BufferSyncState::HostRead();
         state.InFlight = slot.GetFrameId();
         state.CompiledGraph->CommitSubmittedStates();
         state.Timing.UserSequence = state.PendingUserSequence;

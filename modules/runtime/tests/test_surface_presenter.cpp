@@ -2,12 +2,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <string>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/types.h>
+#include <radray/logger.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <utility>
 #include <radray/runtime/surface_presenter.h>
 #include <radray/gpu_impl/rhi_validation.h>
@@ -57,8 +61,8 @@ public:
         if (Setup) Setup(graph, slot);
     }
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
-        const auto submit = plan.Build();
-        Signals.assign(submit.VulkanSignalSemaphores.begin(), submit.VulkanSignalSemaphores.end());
+        const auto submit = plan.BuildVulkan();
+        Signals.assign(submit.SignalSemaphores.begin(), submit.SignalSemaphores.end());
         return RenderGraphFramePipeline::SubmitFrame(slot, plan);
     }
     vector<gpu::VulkanBinarySemaphore*> Signals;
@@ -78,6 +82,7 @@ struct TestSurface {
     uint32_t Sleeps{};
     gpu::LatencySleepMode SleepMode{};
     uint64_t PacingTimeoutNs{}, AcquireTimeoutNs{};
+    std::chrono::nanoseconds PacingDelay{};
     bool ReleaseSupported{true}, NeedsProof{}, FailAcquireOnce{}, UsedOldChain{};
     vector<VkSemaphore> Acquires;
 };
@@ -136,6 +141,8 @@ public:
             auto& trace = *reinterpret_cast<TestSurface*>(device);
             trace.PacingTimeoutNs = timeout;
             ++trace.PacingWaits;
+            if (trace.PacingDelay > std::chrono::nanoseconds::zero())
+                std::this_thread::sleep_until(std::chrono::steady_clock::now() + trace.PacingDelay);
             return trace.WaitStatus;
         };
         api.vkCreateFence = +[](VkDevice device, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* fence) {
@@ -231,17 +238,19 @@ gpu::SwapChainResultCode TestLatency::Sleep(gpu::SwapChain*, std::optional<uint6
 void TestLatency::SetMarker(gpu::SwapChain*, uint64_t, gpu::LatencyMarker) noexcept {}
 size_t TestLatency::GetTimings(gpu::SwapChain*, std::span<gpu::LatencyTimingSample>) noexcept { return 0; }
 
-class SurfaceDevice final : public test::FakeDevice {
+class SurfaceDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
 public:
     explicit SurfaceDevice(TestSurface& surface) : _extension(surface), _latency(surface) {}
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<TestFence>(); }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
         if (_extension.Probe.Reflex && name == gpu::LowLatencyExtension::ExtensionName()) return &_latency;
-        if (!IsDeviceLost() && name == gpu::SwapChainExtension::ExtensionName()) return &_extension;
+        if (IsDeviceLost()) return nullptr;
+        if (name == gpu::VulkanExtension::ExtensionName()) return this;
+        if (name == gpu::SwapChainExtension::ExtensionName()) return &_extension;
         return nullptr;
     }
-    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override {
+    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override {
         if (++SemaphoreCreates == FailSemaphore) return nullptr;
         return make_unique<vk::VulkanBinarySemaphoreVulkan>(make_unique<vk::LegacySemaphoreVulkan>(&_extension.Native, reinterpret_cast<VkSemaphore>(static_cast<uintptr_t>(SemaphoreCreates))));
     }
@@ -253,6 +262,15 @@ public:
         };
         return make_unique<Command>();
     }
+    bool Submit(gpu::CommandQueue* queue, const gpu::CommandQueueSubmitDescriptor& desc, const gpu::VulkanSubmitDescriptor& vulkan) noexcept override {
+        if (desc.CmdBuffers.empty() && !vulkan.WaitSemaphores.empty()) {
+            ValidConsumeWaits &= vulkan.WaitSemaphores.size() == 1 && vulkan.WaitSemaphores.front().DstStages == gpu::PipelineStage::AllCommands;
+            Consumed.push_back(vulkan.WaitSemaphores.front().Target);
+        }
+        return queue == &Queue && queue->Submit(desc);
+    }
+    bool ValidConsumeWaits{true};
+    vector<gpu::VulkanBinarySemaphore*> Consumed;
     uint32_t SemaphoreCreates{}, FailSemaphore{};
 
 private:
@@ -264,12 +282,7 @@ class SurfacePresenterTest : public testing::Test {
 protected:
     void SetUp() override {
         _device->EnableTextures = true;
-        _device->Queue.InspectSubmit = [this](const gpu::CommandQueueSubmitDescriptor& desc) {
-            if (desc.CmdBuffers.empty() && !desc.VulkanWaitSemaphores.empty()) {
-                EXPECT_EQ(desc.VulkanWaitSemaphores.size(), 1u);
-                EXPECT_EQ(desc.VulkanWaitSemaphores[0].DstStages, gpu::PipelineStage::AllCommands);
-                _consumed.push_back(desc.VulkanWaitSemaphores[0].Target);
-            }
+        _device->Queue.InspectSubmit = [](const gpu::CommandQueueSubmitDescriptor& desc) {
             for (const auto& signal : desc.SignalFences) signal.Target->Signal(signal.Value);
         };
         auto pipeline = make_unique<SurfacePipeline>(_context, 3);
@@ -280,6 +293,7 @@ protected:
         _scheduler = FrameScheduler::Create(_context, std::move(pipeline), 3).Release();
         ASSERT_TRUE(_scheduler);
     }
+    void TearDown() override { EXPECT_TRUE(_device->ValidConsumeWaits); }
     unique_ptr<SurfacePresenter> Attach(gpu::NativeSurfaceType type = gpu::NativeSurfaceType::Win32) {
         const gpu::NativeSurfaceHandle surface{type, type == gpu::NativeSurfaceType::Wayland ? &_first : nullptr, &_first};
         return SurfacePresenter::Create(_context, *_scheduler, surface).Unwrap();
@@ -288,7 +302,6 @@ protected:
     shared_ptr<SurfaceDevice> _device{make_shared<SurfaceDevice>(_first)};
     DeviceContext _context{_device, &_device->Queue};
     SurfacePipeline* _pipe{};
-    vector<gpu::VulkanBinarySemaphore*> _consumed;
     unique_ptr<FrameScheduler> _scheduler;
     SurfaceFrame _frame;
     SurfaceFrameRequest _request{.Width = 160, .Height = 120};
@@ -368,7 +381,7 @@ TEST_F(SurfacePresenterTest, StandaloneGraphCommitAuthorizesPresent) {
         ASSERT_TRUE(compiled->Record(*command));
         command->End();
         auto plan = compiled->CreateSubmitPlan({&command, 1});
-        ASSERT_TRUE(slot.GetQueue().Submit(plan.Build()));
+        ASSERT_TRUE(plan.Submit(slot.GetQueue()));
         compiled->CommitSubmittedStates();
     }
     ASSERT_EQ(pending.size(), 1u);
@@ -382,7 +395,7 @@ TEST_F(SurfacePresenterTest, StandaloneGraphCommitAuthorizesPresent) {
     EXPECT_EQ(_scheduler->GetNextFrameId(), slot.GetFrameId() + 1);
     EXPECT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
     EXPECT_EQ(second->Present(std::move(otherFrame)), SurfacePresentStatus::Presented);
-    EXPECT_TRUE(_consumed.empty());
+    EXPECT_TRUE(_device->Consumed.empty());
     _scheduler->WaitIdle();
     EXPECT_TRUE(waited);
     for (auto signal : pending) static_cast<TestFence*>(signal.Target)->OnWait = {};
@@ -460,9 +473,9 @@ TEST_F(SurfacePresenterTest, DroppingATokenConsumesItsAcquireAndReleasesOrRetire
         auto image = presenter->AcquireFrame(_request);
         ASSERT_EQ(image.Status, SurfaceAcquireStatus::Acquired);
     }
-    ASSERT_EQ(_consumed.size(), _first.Acquires.size());
-    for (size_t i = 0; i < _consumed.size(); ++i)
-        EXPECT_EQ(static_cast<vk::VulkanBinarySemaphoreVulkan*>(_consumed[i])->Native->Semaphore, _first.Acquires[i]);
+    ASSERT_EQ(_device->Consumed.size(), _first.Acquires.size());
+    for (size_t i = 0; i < _device->Consumed.size(); ++i)
+        EXPECT_EQ(static_cast<vk::VulkanBinarySemaphoreVulkan*>(_device->Consumed[i])->Native->Semaphore, _first.Acquires[i]);
     EXPECT_EQ(_first.Releases, 2u);
     auto image = presenter->AcquireFrame(_request);
     EXPECT_TRUE(image.Frame.HasImage());
@@ -480,7 +493,7 @@ TEST_F(SurfacePresenterTest, AbortingSubmittedImageConsumesRenderingSignal) {
     ASSERT_TRUE(_frame.HasImage());
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
     presenter->AbortFrame(std::move(_frame));
-    EXPECT_EQ(_consumed, _pipe->Signals);
+    EXPECT_EQ(_device->Consumed, _pipe->Signals);
     EXPECT_EQ(_first.Presents, 0u);
 }
 
@@ -515,7 +528,7 @@ TEST_F(SurfacePresenterTest, OutOfDateRebuildsAndReacquiresInOneCall) {
     EXPECT_EQ(image.Status, SurfaceAcquireStatus::Acquired);
     EXPECT_EQ(_first.Creates, 2u);
     EXPECT_TRUE(_first.UsedOldChain);
-    EXPECT_TRUE(_consumed.empty());
+    EXPECT_TRUE(_device->Consumed.empty());
 }
 
 TEST_F(SurfacePresenterTest, SurfaceLossRecreatesSurfaceWithoutPassingOldChain) {
@@ -545,15 +558,23 @@ TEST_F(SurfacePresenterTest, NonVsyncSkipsPresentIdsAndWaits) {
 
 TEST_F(SurfacePresenterTest, NativeAcquisitionUsesTheBudgetRemainingAfterPacing) {
     auto presenter = Attach();
-    _request.WaitTimeoutMs = std::numeric_limits<uint64_t>::max();
+    // An immediate fake wait can finish within one steady_clock tick.
+    _first.PacingDelay = std::chrono::milliseconds{1};
     _request.MaxFrameLatency = 1;
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
-    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_GT(_first.PacingTimeoutNs, 0u);
-    EXPECT_LT(_first.AcquireTimeoutNs, _first.PacingTimeoutNs);
+    for (const auto budget : {uint64_t{2000}, std::numeric_limits<uint64_t>::max()}) {
+        ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+        _request.WaitTimeoutMs = budget;
+        const auto waits = _first.PacingWaits;
+        _frame = presenter->AcquireFrame(_request).Frame;
+        ASSERT_TRUE(_frame.HasImage());
+        ASSERT_EQ(_first.PacingWaits, waits + 1);
+        EXPECT_GT(_first.AcquireTimeoutNs, 0u);
+        ASSERT_LT(_first.AcquireTimeoutNs, _first.PacingTimeoutNs);
+        EXPECT_GE(_first.PacingTimeoutNs - _first.AcquireTimeoutNs, static_cast<uint64_t>(_first.PacingDelay.count()));
+    }
 }
 
 class VulkanPresentIdTest : public testing::TestWithParam<bool> {};
@@ -561,14 +582,22 @@ class VulkanPresentIdTest : public testing::TestWithParam<bool> {};
 TEST_P(VulkanPresentIdTest, NonzeroIdsIncreaseAcrossQueuedPresentsAndRemainRetryableOnFailure) {
     using Code = gpu::SwapChainResultCode;
     TestSurface surface;
+    uint32_t errors{};
     shared_ptr<gpu::Device> device = make_shared<SurfaceDevice>(surface);
-    if (GetParam()) device = gpu::detail::CreateValidationDevice(device, {}).Unwrap();
+    if (GetParam()) {
+        device = gpu::detail::CreateValidationDevice(device, {.IsEnabled = true,
+                                                              .LogCallback = [](LogLevel, std::string_view, void* count) { ++*static_cast<uint32_t*>(count); },
+                                                              .LogUserData = &errors})
+                     .Unwrap();
+    }
     auto ext = device->GetExtension<gpu::SwapChainExtension>();
     ASSERT_TRUE(ext);
     auto chain = ext->CreateSwapChain({.PresentQueue = device->GetCommandQueue(gpu::QueueType::Direct, 0).Get(),
                                        .Surface = {gpu::NativeSurfaceType::Win32, nullptr, &surface}, .Width = 160, .Height = 120}).Value.Release();
     ASSERT_TRUE(chain);
-    auto semaphore = device->CreateVulkanBinarySemaphore().Release();
+    auto vulkan = device->GetExtension<gpu::VulkanExtension>();
+    ASSERT_TRUE(vulkan);
+    auto semaphore = vulkan->CreateBinarySemaphore().Release();
     ASSERT_TRUE(semaphore);
     const auto acquire = [&] { return chain->Acquire({0, semaphore.get()}).Status; };
     const auto present = [&](uint64_t id) { return chain->Present({.Vulkan = gpu::VulkanPresentOptions{.PresentId = id}}).Status; };
@@ -577,21 +606,30 @@ TEST_P(VulkanPresentIdTest, NonzeroIdsIncreaseAcrossQueuedPresentsAndRemainRetry
     ASSERT_EQ(acquire(), Code::Ok);
     ASSERT_EQ(present(0), Code::Ok);
     ASSERT_EQ(acquire(), Code::Ok);
-    EXPECT_EQ(present(7), Code::InvalidArgument);
-    EXPECT_EQ(present(6), Code::InvalidArgument);
+    if (GetParam()) {
+        EXPECT_EQ(present(7), Code::InvalidArgument);
+        EXPECT_EQ(present(6), Code::InvalidArgument);
+        EXPECT_EQ(errors, 2u);
+    }
     EXPECT_EQ(surface.Presents, 2u);
     surface.PresentStatus = VK_ERROR_OUT_OF_HOST_MEMORY;
     EXPECT_EQ(present(8), Code::Error);
     surface.PresentStatus = VK_SUBOPTIMAL_KHR;
     EXPECT_EQ(present(8), Code::Suboptimal);
     ASSERT_EQ(acquire(), Code::Ok);
-    EXPECT_EQ(present(8), Code::InvalidArgument);
+    if (GetParam()) {
+        EXPECT_EQ(present(8), Code::InvalidArgument);
+    }
     surface.PresentStatus = VK_ERROR_OUT_OF_DATE_KHR;
     ASSERT_EQ(present(9), Code::OutOfDate);
     ASSERT_EQ(acquire(), Code::Ok);
-    EXPECT_EQ(present(9), Code::InvalidArgument);
+    if (GetParam()) {
+        EXPECT_EQ(present(9), Code::InvalidArgument);
+    }
     surface.PresentStatus = VK_SUCCESS;
     EXPECT_EQ(present(10), Code::Ok);
+    EXPECT_EQ(surface.Presents, 6u);
+    EXPECT_EQ(errors, GetParam() ? 4u : 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(Interfaces, VulkanPresentIdTest, testing::Bool(),
@@ -711,6 +749,28 @@ TEST_F(SurfacePresenterTest, SharedPacerSurvivesReplacementAndShutdown) {
     presenter->Shutdown();
     closing.join();
     EXPECT_EQ(pacer.Wait({}), SurfacePacingStatus::Skipped);
+}
+
+TEST_F(SurfacePresenterTest, ReflexRejectsDuplicateIdsAndReleasesTheUnpresentedImage) {
+    _first.Reflex = true;
+    _request.LatencyPacing = SurfaceLatencyPacing::Reflex;
+    _request.LatencyFrameId = 51;
+    auto presenter = Attach();
+    const auto run = [&] {
+        _frame = presenter->AcquireFrame(_request).Frame;
+        EXPECT_TRUE(_frame.HasImage());
+        EXPECT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        return presenter->Present(std::move(_frame));
+    };
+    ASSERT_EQ(run(), SurfacePresentStatus::Presented);
+    const auto presents = _first.Presents;
+    const auto releases = _first.Releases;
+    EXPECT_EQ(run(), SurfacePresentStatus::Skipped);
+    EXPECT_EQ(_first.Presents, presents);
+    EXPECT_EQ(_first.Releases, releases + 1);
+    ++_request.LatencyFrameId;
+    EXPECT_EQ(run(), SurfacePresentStatus::Presented);
+    EXPECT_EQ(_first.LastPresentId, _request.LatencyFrameId);
 }
 
 TEST_F(SurfacePresenterTest, ReflexUsesFrameIdAndUpdatesModeWithoutReplacingChain) {
@@ -844,15 +904,11 @@ public:
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         auto& value = _values[slot.GetIndex()];
         plan.AddSignalFence(_fences[slot.GetIndex()].get(), value + 1);
-        auto desc = plan.Build();
-        vector<gpu::CommandBuffer*> commands;
         if (BeforeGraph) {
-            commands.push_back(BeforeGraph.Get());
-            commands.insert(commands.end(), desc.CmdBuffers.begin(), desc.CmdBuffers.end());
-            desc.CmdBuffers = commands;
+            plan.PrependCommandBuffer(*BeforeGraph);
             BeforeGraph = nullptr;
         }
-        if (!slot.GetQueue().Submit(desc)) return false;
+        if (!plan.Submit()) return false;
         ++value;
         return true;
     }
@@ -890,7 +946,7 @@ TEST_P(SurfacePresenterGpuTest, StandaloneDrawRetiresCachedViewsBeforePresenterS
         ASSERT_TRUE(compiled->Record(*command));
         command->End();
         auto plan = compiled->CreateSubmitPlan({&command, 1});
-        ASSERT_TRUE(slot.GetQueue().Submit(plan.Build()));
+        ASSERT_TRUE(plan.Submit(slot.GetQueue()));
         compiled->CommitSubmittedStates();
     }
     presenter->Present(std::move(frame));
@@ -1210,10 +1266,10 @@ TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames)
     auto command = scheduler->BeginFrame().AcquireCommandBuffer();
     ASSERT_TRUE(command);
     command->Begin();
-    gpu::test::Barrier(*command.Get(), {gpu::BarrierBufferDescriptor{upload.get(), gpu::BufferState::HostWrite, gpu::BufferState::CopySource},
-                                       gpu::BarrierBufferDescriptor{readback.get(), gpu::BufferState::Undefined, gpu::BufferState::CopyDestination}});
+    gpu::test::Barrier(*command.Get(), {gpu::MakeBufferBarrier(upload.get(), gpu::BufferSyncState::HostWrite(), gpu::BufferSyncState::CopySource()),
+                                        gpu::MakeBufferBarrier(readback.get(), gpu::BufferSyncState::Undefined(), gpu::BufferSyncState::CopyDest())});
     command->CopyBufferToBuffer(readback.get(), 0, upload.get(), 0, payload.size());
-    gpu::test::Barrier(*command.Get(), {gpu::BarrierBufferDescriptor{readback.get(), gpu::BufferState::CopyDestination, gpu::BufferState::HostRead}});
+    gpu::test::Barrier(*command.Get(), {gpu::MakeBufferBarrier(readback.get(), gpu::BufferSyncState::CopyDest(), gpu::BufferSyncState::HostRead())});
     command->End();
     pipe.BeforeGraph = command;
     request.ForceRecreate = true;

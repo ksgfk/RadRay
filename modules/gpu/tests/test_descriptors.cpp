@@ -1,5 +1,6 @@
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
+#include <radray/gpu/validation.h>
 
 #include <cstdint>
 
@@ -20,6 +21,46 @@ TEST(GpuContract, DescriptorsResolveRanges) {
     auto invalid = *range;
     invalid.BaseMipLevel = 4;
     EXPECT_FALSE(NormalizeSubresourceRange(texture, invalid));
+}
+
+TEST(GpuContract, BufferSyncMergesReadScopesAndRejectsConflictingRoles) {
+    using S = BufferSyncState;
+    using P = PipelineStage;
+    using A = AccessFlag;
+    constexpr auto reads = MergeReadOnlyBufferSync(S::Index(), S::ShaderRead(P::VertexShader));
+    constexpr auto usage = BufferUse::Resource | BufferUse::Index | BufferUse::UnorderedAccess;
+    EXPECT_EQ(reads.Stages, P::VertexInput | P::VertexShader);
+    EXPECT_EQ(reads.Access, A::IndexRead | A::ShaderRead);
+    EXPECT_TRUE(ValidBarrierScope(reads.Stages, reads.Access));
+    EXPECT_TRUE(BufferAccessMatchesUsage(reads.Access, usage));
+    EXPECT_FALSE(BufferAccessMatchesUsage(reads.Access, BufferUse::Resource));
+    EXPECT_FALSE(BufferAccessMatchesUsage(reads.Access | A::ShaderWrite, usage));
+    EXPECT_FALSE(BufferAccessMatchesUsage(reads.Access | A::StorageRead, usage));
+    EXPECT_TRUE(BufferAccessMatchesUsage(S::StorageReadWrite().Access, usage));
+    EXPECT_FALSE(ValidBarrierScope(P::Copy, A::ShaderWrite));
+    EXPECT_FALSE(ValidBarrierScope(P::AllCommands, A::ShaderWrite, SupportedStages(QueueType::Copy)));
+    EXPECT_TRUE(ValidBarrierScope(P::AllCommands, A::ShaderWrite, SupportedStages(QueueType::Compute)));
+    EXPECT_EQ(format_as(A::None), "None");
+    EXPECT_EQ(format_as(A::StorageRead), "StorageRead");
+}
+
+TEST(GpuContract, TextureSyncDistinguishesAttachmentExitScopeAndSampledDepthPlane) {
+    using S = TextureSyncState;
+    using A = AccessFlag;
+    using U = TextureUse;
+    const auto mixed = S::DepthReadStencilWrite(PipelineStage::PixelShader);
+    EXPECT_EQ(TextureSyncForAspect(mixed, TextureAspect::Depth), S::DepthStencilRead(PipelineStage::PixelShader));
+    EXPECT_EQ(TextureSyncForAspect(mixed, TextureAspect::Stencil), S::DepthStencilWrite());
+    EXPECT_FALSE(TextureSyncMatchesUsage(mixed, U::DepthStencilRead | U::DepthStencilWrite));
+    EXPECT_TRUE(TextureSyncMatchesUsage(mixed, U::DepthStencilRead | U::DepthStencilWrite | U::Resource));
+    auto exit = S::RenderTarget();
+    exit.Layout = TextureLayout::CopySource;
+    EXPECT_FALSE(TextureSyncMatchesUsage(exit, U::RenderTarget | U::CopySource));
+    EXPECT_TRUE(TextureSyncMatchesUsage(exit, U::RenderTarget | U::CopySource, true));
+    EXPECT_FALSE(TextureSyncMatchesUsage(exit, U::CopySource, true));
+    exit.Access |= A::ShaderWrite;
+    EXPECT_FALSE(TextureSyncMatchesUsage(exit, U::RenderTarget | U::CopySource | U::UnorderedAccess, true));
+    EXPECT_EQ(format_as(mixed.Layout), "DepthReadStencilWrite");
 }
 
 TEST(GpuContract, NativeSurfaceHandleValidatesProtocolPayload) {

@@ -1,6 +1,7 @@
 #include <benchmark/benchmark.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,7 @@
 
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
+#include <radray/logger.h>
 #include <radray/platform.h>
 #include <radray/profiler.h>
 #include <radray/runtime/frame_scheduler.h>
@@ -73,7 +75,7 @@ public:
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         if (auto sig = slot.ReserveCompletionSignal()) plan.AddSignalFence(sig->Target, sig->Value);
         const auto t0 = Clock::now();
-        const bool ok = slot.GetQueue().Submit(plan.Build());
+        const bool ok = plan.Submit(slot.GetQueue());
         const auto t1 = Clock::now();
         LastSubmitNs = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
         return ok;
@@ -86,6 +88,7 @@ struct RunConfig {
     gpu::GpuBackend Backend;
     SurfaceLatencyPacing Pacing;
     bool Vsync{false};
+    bool Validation{false};
     bool InjectSuboptimal{false};
     bool UseWaitForPacing{false};
     uint32_t Warmup{120};
@@ -97,11 +100,17 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
         state.SkipWithError(msg);
         failed = true;
     };
+    const auto skip = [&](const char* msg) {
+        if (cfg.Validation)
+            fail(msg);
+        else
+            state.SkipWithMessage(msg);
+    };
     BenchWindow win;
     if (!win.Show()) return fail("failed to create Win32 benchmark window");
     PumpMessages();
     const gpu::NativeSurfaceHandle surface{gpu::NativeSurfaceType::Win32, nullptr, win.Handle};
-    auto env = Environment::Create(cfg.Backend, false, "SurfacePresenter GPU Benchmark");
+    auto env = Environment::Create(cfg.Backend, cfg.Validation, "SurfacePresenter GPU Benchmark", cfg.Validation);
     if (!env) return fail("environment creation failed");
     auto ctx = DeviceContext::Create(*env.Get(), surface);
     if (!ctx) return fail("device context creation failed");
@@ -148,7 +157,7 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
         auto r = presenter->AcquireFrame(req);
         if (r.Status != SurfaceAcquireStatus::Acquired) {
             presenter->Shutdown();
-            state.SkipWithMessage("surface occluded or skipped during warmup");
+            skip("surface occluded or skipped during warmup");
             return;
         }
         frame = std::move(r.Frame);
@@ -156,7 +165,7 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
         const auto ps = presenter->Present(std::move(frame));
         if (ps != SurfacePresentStatus::Presented) {
             presenter->Shutdown();
-            state.SkipWithMessage("surface occluded or skipped during present");
+            skip("surface occluded or skipped during present");
             return;
         }
 #ifdef RADRAY_ENABLE_VULKAN
@@ -189,14 +198,18 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
             const auto tAcq = Clock::now();
             if (r.Status != SurfaceAcquireStatus::Acquired) {
                 presenter->Shutdown();
-                state.SkipWithMessage("surface occluded during sampling");
+                skip("surface occluded during sampling");
                 return;
             }
             frame = std::move(r.Frame);
             (void)sched->RunFrame();
             const auto tPre = Clock::now();
-            (void)presenter->Present(std::move(frame));
+            const auto status = presenter->Present(std::move(frame));
             const auto tEnd = Clock::now();
+            if (cfg.Validation && status != SurfacePresentStatus::Presented) {
+                presenter->Shutdown();
+                return fail("surface presentation failed during validation");
+            }
             paceNs.push_back(static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(tPace - t0).count()));
             acqNs.push_back(static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(tAcq - tBeg).count()));
             subNs.push_back(pipePtr->LastSubmitNs);
@@ -209,11 +222,16 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
     }
 
     state.counters["pace_p50_us"] = PercentileUs(paceNs, 0.50);
+    state.counters["pace_p95_us"] = PercentileUs(paceNs, 0.95);
     state.counters["acquire_p50_us"] = PercentileUs(acqNs, 0.50);
+    state.counters["acquire_p95_us"] = PercentileUs(acqNs, 0.95);
     state.counters["acquire_p99_us"] = PercentileUs(acqNs, 0.99);
     state.counters["submit_p50_us"] = PercentileUs(subNs, 0.50);
+    state.counters["submit_p95_us"] = PercentileUs(subNs, 0.95);
     state.counters["present_p50_us"] = PercentileUs(presNs, 0.50);
+    state.counters["present_p95_us"] = PercentileUs(presNs, 0.95);
     state.counters["frame_p50_us"] = PercentileUs(totalNs, 0.50);
+    state.counters["frame_p95_us"] = PercentileUs(totalNs, 0.95);
     state.counters["frame_p99_us"] = PercentileUs(totalNs, 0.99);
     presenter->Shutdown();
 }
@@ -246,6 +264,8 @@ int main(int argc, char** argv) {
             cfg.Pacing = radray::SurfaceLatencyPacing::Enabled;
         else if (arg == "--sp_pacing=disabled")
             cfg.Pacing = radray::SurfaceLatencyPacing::Disabled;
+        else if (arg == "--sp_validation")
+            cfg.Validation = true;
         else if (arg == "--sp_vsync")
             cfg.Vsync = true;
         else if (arg == "--sp_suboptimal")
@@ -268,9 +288,20 @@ int main(int argc, char** argv) {
     benchmark::RegisterBenchmark("SurfacePresenterGpu/Frame", [&](benchmark::State& st) {
         radray::RunGpuBenchmark(st, cfg, failed);
     })->UseManualTime()->Iterations(1)->Unit(benchmark::kMicrosecond);
+    std::atomic_bool validationError{};
+    if (cfg.Validation) {
+        radray::SetLogCallback([](radray::LogLevel level, std::string_view message, void* data) {
+            if (level >= radray::LogLevel::Err || message.find("VUID-") != std::string_view::npos ||
+                message.find("SYNC-HAZARD-") != std::string_view::npos) {
+                static_cast<std::atomic_bool*>(data)->store(true, std::memory_order_relaxed);
+            }
+        },
+                               &validationError);
+    }
     benchmark::RunSpecifiedBenchmarks();
+    if (cfg.Validation) radray::ClearLogCallback();
     benchmark::Shutdown();
-    return failed ? 1 : 0;
+    return failed || validationError.load(std::memory_order_relaxed) ? 1 : 0;
 #else
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 2;

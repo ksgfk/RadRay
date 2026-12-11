@@ -11,6 +11,7 @@
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <vulkan/vulkan.h>
@@ -89,6 +90,8 @@ public:
     void ApplyHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept;
     VkResult CreateImages(VkFormat format, TextureFormat logicalFormat, VkImageUsageFlags usage) noexcept;
     SwapChainPresentResult PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept;
+    bool HasAcquiredImage() const noexcept;
+    bool IsRetired() const noexcept;
     bool ReleaseAcquiredImage() noexcept;
     DeviceVulkan* Device;
     SwapChainDescriptor Desc;
@@ -108,7 +111,6 @@ private:
     shared_ptr<SurfaceVulkan> _surface;
     vector<unique_ptr<ImageVulkan>> _images;
     std::optional<uint32_t> _acquired;
-    uint64_t _lastPresentId{};
     bool _retired{};
 };
 

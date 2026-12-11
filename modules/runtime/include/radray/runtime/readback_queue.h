@@ -59,7 +59,7 @@ private:
     struct Storage {
         unique_ptr<gpu::Buffer> Buffer;
         Nullable<const byte*> Mapped{nullptr};
-        gpu::BufferStates LastState{gpu::BufferState::Undefined};
+        gpu::BufferSyncState LastState{gpu::BufferSyncState::Undefined()};
         uint32_t IdleFrames{0};
     };
     struct Request {

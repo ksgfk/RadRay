@@ -1,12 +1,28 @@
+// Compile the ordinary graph and pipeline API before any test fixtures or backend headers.
+#include <radray/runtime/rdg.h>
+#include <radray/runtime/pso_cache.h>
+
+#if defined(VK_VERSION_1_0) || defined(VK_NO_PROTOTYPES) || defined(VOLK_H_) || defined(AMD_VULKAN_MEMORY_ALLOCATOR_H)
+#error "The public RDG and PSO cache headers must not include Vulkan SDK, Volk or VMA headers"
+#endif
+
 #include <gtest/gtest.h>
 
 #include <radray/logger.h>
+#include <radray/gpu/external_resource.h>
+#include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/validation.h>
+#include <radray/gpu/vulkan_extension.h>
+#include <radray/intrusive_ptr.h>
+#include <radray/types.h>
 
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <utility>
+#include <variant>
 
-#include <radray/runtime/rdg.h>
 #include <radray/runtime/render_graph_pipeline.h>
 #include <radray/runtime/scene.h>
 #include <radray/runtime/gpu_resource.h>
@@ -52,6 +68,15 @@ struct Probe {
         bool AllowUavWrites;
         std::optional<Rect> Area;
     };
+    enum class Event { Acquire,
+                       Barrier,
+                       Pass,
+                       Release };
+    vector<Event> Events;
+    vector<ExternalResourceBarrier> Acquires, Releases;
+    vector<size_t> AcquireBatches, ReleaseBatches;
+    uint32_t ExternalQueries{};
+    bool FailAcquire{}, FailRelease{};
     vector<ResourceBarrierDescriptor> Barriers;
     vector<size_t> BarrierBatches;
     vector<RasterScope> RasterScopes;
@@ -65,6 +90,7 @@ struct Probe {
     unordered_map<Texture*, size_t> LiveViews;
     uint32_t Maps{0}, Flushes{0};
     uint32_t Copies{0};
+    vector<TextureCopyDescriptor> SnapshotCopies;
     RDGBufferSlice LastBufferCopySource{};
     BufferToTextureCopyDescriptor LastTextureCopy{};
     vector<TextureRegion2D> TextureCopies;
@@ -98,6 +124,7 @@ public:
 
 class ProbeView final : public TextureView {
 public:
+    uint64_t GetBindingIdentity() const noexcept override { return 0; }
     explicit ProbeView(TextureViewDescriptor desc, Probe* probe = nullptr) noexcept : Desc(desc), Owner(probe) {
         if (Owner) ++Owner->LiveViews[Desc.Target];
     }
@@ -126,10 +153,11 @@ public:
 
 class ProbeCommand final : public FakeCommandBuffer {
 public:
-    explicit ProbeCommand(Probe& probe) noexcept : _probe(probe) {}
+    ProbeCommand(Probe& probe, Device& owner) noexcept : _probe(probe), _owner(owner) {}
     void ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept override {
         EXPECT_EQ(_probe.OpenEncoders, 0);
         _probe.BarrierBatches.push_back(barriers.size());
+        _probe.Events.push_back(Probe::Event::Barrier);
         _probe.Barriers.insert(_probe.Barriers.end(), barriers.begin(), barriers.end());
     }
     void PushDebugGroup(std::string_view name) noexcept override {
@@ -142,6 +170,7 @@ public:
     }
     Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept override {
         EXPECT_EQ(_probe.OpenEncoders, 0);
+        if (!ValidateRenderScope(desc, _owner)) return nullptr;
         _probe.RasterScopes.push_back({{desc.Colors.begin(), desc.Colors.end()}, desc.DepthStencil, desc.AllowUavWrites, desc.RenderArea});
         ++_probe.OpenEncoders;
         return make_unique<RecordingEncoder>();
@@ -159,6 +188,10 @@ public:
         _probe.LastBufferCopySource = {src, srcOffset, size};
         std::memcpy(static_cast<ByteBuffer*>(dst)->Bytes.data() + dstOffset, static_cast<ByteBuffer*>(src)->Bytes.data() + srcOffset, size);
     }
+    void CopyTextureToTexture(const TextureCopyDescriptor& copy) noexcept override {
+        EXPECT_EQ(_probe.OpenEncoders, 0u);
+        _probe.SnapshotCopies.push_back(copy);
+    }
     bool CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor& desc) noexcept override {
         EXPECT_EQ(_probe.OpenEncoders, 0u);
         EXPECT_GT(_probe.DebugDepth, 0u);
@@ -171,12 +204,86 @@ public:
 
 private:
     Probe& _probe;
+    Device& _owner;
+};
+
+class FakeVulkanExtension final : public FakeVulkanExtensionBase {
+public:
+    explicit FakeVulkanExtension(Device& owner) noexcept : _owner(owner) {}
+    uint32_t Prepares{}, Begins{};
+    bool FailPrepare{}, FailBegin{};
+    Nullable<IntrusivePtr<RenderPassReservation>> PrepareRenderPass(const RenderPassBeginDescriptor& desc) noexcept override {
+        ++Prepares;
+        if (FailPrepare || !ValidateRenderScope(desc, _owner)) return nullptr;
+        return FakeVulkanExtensionBase::PrepareRenderPass(desc);
+    }
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(
+        CommandBuffer* command, const RenderPassBeginDescriptor& desc, RenderPassReservation& reservation) noexcept override {
+        ++Begins;
+        if (FailBegin) return nullptr;
+        return FakeVulkanExtensionBase::BeginRenderPass(command, desc, reservation);
+    }
+    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override { return nullptr; }
+
+    bool Submit(CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept override {
+        ++Submits;
+        Waits.assign(vulkan.WaitSemaphores.begin(), vulkan.WaitSemaphores.end());
+        Signals.assign(vulkan.SignalSemaphores.begin(), vulkan.SignalSemaphores.end());
+        return queue->Submit(desc);
+    }
+
+    uint32_t Submits{};
+    vector<VulkanBinarySemaphoreWaitDescriptor> Waits;
+    vector<VulkanBinarySemaphore*> Signals;
+
+private:
+    Device& _owner;
+};
+
+class ProbeExternal final : public FakeExternalResourceExtensionBase {
+public:
+    explicit ProbeExternal(Probe& probe) noexcept : _probe(probe) {}
+
+    bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override {
+        if (!command || barriers.empty() || _probe.OpenEncoders) return false;
+        _probe.Events.push_back(Probe::Event::Acquire);
+        _probe.AcquireBatches.push_back(barriers.size());
+        _probe.Acquires.insert(_probe.Acquires.end(), barriers.begin(), barriers.end());
+        return !_probe.FailAcquire;
+    }
+
+    bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override {
+        if (!command || barriers.empty() || _probe.OpenEncoders) return false;
+        _probe.Events.push_back(Probe::Event::Release);
+        _probe.ReleaseBatches.push_back(barriers.size());
+        _probe.Releases.insert(_probe.Releases.end(), barriers.begin(), barriers.end());
+        return !_probe.FailRelease;
+    }
+
+private:
+    Probe& _probe;
 };
 
 class ProbeDevice final : public FakeDevice {
 public:
-    explicit ProbeDevice(Probe& probe) noexcept : _probe(probe) {}
-    Nullable<unique_ptr<CommandBuffer>> CreateCommandBuffer(CommandAllocator*) noexcept override { return make_unique<ProbeCommand>(_probe); }
+    explicit ProbeDevice(Probe& probe) noexcept : External(std::in_place, probe), _probe(probe) {}
+    std::optional<ProbeExternal> External;
+    std::optional<FakeVulkanExtension> Vulkan;
+    GpuBackend Backend{GpuBackend::D3D12};
+    uint32_t VulkanQueries{};
+    GpuBackend GetBackend() noexcept override { return Backend; }
+    Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+        if (name == ExternalResourceExtension::ExtensionName()) {
+            ++_probe.ExternalQueries;
+            return External ? &*External : nullptr;
+        }
+        if (name == VulkanExtension::ExtensionName()) {
+            ++VulkanQueries;
+            return Vulkan ? &*Vulkan : nullptr;
+        }
+        return FakeDevice::QueryExtension(name);
+    }
+    Nullable<unique_ptr<CommandBuffer>> CreateCommandBuffer(CommandAllocator*) noexcept override { return make_unique<ProbeCommand>(_probe, *this); }
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override {
         _probe.BufferAllocations.push_back(desc);
         if (FailAllocations) return nullptr;
@@ -252,7 +359,7 @@ protected:
                 auto* command = _preparedCommand.Get();
                 auto plan = _compiled->CreateSubmitPlan({&command, 1});
                 if (_inspectPlan) _inspectPlan(plan);
-                ASSERT_TRUE(slot.GetQueue().Submit(plan.Build()));
+                ASSERT_TRUE(plan.Submit(slot.GetQueue()));
                 _compiled->CommitSubmittedStates();
             }
         };
@@ -283,12 +390,73 @@ protected:
     bool _expectSuccess{true};
 };
 
+TEST_F(RDGExecutionTest, VulkanRasterCachesTheExtensionAndNeverFallsBackToImmediateRecording) {
+    _device->Backend = GpuBackend::Vulkan;
+    _setup = [](RDGBuilder& graph) {
+        for (int i = 0; i < 2; ++i) {
+            const auto color = graph.CreateTexture(ColorDescriptor());
+            graph.AddClearColor(color, {});
+            graph.MarkOutput(color);
+        }
+    };
+    _expectSuccess = false;
+    RunGraph();
+    EXPECT_FALSE(_prepared);
+    EXPECT_FALSE(_recorded);
+    EXPECT_EQ(_device->VulkanQueries, 1u);
+    auto& extension = _device->Vulkan.emplace(*_device);
+    extension.FailPrepare = true;
+    RunGraph();
+    EXPECT_FALSE(_prepared);
+    EXPECT_EQ(extension.Prepares, 1u);
+    EXPECT_EQ(extension.Begins, 0u);
+    extension.FailPrepare = false;
+    extension.FailBegin = true;
+    RunGraph();
+    EXPECT_TRUE(_prepared);
+    EXPECT_FALSE(_recorded);
+    EXPECT_TRUE(_trace.RasterScopes.empty());
+    EXPECT_EQ(extension.Begins, 1u);
+
+    _expectSuccess = true;
+    extension.FailBegin = false;
+    extension.Prepares = extension.Begins = _device->VulkanQueries = 0;
+    RunGraph();
+    EXPECT_TRUE(_recorded);
+    EXPECT_EQ(_device->VulkanQueries, 1u);
+    EXPECT_EQ(extension.Prepares, 2u);
+    EXPECT_EQ(extension.Begins, 2u);
+    EXPECT_EQ(_trace.RasterScopes.size(), 2u);
+}
+
+TEST_F(RDGExecutionTest, ChangedViewFailsDuringVulkanReservationOrDirectRecording) {
+    ProbeTexture target{ColorDescriptor()};
+    ProbeView view{{&target, target.Desc.Dim, target.Desc.Format, {0, 1, 0, 1}, TextureViewUsage::RenderTarget}};
+    _expectSuccess = false;
+    auto& extension = _device->Vulkan.emplace(*_device);
+    for (auto backend : {GpuBackend::D3D12, GpuBackend::Vulkan}) {
+        _device->Backend = backend;
+        view.Desc.Usage = TextureViewUsage::RenderTarget;
+        _setup = [&](RDGBuilder& graph) {
+            auto color = graph.ImportTexture(&target, TextureSyncState::Common());
+            graph.AddRasterPass("invalid view", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, color, LoadAction::Clear, StoreAction::Store, {}, &view).NeverCull();
+        };
+        _afterCompile = [&] { view.Desc.Usage = TextureViewUsage::Resource; };
+        RunGraph();
+        EXPECT_EQ(_prepared, backend == GpuBackend::D3D12);
+        EXPECT_FALSE(_recorded);
+        EXPECT_TRUE(_trace.RasterScopes.empty());
+        EXPECT_EQ(extension.Prepares, backend == GpuBackend::Vulkan ? 1u : 0u);
+        EXPECT_EQ(extension.Begins, 0u);
+    }
+}
+
 TEST_F(RDGExecutionTest, MergesRasterAttachmentsFoldsActionsAndHoistsLaterConstants) {
     ByteBuffer ubo0{{.Size = 16, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CBuffer}, _trace};
     ByteBuffer ubo1{ubo0.Desc, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto constants0 = graph.ImportBuffer(&ubo0, BufferState::HostWrite, BufferState::HostWrite);
-        const auto constants1 = graph.ImportBuffer(&ubo1, BufferState::HostWrite, BufferState::HostWrite);
+        const auto constants0 = graph.ImportBuffer(&ubo0, BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
+        const auto constants1 = graph.ImportBuffer(&ubo1, BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
         const auto color = graph.CreateTexture(ColorDescriptor());
         auto depthDesc = ColorDescriptor();
         depthDesc.Format = TextureFormat::D32_FLOAT_S8_UINT;
@@ -315,8 +483,8 @@ TEST_F(RDGExecutionTest, MergesRasterAttachmentsFoldsActionsAndHoistsLaterConsta
                 const auto load = i == 0 ? LoadAction::Clear : LoadAction::Load;
                 const auto store = i == 2 ? StoreAction::Discard : StoreAction::Store;
                 pass.WriteColor(0, color, load, store, {float(i) * 0.25f, 0.5f, 0.75f, 1.0f})
-                    .SetDepthStencil(depth, TextureState::DepthWrite, load, store, load, store, {0.5f + float(i) * 0.1f, uint8_t(i + 3)})
-                    .ReadBuffer(i == 1 ? constants1 : constants0, BufferState::CBuffer);
+                    .SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), load, store, load, store, {0.5f + float(i) * 0.1f, uint8_t(i + 3)})
+                    .ReadBuffer(i == 1 ? constants1 : constants0, BufferSyncState::CBuffer());
             };
         }
         graph.MarkOutput(color);
@@ -358,7 +526,7 @@ TEST(RDG, PersistentMappedBufferAcceptsGraphWritesInEitherImportOrder) {
         auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
         auto& slot = scheduler->BeginFrame();
         RDGBuilder graph{slot};
-        auto raw = graph.ImportBuffer(upload->GetBuffer(), BufferState::HostWrite, BufferState::HostWrite);
+        auto raw = graph.ImportBuffer(upload->GetBuffer(), BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
         if (!rawFirst) graph.ImportPersistentOwned(upload);
         graph.UploadBuffer(raw, 0, RDGUploadSource::SnapshotBytes(bytes));
         if (rawFirst) graph.ImportPersistentBorrowed(*upload);
@@ -376,7 +544,7 @@ TEST(RDG, PersistentMappedBufferAcceptsGraphWritesInEitherImportOrder) {
     {
         auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
         RDGBuilder graph{scheduler->BeginFrame()};
-        auto raw = graph.ImportBuffer(upload->GetBuffer(), BufferState::HostWrite, BufferState::HostWrite);
+        auto raw = graph.ImportBuffer(upload->GetBuffer(), BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
         graph.UploadBuffer(raw, 0, RDGUploadSource::SnapshotBytes(bytes));
         graph.MarkOutput(raw);
         EXPECT_TRUE(graph.Compile());
@@ -540,6 +708,60 @@ TEST(RDG, RejectsInvalidOrderEdgesAndBarrierRegistrations) {
     }
 }
 
+TEST(RDG, OrderHandlesCheckGraphAndGenerationIncludingUploads) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    const auto upload = [](RDGBuilder& graph) {
+        const auto dst = graph.CreateBuffer({.Size = 4, .Usage = BufferUse::CopyDestination});
+        const array<byte, 4> bytes{};
+        return graph.UploadBuffer(dst, 0, RDGUploadSource::SnapshotBytes(bytes));
+    };
+    RDGBuilder foreign{slot};
+    const auto other = upload(foreign);
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        RDGBuilder graph{slot};
+        const auto current = upload(graph);
+        ASSERT_TRUE(current.IsValid());
+        ASSERT_NE(current, other);
+        auto stale = current;
+        ++stale.Generation;
+        if (scenario == 0 || scenario == 1)
+            graph.AddOrderBarrier(scenario ? stale : other);
+        else {
+            graph.AddOrderBarrier(current);
+            auto end = graph.AddComputePass("end", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; });
+            graph.AddOrderDependency(scenario == 2 ? other : scenario == 3 ? stale
+                                                                           : current,
+                                     end.NeverCull().GetHandle());
+        }
+        EXPECT_EQ(bool(graph.Compile()), scenario == 4) << scenario;
+    }
+}
+
+TEST_F(RDGExecutionTest, CopyWriteAndComputeStorageBarriersStayWithinSelectedMip) {
+    _device->EnableTextures = true;
+    const SubresourceRange range{0, 1, 1, 1, TextureAspect::Color};
+    _setup = [&](RDGBuilder& graph) {
+        auto desc = ColorDescriptor();
+        desc.MipLevels = 3;
+        desc.Usage |= TextureUse::CopyDestination;
+        const auto texture = graph.CreateTexture(desc);
+        graph.AddCopyPass("upload mip", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).WriteTexture(texture, range);
+        graph.AddComputePass("write mip", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadWriteTexture(texture, range);
+        graph.AddComputePass("read mip", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadTexture(texture, range, TextureSyncState::StorageRead(PipelineStage::ComputeShader)).NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.Barriers.size(), 3u);
+    for (const auto& barrier : _trace.Barriers) EXPECT_EQ(std::get<BarrierTextureDescriptor>(barrier).Range, range);
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[0]).After, TextureSyncState::CopyDest());
+    const auto& storage = std::get<BarrierTextureDescriptor>(_trace.Barriers[2]);
+    EXPECT_EQ(storage.Before, TextureSyncState::StorageReadWrite(PipelineStage::ComputeShader));
+    EXPECT_EQ(storage.After, TextureSyncState::StorageRead(PipelineStage::ComputeShader));
+    EXPECT_FALSE(storage.DiscardContent);
+}
+
 TEST_F(RDGExecutionTest, PartialClearsKeepPreviousMipsAndBindExactAttachmentRange) {
     _device->EnableTextures = true;
     _setup = [](RDGBuilder& graph) {
@@ -584,7 +806,7 @@ TEST_F(RDGExecutionTest, SubresourceViewsUseTheirTextureOwnersAndReleaseRawImpor
     };
     _setup = [&](RDGBuilder& graph) {
         const array handles{graph.CreateTexture(desc), graph.ImportPersistentOwned(persistent),
-                            graph.ImportTexture(&raw, TextureState::Undefined)};
+                            graph.ImportTexture(&raw, TextureSyncState::Undefined())};
         auto pass = graph.AddComputePass("mip views", Pass{handles, mip, &views},
             +[](const Pass& data, RDGComputePassContext& context) noexcept {
                 for (size_t i = 0; i < data.Textures.size(); ++i)
@@ -625,13 +847,32 @@ TEST(RDG, RejectsOverlappingDirectUploads) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    const auto dst = graph.ImportBuffer(&buffer, BufferState::HostWrite);
+    const auto dst = graph.ImportBuffer(&buffer, BufferSyncState::HostWrite());
     const array<byte, 8> bytes{};
     graph.UploadBuffer(dst, 0, RDGUploadSource::SnapshotBytes(bytes));
     graph.UploadBuffer(dst, 4, RDGUploadSource::SnapshotBytes(bytes));
     graph.MarkOutput(dst);
 
     EXPECT_FALSE(graph.Compile());
+}
+
+TEST(RDG, ValidatesColorLimitsAndAttachmentCellsAtCompileTime) {
+    const auto compile = [](uint32_t limit, SubresourceRange first, SubresourceRange second) {
+        FakeGpu gpu;
+        gpu.Device->Capabilities.Limits.MaxColorAttachments = limit;
+        auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+        RDGBuilder graph{scheduler->BeginFrame()};
+        auto desc = ColorDescriptor();
+        desc.Dim = TextureDimension::Dim2DArray;
+        desc.DepthOrArraySize = 4;
+        auto target = graph.CreateTexture(desc);
+        graph.AddRasterPass("color layers", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, target, LoadAction::Clear, StoreAction::Store, {}, first).WriteColor(1, target, LoadAction::Clear, StoreAction::Store, {}, second).NeverCull();
+        return bool(graph.Compile());
+    };
+    EXPECT_TRUE(compile(2, {0, 2, 0, 1}, {2, 2, 0, 1}));
+    EXPECT_FALSE(compile(1, {0, 2, 0, 1}, {2, 2, 0, 1}));
+    EXPECT_FALSE(compile(2, {0, 2, 0, 1}, {1, 2, 0, 1}));
+    EXPECT_FALSE(compile(2, SubresourceRange::AllSub(), SubresourceRange::AllSub()));
 }
 
 TEST(RDG, RejectsAttachmentViewOfAnotherResource) {
@@ -641,7 +882,7 @@ TEST(RDG, RejectsAttachmentViewOfAnotherResource) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    const auto color = graph.ImportTexture(&texture, TextureState::Undefined);
+    const auto color = graph.ImportTexture(&texture, TextureSyncState::Undefined());
     {
         struct PassData {};
         auto pass = graph.AddRasterPass("invalid view", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
@@ -674,11 +915,11 @@ TEST(RDG, RejectsClearOfReadOnlyDepthAttachment) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    const auto depth = graph.ImportTexture(&texture, TextureState::DepthRead);
+    const auto depth = graph.ImportTexture(&texture, TextureSyncState::DepthStencilRead());
     {
         struct PassData {};
         auto pass = graph.AddRasterPass("read-only clear", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-        pass.SetDepthStencil(depth, TextureState::DepthRead, LoadAction::Clear, StoreAction::Store).NeverCull();
+        pass.SetDepthStencil(depth, TextureSyncState::DepthStencilRead(), LoadAction::Clear, StoreAction::Store).NeverCull();
     };
     EXPECT_FALSE(graph.Compile());
 }
@@ -686,7 +927,7 @@ TEST(RDG, RejectsClearOfReadOnlyDepthAttachment) {
 TEST_F(RDGExecutionTest, DeadPassesDoNotExecuteAllocateOrUpload) {
     ByteBuffer unused{{.Size = 16, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CBuffer}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&unused, BufferState::HostWrite, BufferState::HostWrite);
+        const auto buffer = graph.ImportBuffer(&unused, BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
         const array<byte, 16> bytes{};
         graph.UploadBuffer(buffer, 0, RDGUploadSource::SnapshotBytes(bytes));
         const auto color = graph.CreateTexture(ColorDescriptor());
@@ -697,7 +938,7 @@ TEST_F(RDGExecutionTest, DeadPassesDoNotExecuteAllocateOrUpload) {
             };
             auto pass = graph.AddRasterPass("unused", PassData{&_trace}, +[](const PassData& data, RDGRasterPassContext&) noexcept {
             auto& Trace = *data.TraceRef; Trace.Executed.emplace_back("dead"); return true; });
-            pass.UseMeshPass({5}).ReadBuffer(buffer, BufferState::CBuffer).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
+            pass.UseMeshPass({5}).ReadBuffer(buffer, BufferSyncState::CBuffer()).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
         };
     };
     RunGraph();
@@ -712,7 +953,7 @@ TEST_F(RDGExecutionTest, DeadPassesDoNotExecuteAllocateOrUpload) {
 TEST_F(RDGExecutionTest, SegmentedDeviceUploadsRetainCopiedBytesAndFinalStateWithoutDraws) {
     ByteBuffer target{{.Size = 8, .Usage = BufferUse::CopyDestination | BufferUse::Vertex}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&target, BufferState::Undefined, BufferState::Vertex);
+        const auto buffer = graph.ImportBuffer(&target, BufferSyncState::Undefined(), BufferSyncState::Vertex());
         array bytes{byte{1}, byte{2}, byte{3}, byte{4}};
         graph.UploadBuffer(buffer, 0, RDGUploadSource::SnapshotBytes(bytes));
         bytes = {byte{5}, byte{6}, byte{7}, byte{8}};
@@ -726,14 +967,14 @@ TEST_F(RDGExecutionTest, SegmentedDeviceUploadsRetainCopiedBytesAndFinalStateWit
     const auto* epilogue = std::get_if<BarrierBufferDescriptor>(&_trace.Barriers.back());
     ASSERT_NE(epilogue, nullptr);
     EXPECT_EQ(epilogue->Target, &target);
-    EXPECT_EQ(epilogue->Before, BufferStates{BufferState::CopyDestination});
-    EXPECT_EQ(epilogue->After, BufferStates{BufferState::Vertex});
+    EXPECT_EQ(epilogue->Before, BufferSyncState::CopyDest());
+    EXPECT_EQ(epilogue->After, BufferSyncState::Vertex());
 }
 
 TEST_F(RDGExecutionTest, DisjointDirectUploadsAreChainedBeforeGpuReads) {
     ByteBuffer target{{.Size = 8, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::Resource}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&target, BufferState::HostWrite, BufferState::HostWrite);
+        const auto buffer = graph.ImportBuffer(&target, BufferSyncState::HostWrite(), BufferSyncState::HostWrite());
         const array bytes{byte{7}, byte{8}, byte{9}, byte{10}};
         graph.UploadBuffer(buffer, 0, RDGUploadSource::SnapshotBytes(bytes));
         graph.UploadBuffer(buffer, 4, RDGUploadSource::SnapshotBytes(bytes));
@@ -756,7 +997,7 @@ TEST_F(RDGExecutionTest, DisjointDirectUploadsAreChainedBeforeGpuReads) {
     EXPECT_TRUE(_trace.BufferAllocations.empty());
     const auto* epilogue = std::get_if<BarrierBufferDescriptor>(&_trace.Barriers.back());
     ASSERT_NE(epilogue, nullptr);
-    EXPECT_EQ(epilogue->After, BufferStates{BufferState::HostWrite});
+    EXPECT_EQ(epilogue->After, BufferSyncState::HostWrite());
 }
 
 TEST(RDG, RejectsDirectUploadAfterGpuReadEvenForDisjointRanges) {
@@ -765,7 +1006,7 @@ TEST(RDG, RejectsDirectUploadAfterGpuReadEvenForDisjointRanges) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    const auto buffer = graph.ImportBuffer(&target, BufferState::HostWrite);
+    const auto buffer = graph.ImportBuffer(&target, BufferSyncState::HostWrite());
     const array<byte, 4> bytes{};
     graph.UploadBuffer(buffer, 0, RDGUploadSource::SnapshotBytes(bytes));
     {
@@ -781,7 +1022,7 @@ TEST(RDG, RejectsDirectUploadAfterGpuReadEvenForDisjointRanges) {
 TEST_F(RDGExecutionTest, DeviceBufferCanBeReuploadedBetweenGpuReads) {
     ByteBuffer target{{.Size = 4, .Usage = BufferUse::CopyDestination | BufferUse::Resource}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&target, BufferState::Undefined);
+        const auto buffer = graph.ImportBuffer(&target, BufferSyncState::Undefined());
         const array bytes{byte{1}, byte{2}, byte{3}, byte{4}};
         graph.UploadBuffer(buffer, 0, RDGUploadSource::SnapshotBytes(bytes));
         {
@@ -842,8 +1083,8 @@ TEST_F(RDGExecutionTest, InPlaceComputeKeepsUpstreamRasterAndResolvesUavView) {
     RunGraph();
     EXPECT_EQ(_trace.Executed, (vector<string>{"raster", "compute", "copy"}));
     ASSERT_EQ(_trace.Barriers.size(), 3);
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).After, TextureStates{TextureState::UnorderedAccess});
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[2]).After, TextureStates{TextureState::CopySource});
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).After, TextureSyncState::StorageReadWrite(PipelineStage::ComputeShader));
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[2]).After, TextureSyncState::CopySource());
 }
 
 TEST_F(RDGExecutionTest, OverwritingColorClearCullsPreviousWriterAndBridgesStates) {
@@ -871,8 +1112,8 @@ TEST_F(RDGExecutionTest, OverwritingColorClearCullsPreviousWriterAndBridgesState
     EXPECT_EQ(_trace.Executed, (vector<string>{"clear"}));
     ASSERT_EQ(_trace.Barriers.size(), 1);
     const auto& first = std::get<BarrierTextureDescriptor>(_trace.Barriers[0]);
-    EXPECT_EQ(first.Before, TextureStates{TextureState::Undefined});
-    EXPECT_EQ(first.After, TextureStates{TextureState::RenderTarget});
+    EXPECT_EQ(first.Before, TextureSyncState::Undefined());
+    EXPECT_EQ(first.After, TextureSyncState::RenderTarget());
 }
 
 TEST_F(RDGExecutionTest, MergedAttachmentsReuseRealFinalStateOnNextFrame) {
@@ -889,7 +1130,7 @@ TEST_F(RDGExecutionTest, MergedAttachmentsReuseRealFinalStateOnNextFrame) {
 
                 const auto load = i == 0 ? LoadAction::Clear : LoadAction::Load;
                 pass.WriteColor(0, color, load, StoreAction::Store)
-                    .SetDepthStencil(depth, TextureState::DepthWrite, load, StoreAction::Store, load, StoreAction::Store);
+                    .SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), load, StoreAction::Store, load, StoreAction::Store);
             };
         }
         graph.MarkOutput(color);
@@ -903,18 +1144,18 @@ TEST_F(RDGExecutionTest, MergedAttachmentsReuseRealFinalStateOnNextFrame) {
     EXPECT_EQ(_trace.TextureAllocations.size(), 2);
     EXPECT_EQ(_trace.Views.size(), 2);
     ASSERT_EQ(_trace.Barriers.size(), 2);
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[0]).Before, TextureStates{TextureState::RenderTarget});
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).Before, TextureStates{TextureState::DepthWrite});
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[0]).After, TextureStates{TextureState::RenderTarget});
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).After, TextureStates{TextureState::DepthWrite});
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[0]).Before, TextureSyncState::RenderTarget());
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).Before, TextureSyncState::DepthStencilWrite());
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[0]).After, TextureSyncState::RenderTarget());
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).After, TextureSyncState::DepthStencilWrite());
 }
 
 TEST_F(RDGExecutionTest, UavReadWriteReadReadSynchronizesOnlyBeforeAndAfterWrite) {
     ByteBuffer target{{.Size = 16, .Usage = BufferUse::Resource | BufferUse::UnorderedAccess}, _trace};
     ProbeTexture texture{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&target, BufferState::ShaderRead);
-        const auto color = graph.ImportTexture(&texture, TextureState::ShaderRead);
+        const auto buffer = graph.ImportBuffer(&target, BufferSyncState::ShaderRead());
+        const auto color = graph.ImportTexture(&texture, TextureSyncState::ShaderRead());
         for (uint32_t i = 0; i < 4; ++i) {
             {
                 struct PassData {};
@@ -923,7 +1164,7 @@ TEST_F(RDGExecutionTest, UavReadWriteReadReadSynchronizesOnlyBeforeAndAfterWrite
                 if (i == 1)
                     pass.WriteBuffer(buffer).WriteTexture(color);
                 else
-                    pass.ReadBuffer(buffer, BufferState::UnorderedAccess).ReadTexture(color, TextureState::UnorderedAccess);
+                    pass.ReadBuffer(buffer, BufferSyncState::StorageRead(PipelineStage::ComputeShader)).ReadTexture(color, TextureSyncState::StorageRead(PipelineStage::ComputeShader));
                 pass.NeverCull();
             };
         }
@@ -932,19 +1173,29 @@ TEST_F(RDGExecutionTest, UavReadWriteReadReadSynchronizesOnlyBeforeAndAfterWrite
     ASSERT_EQ(_trace.Barriers.size(), 6);
     EXPECT_TRUE(std::holds_alternative<BarrierBufferDescriptor>(_trace.Barriers[0]));
     EXPECT_TRUE(std::holds_alternative<BarrierTextureDescriptor>(_trace.Barriers[1]));
-    for (size_t i = 2; i < _trace.Barriers.size(); ++i) EXPECT_TRUE(std::holds_alternative<BarrierUavDescriptor>(_trace.Barriers[i]));
+    for (size_t i = 2; i < _trace.Barriers.size(); i += 2) {
+        const bool writing = i == 2;
+        const auto& b = std::get<BarrierBufferDescriptor>(_trace.Barriers[i]);
+        const auto& t = std::get<BarrierTextureDescriptor>(_trace.Barriers[i + 1]);
+        EXPECT_EQ(b.Target, &target);
+        EXPECT_EQ(t.Target, &texture);
+        EXPECT_EQ(b.Before, writing ? BufferSyncState::StorageRead(PipelineStage::ComputeShader) : BufferSyncState::StorageWrite(PipelineStage::ComputeShader));
+        EXPECT_EQ(b.After, writing ? BufferSyncState::StorageWrite(PipelineStage::ComputeShader) : BufferSyncState::StorageRead(PipelineStage::ComputeShader));
+        EXPECT_EQ(t.Before, writing ? TextureSyncState::StorageRead(PipelineStage::ComputeShader) : TextureSyncState::StorageWrite(PipelineStage::ComputeShader));
+        EXPECT_EQ(t.After, writing ? TextureSyncState::StorageWrite(PipelineStage::ComputeShader) : TextureSyncState::StorageRead(PipelineStage::ComputeShader));
+    }
 }
 
 TEST_F(RDGExecutionTest, ImportedOutputsGetEpilogueEvenWithoutPasses) {
     ProbeTexture texture{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        graph.MarkOutput(graph.ImportTexture(&texture, TextureState::RenderTarget, TextureState::Present));
+        graph.MarkOutput(graph.ImportTexture(&texture, TextureSyncState::RenderTarget(), TextureSyncState::Present()));
     };
     RunGraph();
     ASSERT_EQ(_trace.Barriers.size(), 1);
     const auto barrier = std::get<BarrierTextureDescriptor>(_trace.Barriers[0]);
     EXPECT_EQ(barrier.Target, &texture);
-    EXPECT_EQ(barrier.After, TextureStates{TextureState::Present});
+    EXPECT_EQ(barrier.After, TextureSyncState::Present());
 }
 
 TEST_F(RDGExecutionTest, CallbackFailureClosesEncoderAndStopsLaterPasses) {
@@ -991,14 +1242,14 @@ TEST_F(RDGExecutionTest, AllocationFailureReturnsFalseBeforeExecutingPasses) {
 TEST_F(RDGExecutionTest, CombinesRepeatedReadOnlyBufferAccessesAndRestoresBoundary) {
     ByteBuffer input{{.Size = 16, .Usage = BufferUse::Vertex | BufferUse::Resource}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&input, BufferState::Common, BufferState::Common);
+        const auto buffer = graph.ImportBuffer(&input, BufferSyncState::Common(), BufferSyncState::Common());
         const auto color = graph.CreateTexture(ColorDescriptor());
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("read geometry", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
 
             pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store).NeverCull();
-            pass.ReadBuffer(buffer, BufferState::Vertex).ReadBuffer(buffer, BufferState::ShaderRead);
+            pass.ReadBuffer(buffer, BufferSyncState::Vertex()).ReadBuffer(buffer, BufferSyncState::ShaderRead());
         };
     };
     RunGraph();
@@ -1007,10 +1258,10 @@ TEST_F(RDGExecutionTest, CombinesRepeatedReadOnlyBufferAccessesAndRestoresBounda
         if (const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier)) barriers.push_back(*buffer);
     }
     ASSERT_EQ(barriers.size(), 2u);
-    EXPECT_EQ(barriers[0].Before, BufferStates{BufferState::Common});
-    EXPECT_EQ(barriers[0].After, BufferState::Vertex | BufferState::ShaderRead);
+    EXPECT_EQ(barriers[0].Before, BufferSyncState::Common());
+    EXPECT_EQ(barriers[0].After, MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead()));
     EXPECT_EQ(barriers[1].Before, barriers[0].After);
-    EXPECT_EQ(barriers[1].After, BufferStates{BufferState::Common});
+    EXPECT_EQ(barriers[1].After, BufferSyncState::Common());
 }
 
 TEST_F(RDGExecutionTest, PersistentBuffersShareUploadBoundaryAcrossUploadOnlyAndDrawFrames) {
@@ -1037,8 +1288,8 @@ TEST_F(RDGExecutionTest, PersistentBuffersShareUploadBoundaryAcrossUploadOnlyAnd
             auto pass = graph.AddRasterPass("persistent geometry", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
 
             pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-                .ReadBuffer(vb, BufferState::Vertex | BufferState::ShaderRead)
-                .ReadBuffer(ib, BufferState::Index)
+                .ReadBuffer(vb, MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead()))
+                .ReadBuffer(ib, BufferSyncState::Index())
                 .NeverCull();
         };
     };
@@ -1051,8 +1302,8 @@ TEST_F(RDGExecutionTest, PersistentBuffersShareUploadBoundaryAcrossUploadOnlyAnd
     for (const auto& barrier : _trace.Barriers) {
         if (const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier)) {
             if (buffer->Target == vbOwner->GetBuffer()) {
-                EXPECT_TRUE(buffer->Before == BufferState::Common || buffer->After == BufferState::Common);
-                EXPECT_TRUE(buffer->Before == (BufferState::Vertex | BufferState::ShaderRead) || buffer->After == (BufferState::Vertex | BufferState::ShaderRead));
+                EXPECT_TRUE(buffer->Before == BufferSyncState::Common() || buffer->After == BufferSyncState::Common());
+                EXPECT_TRUE(buffer->Before == (MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead())) || buffer->After == (MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead())));
             }
             ++transitions;
         }
@@ -1067,18 +1318,18 @@ TEST(RDG, CombinedBufferStateRequiresEveryUsageAndPassCompatibleBit) {
         auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
         RDGBuilder graph{scheduler->BeginFrame()};
         FakeBuffer input{16, usage};
-        const auto buffer = graph.ImportBuffer(&input, BufferState::Common);
+        const auto buffer = graph.ImportBuffer(&input, BufferSyncState::Common());
         {
             struct PassData {};
             auto pass = graph.AddComputePass("invalid", PassData{}, +[](const PassData&, RDGComputePassContext&) noexcept { return true; });
-            pass.ReadBuffer(buffer, BufferState::Vertex | BufferState::ShaderRead).NeverCull();
+            pass.ReadBuffer(buffer, MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead())).NeverCull();
         };
         EXPECT_FALSE(graph.Compile());
     }
 }
 
 TEST(RDG, ValidatesEveryReadOnlyBufferUsageAndCombinedImportBoundary) {
-    const auto combined = BufferState::Vertex | BufferState::ShaderRead;
+    const auto combined = MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead());
     for (const auto usage : {BufferUses{BufferUse::Vertex}, BufferUse::Vertex | BufferUse::Resource}) {
         FakeGpu gpu;
         auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
@@ -1101,11 +1352,11 @@ TEST(RDG, ComputeCombinesShaderConstantAndIndirectReads) {
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
     FakeBuffer input{16, BufferUse::Resource | BufferUse::CBuffer | BufferUse::Indirect};
-    const auto buffer = graph.ImportBuffer(&input, BufferState::Common);
+    const auto buffer = graph.ImportBuffer(&input, BufferSyncState::Common());
     {
         struct PassData {};
         auto pass = graph.AddComputePass("combined reads", PassData{}, +[](const PassData&, RDGComputePassContext&) noexcept { return true; });
-        pass.ReadBuffer(buffer).ReadBuffer(buffer, BufferState::CBuffer | BufferState::Indirect).NeverCull();
+        pass.ReadBuffer(buffer).ReadBuffer(buffer, MergeReadOnlyBufferSync(BufferSyncState::CBuffer(), BufferSyncState::Indirect())).NeverCull();
     };
     EXPECT_TRUE(graph.Compile());
 }
@@ -1117,11 +1368,11 @@ TEST(RDGTransientPool, RetainsCombinedReadOnlyBufferStateAcrossReuse) {
     const BufferDescriptor desc{.Size = 16, .Usage = BufferUse::Vertex | BufferUse::Resource};
     const auto first = pool.AcquireBuffer(desc);
     ASSERT_TRUE(first.Buffer);
-    pool.CommitBufferState(first.Buffer.Get(), BufferState::Vertex | BufferState::ShaderRead);
+    pool.CommitBufferState(first.Buffer.Get(), MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead()));
     pool.BeginFrame();
     const auto reused = pool.AcquireBuffer(desc);
     EXPECT_EQ(reused.Buffer.Get(), first.Buffer.Get());
-    EXPECT_EQ(reused.LastState, BufferState::Vertex | BufferState::ShaderRead);
+    EXPECT_EQ(reused.LastState, MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead()));
 }
 
 TEST(RDG, RejectsMixedReadAndWriteBufferStates) {
@@ -1129,13 +1380,13 @@ TEST(RDG, RejectsMixedReadAndWriteBufferStates) {
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
     FakeBuffer input{16, BufferUse::Vertex | BufferUse::UnorderedAccess};
-    const auto buffer = graph.ImportBuffer(&input, BufferState::Common);
+    const auto buffer = graph.ImportBuffer(&input, BufferSyncState::Common());
     {
         struct PassData {};
         auto pass = graph.AddRasterPass("invalid", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
 
         pass.WriteColor(0, graph.CreateTexture(ColorDescriptor()), LoadAction::Clear, StoreAction::Store);
-        pass.ReadBuffer(buffer, BufferState::Vertex | BufferState::UnorderedAccess).NeverCull();
+        pass.ReadBuffer(buffer, BufferSyncState{PipelineStage::VertexInput | PipelineStage::ComputeShader, AccessFlag::VertexRead | AccessFlag::ShaderWrite}).NeverCull();
     };
     EXPECT_FALSE(graph.Compile());
 }
@@ -1186,7 +1437,7 @@ TEST(RDG, RejectsAttachmentStatesInComputePasses) {
     {
         struct PassData {};
         auto pass = graph.AddComputePass("invalid", PassData{}, +[](const PassData&, RDGComputePassContext&) noexcept { return true; });
-        pass.WriteTexture(texture, TextureState::RenderTarget).NeverCull();
+        pass.WriteTexture(texture, TextureSyncState::RenderTarget()).NeverCull();
     };
     EXPECT_FALSE(graph.Compile());
 }
@@ -1196,8 +1447,8 @@ TEST(RDG, DuplicateImportsCannotDeclareDifferentPhysicalInitialStates) {
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    const auto a = graph.ImportBuffer(&target, BufferState::ShaderRead);
-    const auto b = graph.ImportBuffer(&target, BufferState::UnorderedAccess);
+    const auto a = graph.ImportBuffer(&target, BufferSyncState::ShaderRead());
+    const auto b = graph.ImportBuffer(&target, BufferSyncState::StorageReadWrite());
     EXPECT_EQ(a, b);
     EXPECT_FALSE(graph.Compile());
 }
@@ -1212,12 +1463,12 @@ TEST(RDGTransientPool, ReusesOnlyCompletedMatchingAllocationsAndKeepsTheirState)
     ASSERT_TRUE(first.Buffer);
     ASSERT_TRUE(sibling.Buffer);
     EXPECT_NE(first.Buffer.Get(), sibling.Buffer.Get());
-    EXPECT_EQ(first.LastState, BufferState::Undefined);
-    pool.CommitBufferState(first.Buffer.Get(), BufferState::CopySource);
+    EXPECT_EQ(first.LastState, BufferSyncState::Undefined());
+    pool.CommitBufferState(first.Buffer.Get(), BufferSyncState::CopySource());
     pool.BeginFrame();
     const auto reused = pool.AcquireBuffer(desc);
     EXPECT_EQ(reused.Buffer.Get(), first.Buffer.Get());
-    EXPECT_EQ(reused.LastState, BufferState::CopySource);
+    EXPECT_EQ(reused.LastState, BufferSyncState::CopySource());
     auto different = desc;
     different.Hints = ResourceHint::Dedicated;
     const auto other = pool.AcquireBuffer(different);
@@ -1239,7 +1490,7 @@ TEST_F(RDGExecutionTest, ReadOnlyDepthAttachmentKeepsPriorDepthWriter) {
             };
             auto pass = graph.AddRasterPass("depth", PassData{&_trace}, +[](const PassData& data, RDGRasterPassContext&) noexcept {
             auto& Trace = *data.TraceRef; Trace.Executed.emplace_back("depth"); return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Clear, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
         };
         {
             struct PassData {
@@ -1247,7 +1498,7 @@ TEST_F(RDGExecutionTest, ReadOnlyDepthAttachmentKeepsPriorDepthWriter) {
             };
             auto pass = graph.AddRasterPass("color", PassData{&_trace}, +[](const PassData& data, RDGRasterPassContext&) noexcept {
             auto& Trace = *data.TraceRef; Trace.Executed.emplace_back("color"); return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthRead, LoadAction::Load, StoreAction::Store, LoadAction::Load, StoreAction::Store)
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilRead(), LoadAction::Load, StoreAction::Store, LoadAction::Load, StoreAction::Store)
                 .WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
         };
         graph.MarkOutput(color);
@@ -1264,7 +1515,7 @@ TEST_F(RDGExecutionTest, ImportedAttachmentUsesExplicitViewAndSynchronizesSameSt
     ProbeTexture target{ColorDescriptor()};
     ProbeView view{{&target, TextureDimension::Dim2D, TextureFormat::RGBA8_UNORM, {0, 1, 0, 1}, TextureViewUsage::RenderTarget}};
     _setup = [&](RDGBuilder& graph) {
-        const auto color = graph.ImportTexture(&target, TextureState::Undefined, TextureState::RenderTarget);
+        const auto color = graph.ImportTexture(&target, TextureSyncState::Undefined(), TextureSyncState::RenderTarget());
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("external", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
@@ -1277,8 +1528,8 @@ TEST_F(RDGExecutionTest, ImportedAttachmentUsesExplicitViewAndSynchronizesSameSt
     EXPECT_TRUE(_trace.TextureAllocations.empty());
     ASSERT_EQ(_trace.Barriers.size(), 2);
     const auto epilogue = std::get<BarrierTextureDescriptor>(_trace.Barriers.back());
-    EXPECT_EQ(epilogue.Before, TextureStates{TextureState::RenderTarget});
-    EXPECT_EQ(epilogue.After, TextureStates{TextureState::RenderTarget});
+    EXPECT_EQ(epilogue.Before, TextureSyncState::RenderTarget());
+    EXPECT_EQ(epilogue.After, TextureSyncState::RenderTarget());
 }
 
 TEST_F(RDGExecutionTest, ReordersUploadsAndIndependentPassesButKeepsMeshDeclarationOrder) {
@@ -1286,7 +1537,7 @@ TEST_F(RDGExecutionTest, ReordersUploadsAndIndependentPassesButKeepsMeshDeclarat
     _setup = [&](RDGBuilder& graph) {
         const auto color = graph.CreateTexture(ColorDescriptor());
         const auto other = graph.CreateTexture(ColorDescriptor());
-        const auto buffer = graph.ImportBuffer(&constants, BufferState::HostWrite);
+        const auto buffer = graph.ImportBuffer(&constants, BufferSyncState::HostWrite());
         {
             struct PassData {
                 decltype(&_trace) TraceRef;
@@ -1323,7 +1574,7 @@ TEST_F(RDGExecutionTest, ReordersUploadsAndIndependentPassesButKeepsMeshDeclarat
             EXPECT_EQ(static_cast<ByteBuffer&>(*ctx.ResolveBuffer(buffer).Buffer).Bytes[0], byte{42});
             Trace.Executed.emplace_back("last");
             return true; });
-            pass.UseMeshPass({2}).UseMeshPass({3}).WriteColor(0, color, LoadAction::Load, StoreAction::Store).ReadBuffer(buffer, BufferState::CBuffer);
+            pass.UseMeshPass({2}).UseMeshPass({3}).WriteColor(0, color, LoadAction::Load, StoreAction::Store).ReadBuffer(buffer, BufferSyncState::CBuffer());
         };
         graph.MarkOutput(color);
     };
@@ -1341,7 +1592,7 @@ TEST_F(RDGExecutionTest, ReordersUploadsAndIndependentPassesButKeepsMeshDeclarat
 TEST_F(RDGExecutionTest, LiveReaderRunsBeforePreferredCopyOverwrite) {
     ByteBuffer target{{.Size = 4, .Usage = BufferUse::Resource | BufferUse::CopyDestination}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&target, BufferState::ShaderRead);
+        const auto buffer = graph.ImportBuffer(&target, BufferSyncState::ShaderRead());
         {
             struct PassData {
                 decltype(&_trace) TraceRef;
@@ -1367,7 +1618,7 @@ TEST_F(RDGExecutionTest, LiveReaderRunsBeforePreferredCopyOverwrite) {
 TEST_F(RDGExecutionTest, TextureReaderPrecedesMergeableComputeOverwrite) {
     ProbeTexture target{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        const auto source = graph.ImportTexture(&target, TextureState::ShaderRead);
+        const auto source = graph.ImportTexture(&target, TextureSyncState::ShaderRead());
         const auto color = graph.CreateTexture(ColorDescriptor());
         {
             struct PassData {
@@ -1403,7 +1654,7 @@ TEST_F(RDGExecutionTest, TextureReaderPrecedesMergeableComputeOverwrite) {
 TEST_F(RDGExecutionTest, OrderEdgesDoNotKeepDeadReadersAlive) {
     ProbeTexture target{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        const auto color = graph.ImportTexture(&target, TextureState::ShaderRead);
+        const auto color = graph.ImportTexture(&target, TextureSyncState::ShaderRead());
         {
             struct PassData {
                 decltype(&_trace) TraceRef;
@@ -1429,7 +1680,7 @@ TEST_F(RDGExecutionTest, OrderEdgesDoNotKeepDeadReadersAlive) {
 TEST_F(RDGExecutionTest, OrderEdgeDoesNotHideDataEdgeFromSamePredecessor) {
     ByteBuffer target{{.Size = 4, .Usage = BufferUse::Resource | BufferUse::UnorderedAccess}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto x = graph.ImportBuffer(&target, BufferState::ShaderRead);
+        const auto x = graph.ImportBuffer(&target, BufferSyncState::ShaderRead());
         const auto y = graph.CreateBuffer({target.Desc.Size, target.Desc.Usage});
         {
             struct PassData {
@@ -1531,7 +1782,9 @@ TEST_F(RDGExecutionTest, ComputeHoistsIndependentResourcesAndSplitsAtUavDependen
     EXPECT_EQ(_trace.ComputeScopes, 2);
     EXPECT_EQ(_trace.BarrierBatches, (vector<size_t>{2, 1}));
     ASSERT_EQ(_trace.Barriers.size(), 3);
-    EXPECT_TRUE(std::holds_alternative<BarrierUavDescriptor>(_trace.Barriers.back()));
+    const auto& storage = std::get<BarrierBufferDescriptor>(_trace.Barriers.back());
+    EXPECT_EQ(storage.Before, BufferSyncState::StorageWrite(PipelineStage::ComputeShader));
+    EXPECT_EQ(storage.After, BufferSyncState::StorageReadWrite(PipelineStage::ComputeShader));
 }
 
 TEST_F(RDGExecutionTest, RasterGroupTracksConflictsAcrossAllEarlierSubpasses) {
@@ -1554,23 +1807,25 @@ TEST_F(RDGExecutionTest, RasterGroupTracksConflictsAcrossAllEarlierSubpasses) {
     EXPECT_TRUE(_trace.RasterScopes[0].AllowUavWrites);
     EXPECT_TRUE(_trace.RasterScopes[1].AllowUavWrites);
     EXPECT_EQ(_trace.BarrierBatches, (vector<size_t>{2, 2}));
-    EXPECT_TRUE(std::holds_alternative<BarrierUavDescriptor>(_trace.Barriers.back()));
+    const auto& storage = std::get<BarrierBufferDescriptor>(_trace.Barriers.back());
+    EXPECT_EQ(storage.Before, BufferSyncState::StorageWrite(PipelineStage::PixelShader));
+    EXPECT_EQ(storage.After, BufferSyncState::StorageWrite(PipelineStage::PixelShader));
 }
 
 TEST_F(RDGExecutionTest, RasterSplitsWhenReadOnlyBufferChangesState) {
     ByteBuffer input{{.Size = 16, .Usage = BufferUse::Vertex | BufferUse::CBuffer}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&input, BufferState::Vertex);
+        const auto buffer = graph.ImportBuffer(&input, BufferSyncState::Vertex());
         const auto color = graph.CreateTexture(ColorDescriptor());
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("vertex", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store).ReadBuffer(buffer, BufferState::Vertex);
+            pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store).ReadBuffer(buffer, BufferSyncState::Vertex());
         };
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("constant", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.WriteColor(0, color, LoadAction::Load, StoreAction::Store).ReadBuffer(buffer, BufferState::CBuffer);
+            pass.WriteColor(0, color, LoadAction::Load, StoreAction::Store).ReadBuffer(buffer, BufferSyncState::CBuffer());
         };
         graph.MarkOutput(color);
     };
@@ -1578,8 +1833,8 @@ TEST_F(RDGExecutionTest, RasterSplitsWhenReadOnlyBufferChangesState) {
     EXPECT_EQ(_trace.RasterScopes.size(), 2);
     ASSERT_EQ(_trace.Barriers.size(), 3);
     const auto& transition = std::get<BarrierBufferDescriptor>(_trace.Barriers.back());
-    EXPECT_EQ(transition.Before, BufferStates{BufferState::Vertex});
-    EXPECT_EQ(transition.After, BufferStates{BufferState::CBuffer});
+    EXPECT_EQ(transition.Before, BufferSyncState::Vertex());
+    EXPECT_EQ(transition.After, BufferSyncState::CBuffer());
 }
 
 TEST_F(RDGExecutionTest, ClearAndDiscardSeparateRasterScopes) {
@@ -1589,14 +1844,388 @@ TEST_F(RDGExecutionTest, ClearAndDiscardSeparateRasterScopes) {
             {
                 struct PassData {};
                 auto pass = graph.AddRasterPass("raster", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-                pass.WriteColor(0, color, i == 2 ? LoadAction::Load : LoadAction::Clear, i == 1 ? StoreAction::Discard : StoreAction::Store).NeverCull();
+                pass.WriteColor(0, color, LoadAction::Clear, i == 1 ? StoreAction::Discard : StoreAction::Store).NeverCull();
             };
         }
     };
     RunGraph();
     EXPECT_EQ(_trace.RasterScopes.size(), 3);
     ASSERT_EQ(_trace.Barriers.size(), 3);
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).Before, TextureStates{TextureState::RenderTarget});
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).Before, TextureSyncState::RenderTarget());
+}
+
+TEST(RDG, ImportedPixelLocalStateRangesAndCopyUsageAreValidated) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 3;
+    desc.MipLevels = 2;
+    desc.Usage = TextureUse::Resource | TextureUse::RenderTarget;
+    ProbeTexture image{desc};
+    TextureStateTable states{desc};
+    const auto sampled = TextureSubresourceState{TextureSyncState::ShaderRead(PipelineStage::PixelShader), true};
+    const SubresourceRange middle{1, 1, 0, 2, TextureAspect::Color};
+    ASSERT_TRUE(states.SetRange(middle, sampled));
+    ASSERT_FALSE(states.IsUniform());
+    EXPECT_EQ(states.Get(1, 1, TextureAspect::Color), sampled);
+    ASSERT_TRUE(states.SetRange(middle, {}));
+    EXPECT_TRUE(states.IsUniform());
+    EXPECT_FALSE(states.Get(0, 3, TextureAspect::Color));
+    states.SetAll(sampled);
+    RDGBuilder missingUsage{slot};
+    const auto noCopy = missingUsage.ImportTexture({.Target = &image, .Subresources = &states});
+    auto pass = missingUsage.AddRasterPass("snapshot", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    const auto token = pass.ReadPixelLocalSnapshot(noCopy);
+    pass.WriteColor(0, token).NeverCull();
+    EXPECT_FALSE(missingUsage.Compile());
+    ASSERT_TRUE(states.SetRange(middle, TextureSubresourceState{TextureSyncState::CopySource(), true}));
+    RDGBuilder invalidBoundary{slot};
+    invalidBoundary.ImportTexture({.Target = &image, .Subresources = &states});
+    EXPECT_FALSE(invalidBoundary.Compile());
+}
+
+TEST(RDG, ReadyPixelLocalConsumerFollowsItsProducer) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    RDGBuilder graph{scheduler->BeginFrame()};
+    const auto source = graph.CreateTexture(ColorDescriptor()), output = graph.CreateTexture(ColorDescriptor());
+    const auto producer = graph.AddClearColor(source, {});
+    const auto copy = graph.AddCopyPass("independent copy", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).NeverCull().GetHandle();
+    graph.AddOrderDependency(producer, copy);
+    auto consumer = graph.AddRasterPass("consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    consumer.ReadPixelLocal(source);
+    consumer.WriteColor(0, output, LoadAction::Clear, StoreAction::Store);
+    graph.MarkOutput(output);
+    const auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    EXPECT_EQ(compiled->GetRecordedPassNames(), (vector<string>{"ClearColor", "consumer", "independent copy"}));
+}
+
+TEST(RDG, PixelLocalRejectsInvalidDependencies) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    for (uint32_t scenario = 0; scenario < 9; ++scenario) {
+        SCOPED_TRACE(scenario);
+        RDGBuilder graph{slot};
+        const auto source = graph.CreateTexture(ColorDescriptor());
+        auto desc = ColorDescriptor();
+        if (scenario == 1) desc.Width *= 2;
+        if (scenario == 2) desc.SampleCount = 4;
+        if (scenario != 3) {
+            graph.AddRasterPass("initialize", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, source, LoadAction::Clear, (scenario == 4 || scenario >= 7) ? StoreAction::Discard : StoreAction::Store);
+        }
+        const auto output = graph.CreateTexture(desc);
+        auto pass = graph.AddRasterPass("consume", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        if (scenario == 7) {
+            pass.WriteColor(0, source, LoadAction::Load, StoreAction::Store);
+        } else if (scenario == 5 || scenario == 6 || scenario == 8) {
+            const auto snapshot = pass.ReadPixelLocalSnapshot(source);
+            if (scenario == 8)
+                pass.WriteColor(0, snapshot, LoadAction::Clear);
+            else if (scenario == 5)
+                pass.WriteColor(0, snapshot, LoadAction::DontCare);
+            else
+                pass.WriteColor(0, output, LoadAction::Clear, StoreAction::Store);
+        } else {
+            pass.ReadPixelLocal(source);
+            pass.WriteColor(0, scenario == 0 ? source : output, LoadAction::Clear, StoreAction::Store);
+        }
+        EXPECT_FALSE(graph.Compile());
+    }
+}
+
+TEST_F(RDGExecutionTest, PixelLocalCopiesSelectedArraySliceBeforeClearAndPreservesViewDimension) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 4;
+    desc.MipLevels = 2;
+    const RDGAttachmentSlice slice{1, 2, 1};
+    RDGPixelLocalToken foreign;
+    _setup = [&](RDGBuilder& graph) {
+        const auto source = graph.CreateTexture(desc);
+        graph.AddClearColor(source, {}, slice);
+        const auto unused = graph.CreateTexture(desc);
+        graph.AddClearColor(unused, {}, slice);
+        auto dead = graph.AddRasterPass("culled consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        // Both the unused snapshot and its copy node must be culled.
+        foreign = dead.ReadPixelLocalSnapshot(unused, slice);
+        dead.WriteColor(0, foreign, LoadAction::Clear);
+        struct Data {
+            RDGPixelLocalToken Own, Foreign;
+        };
+        graph.AddRasterPass("overwrite", Data{{}, foreign}, [&](RDGRasterPassBuilder& p, Data& d) {
+            d.Own = p.ReadPixelLocalSnapshot(source, {slice.MipLevel, slice.BaseArrayLayer});
+            p.WriteColor(0, d.Own, LoadAction::Clear).NeverCull(); }, +[](const Data& d, RDGRasterPassContext& ctx) noexcept {
+            EXPECT_FALSE(ctx.ResolvePixelLocal(d.Foreign));
+            const auto view = ctx.ResolvePixelLocal(d.Own);
+            if (!view) return false;
+            EXPECT_EQ(view->GetDesc().Dim, TextureDimension::Dim2DArray);
+            EXPECT_EQ(view->GetDesc().Range, (SubresourceRange{0, 1, 0, 1, TextureAspect::Color}));
+            return true; });
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.SnapshotCopies.size(), 1u);
+    const auto& copy = _trace.SnapshotCopies.front();
+    EXPECT_EQ(copy.SourceMipLevel, 1u);
+    EXPECT_EQ(copy.SourceArrayLayer, 2u);
+    EXPECT_EQ(copy.Width, desc.Width / 2);
+    EXPECT_EQ(_trace.RasterScopes.back().Colors.front().Load, LoadAction::Clear);
+    EXPECT_TRUE(std::ranges::any_of(_trace.Barriers, [&](const auto& b) {
+        auto* t = std::get_if<BarrierTextureDescriptor>(&b);
+        return t && t->Target == copy.Destination && t->Before == TextureSyncState::CopyDest() &&
+               t->After == TextureSyncState::ShaderRead(PipelineStage::PixelShader);
+    }));
+}
+
+TEST_F(RDGExecutionTest, ExplicitViewsSelectSnapshotAndCoupledDepthSlice) {
+    _device->Capabilities.Features.IndependentDepthStencilTransitions = false;
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 3;
+    desc.MipLevels = 2;
+    ProbeTexture color{desc};
+    desc.Format = TextureFormat::D24_UNORM_S8_UINT;
+    desc.Usage = TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite | TextureUse::Resource;
+    ProbeTexture depth{desc};
+    const RDGAttachmentSlice slice{1, 2, 1};
+    ProbeView rtv{{&color, desc.Dim, color.Desc.Format, slice.ToSubresourceRange(), TextureViewUsage::RenderTarget}};
+    ProbeView dsv{{&depth, desc.Dim, depth.Desc.Format, slice.ToSubresourceRange(), TextureViewUsage::DepthReadStencilWrite}};
+    _setup = [&](RDGBuilder& graph) {
+        const auto c = graph.ImportTexture(&color, TextureSyncState::Common());
+        const auto d = graph.ImportTexture(&depth, TextureSyncState::Common());
+        auto pass = graph.AddRasterPass("explicit slice", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        pass.ReadPixelLocalSnapshot(c, slice);
+        pass.ReadPixelLocal(d, slice);
+        pass.WriteColor(0, c, LoadAction::Clear, StoreAction::Store, {}, &rtv);
+        pass.SetDepthStencil(d, TextureSyncState::DepthReadStencilWrite(), LoadAction::Load, StoreAction::Store,
+                             LoadAction::Clear, StoreAction::Store, {}, &dsv)
+            .NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.SnapshotCopies.size(), 1u);
+    EXPECT_EQ(_trace.SnapshotCopies.front().SourceMipLevel, slice.MipLevel);
+    EXPECT_EQ(_trace.SnapshotCopies.front().SourceArrayLayer, slice.BaseArrayLayer);
+    size_t depthBarriers = 0;
+    for (const auto& barrier : _trace.Barriers) {
+        const auto* t = std::get_if<BarrierTextureDescriptor>(&barrier);
+        if (!t || t->Target != &depth) continue;
+        ++depthBarriers;
+        EXPECT_EQ(t->Range, slice.ToSubresourceRange(TextureAspect::Depth | TextureAspect::Stencil));
+        EXPECT_EQ(t->After, TextureSyncState::DepthReadStencilWrite(PipelineStage::PixelShader));
+    }
+    EXPECT_EQ(depthBarriers, 1u);
+}
+
+TEST_F(RDGExecutionTest, CoalescesMipLayerRectanglesForAcquireTransitionAndRelease) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    desc.MipLevels = 3;
+    ProbeTexture texture{desc};
+    _setup = [&](RDGBuilder& graph) {
+        const auto input = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
+        graph.AddCopyPass("read array", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; })
+            .ReadTexture(input).NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.Barriers.size(), 2u);
+    const SubresourceRange expected{0, 6, 0, 3, TextureAspect::Color};
+    for (const auto& barrier : _trace.Barriers) {
+        const auto& transition = std::get<BarrierTextureDescriptor>(barrier);
+        EXPECT_EQ(transition.Target, &texture);
+        EXPECT_EQ(transition.Range, expected);
+    }
+    for (const auto* batch : {&_trace.Acquires, &_trace.Releases}) {
+        ASSERT_EQ(batch->size(), 1u);
+        const auto& transfer = std::get<ExternalTextureBarrier>(batch->front());
+        EXPECT_EQ(transfer.Target, &texture);
+        EXPECT_EQ(transfer.Range, expected);
+    }
+}
+
+TEST_F(RDGExecutionTest, ReleaseBarriersKeepDistinctShaderStagesWithoutCoveringHoles) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 4;
+    desc.MipLevels = 3;
+    ProbeTexture texture{desc};
+    TextureStateTable states{desc};
+    states.SetAll(TextureSubresourceState{TextureSyncState::ShaderRead(PipelineStage::PixelShader), true});
+    ASSERT_TRUE(states.SetRange({2, 1, 1, 1}, TextureSubresourceState{TextureSyncState::ShaderRead(PipelineStage::VertexShader), true}));
+    _setup = [&](RDGBuilder& graph) {
+        graph.MarkOutput(graph.ImportTexture({.Target = &texture, .FinalState = TextureSyncState::Common(), .Ownership = {.Release = true}, .Subresources = &states}));
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.Releases.size(), 1u);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Releases[0]).Range, (SubresourceRange{0, 4, 0, 3, TextureAspect::Color}));
+    array<array<unsigned, 3>, 4> covered{};
+    for (const auto& barrier : _trace.Barriers) {
+        const auto& t = std::get<BarrierTextureDescriptor>(barrier);
+
+        EXPECT_EQ(t.Before.Layout, TextureLayout::ShaderRead);
+        EXPECT_EQ(t.After.Layout, TextureLayout::Common);
+
+        for (uint32_t layer = t.Range.BaseArrayLayer; layer < t.Range.BaseArrayLayer + t.Range.ArrayLayerCount; ++layer) {
+            for (uint32_t mip = t.Range.BaseMipLevel; mip < t.Range.BaseMipLevel + t.Range.MipLevelCount; ++mip) {
+                ASSERT_LT(layer, covered.size());
+                ASSERT_LT(mip, covered[layer].size());
+                EXPECT_EQ(t.Before.Stages, PipelineStages{layer == 2 && mip == 1 ? PipelineStage::VertexShader : PipelineStage::PixelShader});
+                ++covered[layer][mip];
+            }
+        }
+    }
+    for (const auto& layer : covered) {
+        for (const auto count : layer) EXPECT_EQ(count, 1u);
+    }
+}
+
+TEST(RDG, UniformStateTableSplitsLazilyAndRecombinesWithoutStaleSlices) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 256;
+    desc.MipLevels = 4;
+    TextureStateTable states{desc};
+    const auto color = TextureSubresourceState{TextureSyncState::RenderTarget(), true};
+    const auto sampled = TextureSubresourceState{TextureSyncState::ShaderRead(PipelineStage::PixelShader), true};
+    states.SetAll(sampled);
+    ASSERT_EQ(states.Entries().size(), 1u);
+    ASSERT_TRUE(states.SetRange({255, 1, 3, 1}, color));
+    ASSERT_EQ(states.Entries().size(), 1024u);
+    EXPECT_EQ(states.Get(3, 254, TextureAspect::Color), sampled);
+    ASSERT_TRUE(states.SetRange({255, 1, 3, 1}, sampled));
+    EXPECT_EQ(states.Entries().size(), 1u);
+    states.SetAll(color);
+    ASSERT_TRUE(states.SetRange({1, 1, 0, 1}, sampled));
+    EXPECT_EQ(states.Get(3, 255, TextureAspect::Color), color);
+    EXPECT_EQ(states.Get(0, 1, TextureAspect::Color), sampled);
+}
+
+TEST_F(RDGExecutionTest, WholeOverwriteDiscardsContentButPreservesSplitPhysicalBeforeLayouts) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 256;
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.CreateTexture(desc);
+        graph.AddClearColor(image, {}, RDGAttachmentSlice{0, 42, 1});
+        graph.AddCopyPass("read one layer", image, [](RDGCopyPassBuilder& pass, RDGTextureHandle& src) { pass.ReadTexture(src, {42, 1, 0, 1}).NeverCull(); }, +[](const RDGTextureHandle&, RDGCopyPassContext&) noexcept { return true; });
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    _trace.Barriers.clear();
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.CreateTexture(desc);
+        graph.AddClearColor(image, {});
+        graph.MarkOutput(image);
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.TextureAllocations.size(), 1u);
+    ASSERT_EQ(_trace.Barriers.size(), 3u);
+    const auto& middle = std::get<BarrierTextureDescriptor>(_trace.Barriers[1]);
+    EXPECT_EQ(middle.Range, (SubresourceRange{42, 1, 0, 1, TextureAspect::Color}));
+    EXPECT_EQ(middle.Before.Layout, TextureLayout::CopySource);
+    EXPECT_EQ(middle.After.Layout, TextureLayout::RenderTarget);
+    EXPECT_TRUE(middle.DiscardContent);
+    _trace.Barriers.clear();
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.Barriers.size(), 1u);
+    const auto& all = std::get<BarrierTextureDescriptor>(_trace.Barriers[0]);
+    EXPECT_EQ(all.Range.ArrayLayerCount, 256u);
+    EXPECT_EQ(all.Before.Layout, TextureLayout::RenderTarget);
+    EXPECT_TRUE(all.DiscardContent);
+}
+
+TEST(RDG, WholeTextureStateMustBeRepresentableAcrossAllPlanesAndSlices) {
+    auto desc = ColorDescriptor();
+    desc.Format = TextureFormat::D32_FLOAT;
+    TextureStateTable depth{desc};
+    const auto sampled = TextureSyncState::DepthStencilRead(PipelineStage::PixelShader);
+    depth.SetAll(TextureSubresourceState{sampled, true});
+    EXPECT_EQ(depth.UniformState(), sampled);
+    EXPECT_EQ(depth.Get(0, 0, TextureAspect::Depth)->Sync, sampled);
+
+    desc.Format = TextureFormat::D24_UNORM_S8_UINT;
+    desc.MipLevels = 3;
+    TextureStateTable ds{desc};
+    for (const auto mixed : {TextureSyncState::DepthReadStencilWrite(), TextureSyncState::DepthWriteStencilRead()}) {
+        ds.SetAll(TextureSubresourceState{mixed});
+        EXPECT_EQ(ds.UniformState(), mixed);
+        for (const auto aspect : {TextureAspect::Depth, TextureAspect::Stencil}) {
+            ASSERT_TRUE(ds.SetRange({0, 1, 0, 3, aspect}, TextureSubresourceState{TextureSyncForAspect(mixed, aspect)}));
+        }
+        EXPECT_EQ(ds.UniformState(), mixed);
+        ASSERT_TRUE(ds.SetRange({0, 1, 1, 1, TextureAspect::Stencil}, TextureSubresourceState{TextureSyncState::CopySource()}));
+        EXPECT_FALSE(ds.UniformState());
+    }
+}
+
+TEST_F(RDGExecutionTest, ReusedPoolSliceRequiresInitializationAndKeepsPhysicalBeforeState) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    const RDGAttachmentSlice slice{0, 4, 1};
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.CreateTexture(desc);
+        graph.AddClearColor(image, {}, slice);
+        auto pass = graph.AddRasterPass("consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        pass.ReadPixelLocal(image, slice);
+        pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, RDGAttachmentSlice{0, 3, 1}).NeverCull();
+    };
+    RunGraph();
+    const auto allocations = _trace.TextureAllocations.size();
+    auto& slot = _scheduler->BeginFrame();
+    RDGBuilder invalid{slot};
+    const auto stale = invalid.CreateTexture(desc);
+    auto reader = invalid.AddRasterPass("read without initialization", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    reader.ReadPixelLocal(stale, slice);
+    reader.WriteColor(0, stale, LoadAction::Clear, StoreAction::Store, {}, RDGAttachmentSlice{0, 3, 1}).NeverCull();
+    EXPECT_FALSE(invalid.Compile());
+    _trace.Barriers.clear();
+    RunGraph();
+    EXPECT_EQ(allocations, _trace.TextureAllocations.size());
+    EXPECT_TRUE(std::ranges::any_of(_trace.Barriers, [](const auto& barrier) {
+        const auto* t = std::get_if<BarrierTextureDescriptor>(&barrier);
+        return t && t->Range.BaseArrayLayer == 4 && t->Before == TextureSyncState::ShaderRead(PipelineStage::PixelShader) && t->After == TextureSyncState::RenderTarget();
+    }));
+}
+
+TEST_F(RDGExecutionTest, PixelLocalHandoffPublishesOnlySubmittedCells) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    ProbeTexture texture{desc};
+    TextureStateTable states{desc};
+    uint32_t frame = 0;
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.ImportTexture({.Target = &texture, .Subresources = &states});
+        const RDGAttachmentSlice source{0, 4, 1}, destination{0, 5, 1};
+        if (!frame)
+            graph.AddClearColor(image, {}, source);
+        else {
+            auto pass = graph.AddRasterPass("copy slice", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+            pass.ReadPixelLocal(image, source);
+            pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, destination);
+        }
+        graph.MarkOutput(image);
+    };
+    _afterRecord = [&] { EXPECT_FALSE(states.Get(0, 5, TextureAspect::Color)->Defined); };
+    RunGraph();
+    ASSERT_TRUE(states.Entries()[4].Defined);
+    EXPECT_FALSE(states.Entries()[5].Defined);
+    ++frame;
+    RunGraph();
+    EXPECT_EQ(states.Entries()[4].Sync, TextureSyncState::ShaderRead(PipelineStage::PixelShader));
+    EXPECT_EQ(states.Entries()[4].Sync.Stages, PipelineStages{PipelineStage::PixelShader});
+    EXPECT_EQ(states.Entries()[5].Sync, TextureSyncState::RenderTarget());
+    EXPECT_FALSE(states.Entries()[0].Defined);
 }
 
 TEST_F(RDGExecutionTest, DepthStateChangeSeparatesOtherwiseMatchingAttachments) {
@@ -1608,18 +2237,18 @@ TEST_F(RDGExecutionTest, DepthStateChangeSeparatesOtherwiseMatchingAttachments) 
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("write depth", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Clear, StoreAction::Store);
         };
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("read depth", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthRead, LoadAction::Load, StoreAction::Store).NeverCull();
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilRead(), LoadAction::Load, StoreAction::Store).NeverCull();
         };
     };
     RunGraph();
     EXPECT_EQ(_trace.RasterScopes.size(), 2);
     ASSERT_EQ(_trace.Barriers.size(), 2);
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers.back()).After, TextureStates{TextureState::DepthRead});
+    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers.back()).After, TextureSyncState::DepthStencilRead());
 }
 
 TEST_F(RDGExecutionTest, RasterCallbackFailureClosesMergedScopeAndSkipsRemainingCallbacks) {
@@ -1650,7 +2279,7 @@ TEST_F(RDGExecutionTest, DifferentExplicitViewsOfSameTextureSplitRasterScopes) {
     ProbeView first{desc};
     ProbeView second{desc};
     _setup = [&](RDGBuilder& graph) {
-        const auto color = graph.ImportTexture(&target, TextureState::Undefined);
+        const auto color = graph.ImportTexture(&target, TextureSyncState::Undefined());
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("first view", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
@@ -1678,12 +2307,12 @@ TEST_F(RDGExecutionTest, DepthOnlyFormatIgnoresAbsentStencilActionsWhenMerging) 
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("clear depth", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Clear, StoreAction::Store);
         };
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("load depth", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Load, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Load, StoreAction::Store);
         };
         graph.MarkOutput(depth);
     };
@@ -1701,12 +2330,12 @@ TEST_F(RDGExecutionTest, StencilClearSeparatesOtherwiseMatchingDepthScopes) {
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("clear both", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Clear, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
         };
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("clear stencil", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-            pass.SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Load, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Load, StoreAction::Store, LoadAction::Clear, StoreAction::Store);
         };
         graph.MarkOutput(depth);
     };
@@ -1743,7 +2372,7 @@ TEST_F(RDGExecutionTest, LaterRasterUavWriteEnablesWritesForWholeMergedScope) {
 TEST_F(RDGExecutionTest, ComputeSharedReadsMergeButTextureUavWritesSplit) {
     ByteBuffer input{{.Size = 4, .Usage = BufferUse::Resource}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto buffer = graph.ImportBuffer(&input, BufferState::ShaderRead);
+        const auto buffer = graph.ImportBuffer(&input, BufferSyncState::ShaderRead(PipelineStage::ComputeShader));
         const auto uav = graph.CreateTexture(ColorDescriptor());
         {
             struct PassData {};
@@ -1766,7 +2395,9 @@ TEST_F(RDGExecutionTest, ComputeSharedReadsMergeButTextureUavWritesSplit) {
     EXPECT_EQ(_trace.ComputeScopes, 2);
     EXPECT_EQ(_trace.BarrierBatches, (vector<size_t>{1, 1}));
     ASSERT_EQ(_trace.Barriers.size(), 2);
-    EXPECT_TRUE(std::holds_alternative<BarrierUavDescriptor>(_trace.Barriers.back()));
+    const auto& storage = std::get<BarrierTextureDescriptor>(_trace.Barriers.back());
+    EXPECT_EQ(storage.Before, TextureSyncState::StorageWrite(PipelineStage::ComputeShader));
+    EXPECT_EQ(storage.After, TextureSyncState::StorageReadWrite(PipelineStage::ComputeShader));
 }
 
 class LossTestDevice final : public FakeDevice {
@@ -1831,7 +2462,7 @@ private:
     void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override { Setup(graph); }
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         ++Submissions;
-        return slot.GetQueue().Submit(plan.Build());
+        return plan.Submit(slot.GetQueue());
     }
 };
 
@@ -2210,14 +2841,14 @@ private:
                 return true; });
             pass.NeverCull();
         };
-        const auto vertices = graph.ImportBuffer(&_vertices, BufferState::Vertex);
-        const auto indices = graph.ImportBuffer(&_indices, BufferState::Index);
+        const auto vertices = graph.ImportBuffer(&_vertices, BufferSyncState::Vertex());
+        const auto indices = graph.ImportBuffer(&_indices, BufferSyncState::Index());
         const auto color = graph.CreateTexture(ColorDescriptor());
         {
             struct PassData {};
             auto pass = graph.AddRasterPass("cached Scene content", PassData{}, +[](const PassData&, RDGRasterPassContext& context) noexcept { return SubmitMeshDrawCommands(context.GetEncoder(), context.GetVisibleCommands({0})); });
 
-            pass.UseMeshPass({0}).ReadBuffer(vertices, BufferState::Vertex).ReadBuffer(indices, BufferState::Index).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
+            pass.UseMeshPass({0}).ReadBuffer(vertices, BufferSyncState::Vertex()).ReadBuffer(indices, BufferSyncState::Index()).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
         };
         graph.MarkOutput(color);
     }
@@ -2417,66 +3048,170 @@ TEST_F(RDGExecutionTest, ExternalOwnershipIsRecordedWithoutExecutionGroupsOrStat
     FakeBuffer buffer{64, BufferUse::Vertex};
     ProbeTexture texture{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        graph.MarkOutput(graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::Vertex, .FinalState = BufferState::Vertex, .Ownership = {true, true}}));
-        graph.MarkOutput(graph.ImportTexture({.Target = &texture, .InitialState = TextureState::ShaderRead, .FinalState = TextureState::ShaderRead, .Ownership = {true, true}}));
+        graph.MarkOutput(graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .FinalState = BufferSyncState::Common(), .Ownership = {true, true}}));
+        graph.MarkOutput(graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}}));
     };
     RunGraph();
-    ASSERT_EQ(_trace.Barriers.size(), 4u);
+    ASSERT_TRUE(_recorded);
+    EXPECT_TRUE(_trace.Barriers.empty());
     EXPECT_TRUE(_trace.Executed.empty());
-    const auto& textureAcquire = std::get<BarrierTextureDescriptor>(_trace.Barriers[0]);
-    const auto& bufferAcquire = std::get<BarrierBufferDescriptor>(_trace.Barriers[1]);
-    const auto& textureRelease = std::get<BarrierTextureDescriptor>(_trace.Barriers[2]);
-    const auto& bufferRelease = std::get<BarrierBufferDescriptor>(_trace.Barriers[3]);
-    EXPECT_EQ(textureAcquire.ExternalTransfer, ExternalOwnershipTransfer::Acquire);
-    EXPECT_EQ(bufferAcquire.ExternalTransfer, ExternalOwnershipTransfer::Acquire);
-    EXPECT_EQ(textureRelease.ExternalTransfer, ExternalOwnershipTransfer::Release);
-    EXPECT_EQ(bufferRelease.ExternalTransfer, ExternalOwnershipTransfer::Release);
-    EXPECT_EQ(textureAcquire.Before, textureAcquire.After);
-    EXPECT_EQ(bufferAcquire.Before, bufferAcquire.After);
-    EXPECT_EQ(_trace.BarrierBatches, (vector<size_t>{2, 2}));
+    for (const auto* batch : {&_trace.Acquires, &_trace.Releases}) {
+        ASSERT_EQ(batch->size(), 2u);
+        EXPECT_EQ(std::get<ExternalTextureBarrier>((*batch)[0]).Target, &texture);
+        EXPECT_EQ(std::get<ExternalBufferBarrier>((*batch)[1]).Target, &buffer);
+    }
+    EXPECT_EQ(_trace.AcquireBatches, (vector<size_t>{2}));
+    EXPECT_EQ(_trace.ReleaseBatches, (vector<size_t>{2}));
+    EXPECT_EQ(_trace.Events, (vector<Probe::Event>{Probe::Event::Acquire, Probe::Event::Release}));
+    EXPECT_EQ(_trace.ExternalQueries, 1u);
 }
 
 TEST_F(RDGExecutionTest, ExternalOwnershipAcquiresOnceBeforeFirstAccessAndReleasesAtGraphEnd) {
     FakeBuffer buffer{64, BufferUse::Vertex | BufferUse::CopySource};
     ProbeTexture texture{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        const auto b = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::Vertex, .FinalState = BufferState::Vertex, .Ownership = {true, true}});
-        const auto t = graph.ImportTexture({.Target = &texture, .InitialState = TextureState::ShaderRead, .FinalState = TextureState::ShaderRead, .Ownership = {true, true}});
+        const auto b = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .FinalState = BufferSyncState::Common(), .Ownership = {true, true}});
+        const auto t = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
         for (uint32_t i = 0; i < 2; ++i) {
-            {
-                struct PassData {
-                    decltype(&_trace) TraceRef;
-                };
-                auto pass = graph.AddCopyPass("read", PassData{&_trace}, +[](const PassData& data, RDGCopyPassContext&) noexcept {
-            auto& Trace = *data.TraceRef;
-                EXPECT_EQ(Trace.Barriers.size(), 2u);
-                EXPECT_EQ(std::get<BarrierBufferDescriptor>(Trace.Barriers[0]).ExternalTransfer, ExternalOwnershipTransfer::Acquire);
-                EXPECT_EQ(std::get<BarrierTextureDescriptor>(Trace.Barriers[1]).ExternalTransfer, ExternalOwnershipTransfer::Acquire);
-                return true; });
-                pass.ReadBuffer(b).ReadTexture(t).NeverCull();
-            };
+            graph.AddCopyPass("read", &_trace, +[](Probe* const& trace, RDGCopyPassContext&) noexcept {
+                trace->Events.push_back(Probe::Event::Pass);
+                return true; }).ReadBuffer(b).ReadTexture(t).NeverCull();
         }
     };
     RunGraph();
-    ASSERT_EQ(_trace.Barriers.size(), 6u);
-    EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[4]).ExternalTransfer, ExternalOwnershipTransfer::Release);
-    EXPECT_EQ(std::get<BarrierBufferDescriptor>(_trace.Barriers[5]).ExternalTransfer, ExternalOwnershipTransfer::Release);
+    ASSERT_TRUE(_recorded);
+    using enum Probe::Event;
+    EXPECT_EQ(_trace.Events, (vector<Probe::Event>{Acquire, Barrier, Pass, Pass, Barrier, Release}));
+    EXPECT_EQ(_trace.AcquireBatches, (vector<size_t>{2}));
+    EXPECT_EQ(_trace.ReleaseBatches, (vector<size_t>{2}));
+    ASSERT_EQ(_trace.Barriers.size(), 4u);
+    ASSERT_EQ(_trace.Acquires.size(), 2u);
+    ASSERT_EQ(_trace.Releases.size(), 2u);
+    EXPECT_EQ(std::get<ExternalBufferBarrier>(_trace.Acquires[0]).Target, &buffer);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Acquires[1]).Target, &texture);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Releases[0]).Target, &texture);
+    EXPECT_EQ(std::get<ExternalBufferBarrier>(_trace.Releases[1]).Target, &buffer);
+}
+
+TEST_F(RDGExecutionTest, OwnershipBatchesStayWithinFirstUseGroupsAndDoNotFillMipHoles) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 2;
+    desc.MipLevels = 3;
+    desc.Usage |= TextureUse::CopyDestination;
+    ProbeTexture texture{desc};
+    const SubresourceRange first{1, 1, 0, 1, TextureAspect::Color};
+    const SubresourceRange third{1, 1, 2, 1, TextureAspect::Color};
+    const SubresourceRange other{0, 1, 0, 3, TextureAspect::Color};
+    _setup = [&](RDGBuilder& graph) {
+        const auto t = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
+        graph.AddCopyPass("write two mips", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).WriteTexture(t, first).WriteTexture(t, third).NeverCull();
+        graph.AddComputePass("consume and overwrite", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadTexture(t, first).WriteTexture(t, other).NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    EXPECT_EQ(_trace.ExternalQueries, 1u);
+    EXPECT_EQ(_trace.AcquireBatches, (vector<size_t>{2, 1, 1}));
+    ASSERT_EQ(_trace.Acquires.size(), 4u);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Acquires[0]).Range, first);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Acquires[1]).Range, third);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Acquires[2]).Range, other);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Acquires[3]).Range, (SubresourceRange{1, 1, 1, 1, TextureAspect::Color}));
+    ASSERT_EQ(_trace.Releases.size(), 1u);
+    EXPECT_EQ(std::get<ExternalTextureBarrier>(_trace.Releases[0]).Range, (SubresourceRange{0, 2, 0, 3, TextureAspect::Color}));
+    using enum Probe::Event;
+    EXPECT_EQ(_trace.Events, (vector<Probe::Event>{Acquire, Barrier, Acquire, Barrier, Acquire, Barrier, Release}));
+    size_t firstTransitions = 0;
+    for (const auto& item : _trace.Barriers) {
+        const auto& barrier = std::get<BarrierTextureDescriptor>(item);
+        if (barrier.Before != TextureSyncState::Common()) continue;
+        ++firstTransitions;
+        EXPECT_NE(barrier.After, TextureSyncState::Common());
+        EXPECT_FALSE(barrier.AfterQueueWait);
+        EXPECT_FALSE(barrier.DiscardContent);
+    }
+    EXPECT_EQ(firstTransitions, 3u);
+}
+
+TEST_F(RDGExecutionTest, ExternalOwnershipRespectsIndependentAndCoupledDepthStencilPlanes) {
+    auto desc = ColorDescriptor();
+    desc.Format = TextureFormat::D24_UNORM_S8_UINT;
+    desc.Usage = TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite | TextureUse::Resource | TextureUse::CopySource;
+    ProbeTexture texture{desc};
+    for (bool separate : {false, true}) {
+        SCOPED_TRACE(separate);
+        _device->Capabilities.Features.IndependentDepthStencilTransitions = separate;
+        _trace = {};
+        _setup = [&](RDGBuilder& graph) {
+            const auto t = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
+            graph.AddCopyPass("read depth", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).ReadTexture(t, {0, 1, 0, 1, TextureAspect::Depth}).NeverCull();
+        };
+        RunGraph();
+        ASSERT_TRUE(_recorded);
+        const auto expected = separate ? TextureAspects{TextureAspect::Depth} : TextureAspect::Depth | TextureAspect::Stencil;
+        for (const auto* batch : {&_trace.Acquires, &_trace.Releases}) {
+            ASSERT_EQ(batch->size(), separate ? 2u : 1u);
+            EXPECT_EQ(std::get<ExternalTextureBarrier>(batch->front()).Range.Aspects, expected);
+            if (separate) {
+                EXPECT_EQ(std::get<ExternalTextureBarrier>(batch->back()).Range.Aspects, TextureAspect::Stencil);
+            }
+        }
+        EXPECT_EQ(_trace.AcquireBatches.size(), separate ? 2u : 1u);
+        ASSERT_EQ(_trace.Barriers.size(), 2u);
+        for (const auto& item : _trace.Barriers) EXPECT_EQ(std::get<BarrierTextureDescriptor>(item).Range.Aspects, expected);
+    }
+}
+
+TEST_F(RDGExecutionTest, MissingExternalExtensionOrRecordingFailureNeverSubmitsOrPublishes) {
+    ProbeTexture texture{ColorDescriptor()};
+    TextureStateTable published{texture.GetDesc()};
+    published.SetAll({TextureSyncState::Common(), false});
+    _expectSuccess = false;
+    _inspectPlan = [](RDGSubmitPlan&) { ADD_FAILURE() << "a failed graph reached submission"; };
+    _setup = [&](RDGBuilder& graph) {
+        const auto input = graph.ImportTexture({.Target = &texture, .FinalState = TextureSyncState::Common(), .Ownership = {true, true}, .Subresources = &published});
+        graph.AddComputePass("overwrite", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).WriteTexture(input).NeverCull();
+    };
+    _device->External.reset();
+    RunGraph();
+    EXPECT_FALSE(_prepared);
+    EXPECT_FALSE(_recorded);
+    EXPECT_TRUE(_trace.Events.empty());
+    _device->External.emplace(_trace);
+    _trace.FailAcquire = true;
+    RunGraph();
+    EXPECT_TRUE(_prepared);
+    EXPECT_FALSE(_recorded);
+    EXPECT_EQ(_trace.Events, (vector<Probe::Event>{Probe::Event::Acquire}));
+    _trace.FailAcquire = false;
+    _trace.FailRelease = true;
+    RunGraph();
+    EXPECT_TRUE(_prepared);
+    EXPECT_FALSE(_recorded);
+    EXPECT_EQ(_trace.Releases.size(), 1u);
+    EXPECT_EQ(_trace.ExternalQueries, 3u);
+    ASSERT_TRUE(published.IsUniform());
+    EXPECT_FALSE(published.Entries().front().Defined);
 }
 
 TEST_F(RDGExecutionTest, CulledExternalResourcesDoNotTransferOwnership) {
     FakeBuffer buffer{64, BufferUse::Vertex};
-    _setup = [&](RDGBuilder& graph) { graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::Vertex, .Ownership = {true, true}}); };
+    _setup = [&](RDGBuilder& graph) { graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .FinalState = BufferSyncState::Common(), .Ownership = {true, true}}); };
     RunGraph();
     EXPECT_TRUE(_trace.Barriers.empty());
+    EXPECT_TRUE(_trace.Events.empty());
+    EXPECT_EQ(_trace.ExternalQueries, 0u);
 }
 
-TEST_F(RDGExecutionTest, ExternalOwnershipWithoutFinalStateStillTransfersBothDirections) {
+TEST_F(RDGExecutionTest, UnusedExternalBufferTransfersBothDirectionsInCommon) {
     FakeBuffer buffer{64, BufferUse::Vertex};
-    _setup = [&](RDGBuilder& graph) { graph.MarkOutput(graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::Vertex, .Ownership = {true, true}})); };
+    _setup = [&](RDGBuilder& graph) { graph.MarkOutput(graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .FinalState = BufferSyncState::Common(), .Ownership = {true, true}})); };
     RunGraph();
-    ASSERT_EQ(_trace.Barriers.size(), 2u);
-    EXPECT_EQ(std::get<BarrierBufferDescriptor>(_trace.Barriers[0]).ExternalTransfer, ExternalOwnershipTransfer::Acquire);
-    EXPECT_EQ(std::get<BarrierBufferDescriptor>(_trace.Barriers[1]).ExternalTransfer, ExternalOwnershipTransfer::Release);
+    EXPECT_TRUE(_trace.Barriers.empty());
+    ASSERT_EQ(_trace.Acquires.size(), 1u);
+    ASSERT_EQ(_trace.Releases.size(), 1u);
+    EXPECT_EQ(std::get<ExternalBufferBarrier>(_trace.Acquires.front()).Target, &buffer);
+    EXPECT_EQ(std::get<ExternalBufferBarrier>(_trace.Releases.front()).Target, &buffer);
 }
 
 namespace {
@@ -2506,7 +3241,7 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
     auto desc = ColorDescriptor();
     desc.Usage |= TextureUse::CopyDestination;
     ProbeTexture color{desc}, copy{desc}, idle{desc}, implicitSync{desc};
-    RDGBackBufferImportDescriptor drawFrame{&color, TextureState::Present, &acquire[0], &present[0]};
+    RDGBackBufferImportDescriptor drawFrame{&color, TextureSyncState::Present(), &acquire[0], &present[0]};
     RDGBackBufferImportDescriptor copyFrame{.Target = &copy, .VulkanAcquireSemaphore = &acquire[1], .VulkanReleaseSemaphore = &present[1]};
     RDGBackBufferImportDescriptor idleFrame{.Target = &idle, .VulkanAcquireSemaphore = &acquire[2], .VulkanReleaseSemaphore = &present[2]};
     RDGBackBufferImportDescriptor implicitFrame{.Target = &implicitSync};
@@ -2525,22 +3260,189 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         EXPECT_EQ(submit.CmdBuffers[0], _preparedCommand.Get());
         ASSERT_EQ(plan.GetBackBufferImports().size(), 4u);
         EXPECT_EQ(plan.GetBackBufferImports().back(), implicitFrame);
-        ASSERT_EQ(submit.VulkanWaitSemaphores.size(), 3u);
-        ASSERT_EQ(submit.VulkanSignalSemaphores.size(), 3u);
+        EXPECT_TRUE(plan.HasVulkanSemaphores());
+        const auto vulkan = plan.BuildVulkan();
+        ASSERT_EQ(vulkan.WaitSemaphores.size(), 3u);
+        ASSERT_EQ(vulkan.SignalSemaphores.size(), 3u);
         const PipelineStage expected[]{PipelineStage::ColorAttachment, PipelineStage::Copy, PipelineStage::AllCommands};
         for (size_t i = 0; i < 3; ++i) {
-            EXPECT_EQ(submit.VulkanWaitSemaphores[i].Target, &acquire[i]);
-            EXPECT_EQ(submit.VulkanWaitSemaphores[i].DstStages, expected[i]);
-            EXPECT_EQ(submit.VulkanSignalSemaphores[i], &present[i]);
+            EXPECT_EQ(vulkan.WaitSemaphores[i].Target, &acquire[i]);
+            EXPECT_EQ(vulkan.WaitSemaphores[i].DstStages, expected[i]);
+            EXPECT_EQ(vulkan.SignalSemaphores[i], &present[i]);
         }
         for (const auto* image : {&color, &copy, &idle, &implicitSync}) {
             EXPECT_TRUE(std::ranges::any_of(_trace.Barriers, [&](const auto& barrier) {
                 const auto* transition = std::get_if<BarrierTextureDescriptor>(&barrier);
-                return transition && transition->Target == image && transition->After == TextureState::Present;
+                return transition && transition->Target == image && transition->After == TextureSyncState::Present();
             }));
         }
+        // A missing extension must fail without silently dropping the waits.
+        EXPECT_FALSE(plan.Submit());
+        _device->Vulkan.emplace(*_device);
+        plan.SetLatencyFrameId(42);
+    };
+    uint32_t submissions = 0;
+    _device->Queue.InspectSubmit = [&](const CommandQueueSubmitDescriptor& desc) {
+        ++submissions;
+        EXPECT_EQ(desc.LatencyFrameId, 42u);
+        ASSERT_EQ(desc.CmdBuffers.size(), 1u);
+        EXPECT_EQ(desc.CmdBuffers.front(), _preparedCommand.Get());
     };
     RunGraph();
+    ASSERT_TRUE(_device->Vulkan);
+    EXPECT_EQ(submissions, 1u);
+    EXPECT_EQ(_device->Vulkan->Submits, 1u);
+    ASSERT_EQ(_device->Vulkan->Waits.size(), 3u);
+    ASSERT_EQ(_device->Vulkan->Signals.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(_device->Vulkan->Waits[i].Target, &acquire[i]);
+        EXPECT_EQ(_device->Vulkan->Signals[i], &present[i]);
+    }
+}
+
+TEST_F(RDGExecutionTest, MatchingReadOnlyStatesWaitWithoutBarriersOrVulkanSubmission) {
+    PlanFence fence;
+    FakeBuffer buffer{64, BufferUse::Resource}, constants{256, BufferUse::CBuffer};
+    ProbeTexture texture{ColorDescriptor()};
+    constexpr auto compute = PipelineStage::ComputeShader;
+    const RDGFenceSync wait{&fence, 5};
+    _device->Backend = GpuBackend::Vulkan;
+    auto& extension = _device->Vulkan.emplace(*_device);
+    _setup = [&](RDGBuilder& graph) {
+        const auto input = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::ShaderRead(compute), .WaitFence = wait});
+        const auto uniform = graph.ImportBuffer({.Target = &constants, .InitialState = BufferSyncState::CBuffer(compute), .WaitFence = wait});
+        const auto image = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::ShaderRead(compute), .WaitFence = wait});
+        graph.AddComputePass("read", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(input).ReadBuffer(uniform, BufferSyncState::CBuffer(compute)).ReadTexture(image).NeverCull();
+    };
+    _inspectPlan = [&](RDGSubmitPlan& plan) {
+        EXPECT_FALSE(plan.HasVulkanSemaphores());
+        EXPECT_TRUE(plan.BuildVulkan().WaitSemaphores.empty());
+        EXPECT_TRUE(plan.BuildVulkan().SignalSemaphores.empty());
+        const auto waits = plan.Build().WaitFences;
+        ASSERT_EQ(waits.size(), 1u);
+        EXPECT_EQ(waits.front().Target, &fence);
+        EXPECT_EQ(waits.front().Value, 5u);
+        EXPECT_EQ(waits.front().DstStages, compute);
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    EXPECT_TRUE(_trace.Barriers.empty());
+    EXPECT_EQ(extension.Submits, 0u);
+    EXPECT_EQ(_device->VulkanQueries, 0u);
+}
+
+TEST_F(RDGExecutionTest, MatchingFirstReadConsumesWaitBeforeLaterTransition) {
+    PlanFence fence;
+    FakeBuffer buffer{64, BufferUse::Resource | BufferUse::CopySource};
+    ProbeTexture texture{ColorDescriptor()};
+    constexpr auto compute = PipelineStage::ComputeShader;
+    const RDGFenceSync wait{&fence, 3};
+    _setup = [&](RDGBuilder& graph) {
+        const auto input = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::ShaderRead(compute), .FinalState = BufferSyncState::CopySource(), .WaitFence = wait});
+        const auto image = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::ShaderRead(compute), .FinalState = TextureSyncState::CopySource(), .WaitFence = wait});
+        graph.AddComputePass("read", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(input).ReadTexture(image).NeverCull();
+    };
+    RunGraph();
+    ASSERT_EQ(_trace.Barriers.size(), 2u);
+    for (const auto& barrier : _trace.Barriers) {
+        std::visit([&](const auto& transition) {
+            EXPECT_EQ(transition.Before.Stages, compute);
+            EXPECT_EQ(transition.After.Stages, PipelineStage::Copy);
+            EXPECT_FALSE(transition.AfterQueueWait);
+        },
+                   barrier);
+    }
+}
+
+TEST_F(RDGExecutionTest, WaitCoversFirstUseOfMipTransitionedOnlyAtGraphExit) {
+    PlanFence fence;
+    auto desc = ColorDescriptor();
+    desc.MipLevels = 2;
+    ProbeTexture texture{desc};
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::ShaderRead(PipelineStage::ComputeShader), .FinalState = TextureSyncState::CopySource(), .WaitFence = RDGFenceSync{&fence, 1}});
+        graph.AddComputePass("read mip 0", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadTexture(image, SubresourceRange{0, 1, 0, 1}).NeverCull();
+    };
+    _inspectPlan = [&](RDGSubmitPlan& plan) {
+        const auto waits = plan.Build().WaitFences;
+        ASSERT_EQ(waits.size(), 1u);
+        EXPECT_EQ(waits.front().DstStages, PipelineStage::ComputeShader | PipelineStage::Copy);
+    };
+    RunGraph();
+    ASSERT_EQ(_trace.Barriers.size(), 2u);
+    for (const auto& barrier : _trace.Barriers) {
+        const auto& transition = std::get<BarrierTextureDescriptor>(barrier);
+        EXPECT_EQ(transition.After, TextureSyncState::CopySource());
+        EXPECT_EQ(transition.AfterQueueWait, transition.Range.BaseMipLevel == 1);
+    }
+}
+
+TEST_F(RDGExecutionTest, StageChangesChainToWaitUnlessOwnershipMustBeAcquired) {
+    PlanFence fence;
+    FakeBuffer buffer{64, BufferUse::Resource};
+    ProbeTexture texture{ColorDescriptor()};
+    const RDGFenceSync wait{&fence, 7};
+    for (bool acquire : {false, true}) {
+        SCOPED_TRACE(acquire);
+        _trace.Barriers.clear();
+        _setup = [&](RDGBuilder& graph) {
+            const auto beforeBuffer = acquire ? BufferSyncState::Common() : BufferSyncState::ShaderRead(PipelineStage::PixelShader);
+            const auto beforeImage = acquire ? TextureSyncState::Common() : TextureSyncState::ShaderRead(PipelineStage::PixelShader);
+            const auto input = graph.ImportBuffer({.Target = &buffer, .InitialState = beforeBuffer, .WaitFence = wait, .Ownership = {.Acquire = acquire}});
+            const auto image = graph.ImportTexture({.Target = &texture, .InitialState = beforeImage, .WaitFence = wait, .Ownership = {.Acquire = acquire}});
+            graph.AddComputePass("read", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(input).ReadTexture(image).NeverCull();
+        };
+        _inspectPlan = [&](RDGSubmitPlan& plan) {
+            const auto waits = plan.Build().WaitFences;
+            ASSERT_EQ(waits.size(), 1u);
+            EXPECT_EQ(waits.front().DstStages, acquire ? PipelineStage::AllCommands : PipelineStage::ComputeShader);
+        };
+        RunGraph();
+        ASSERT_EQ(_trace.Barriers.size(), 2u);
+        EXPECT_EQ(_trace.Acquires.size(), acquire ? 2u : 0u);
+        EXPECT_EQ(_trace.ExternalQueries, acquire ? 1u : 0u);
+        for (const auto& barrier : _trace.Barriers) {
+            std::visit([&](const auto& transition) {
+                EXPECT_EQ(transition.Before.Stages, acquire ? PipelineStage::AllCommands : PipelineStage::PixelShader);
+                EXPECT_EQ(transition.After.Stages, PipelineStage::ComputeShader);
+                EXPECT_EQ(transition.AfterQueueWait, !acquire);
+                if (acquire) {
+                    EXPECT_EQ(transition.Before.Access, AccessFlag::MemoryRead | AccessFlag::MemoryWrite);
+                }
+            },
+                       barrier);
+        }
+    }
+}
+
+TEST_F(RDGExecutionTest, SampledReadOnlyDepthWaitsForDeclaredShaderStagesAndDepthTests) {
+    PlanFence fence;
+    auto desc = ColorDescriptor();
+    desc.Format = TextureFormat::D32_FLOAT;
+    desc.Usage = TextureUse::DepthStencilRead | TextureUse::Resource;
+    ProbeTexture texture{desc};
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        SCOPED_TRACE(scenario);
+        _setup = [&](RDGBuilder& graph) {
+            const auto depth = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .WaitFence = RDGFenceSync{&fence, 1}});
+            auto pass = graph.AddRasterPass("sample depth", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+            if (scenario == 2) pass.ReadTexture(depth);
+            if (scenario == 0) pass.ReadPixelLocal(depth);
+            pass.SetDepthStencil(depth, TextureSyncState::DepthStencilRead(), LoadAction::Load, StoreAction::Store);
+            if (scenario == 1) pass.ReadPixelLocal(depth);
+            if (scenario == 1 || scenario == 3) pass.ReadTexture(depth);
+            pass.NeverCull();
+        };
+        _inspectPlan = [&](RDGSubmitPlan& plan) {
+            const auto waits = plan.Build().WaitFences;
+            ASSERT_EQ(waits.size(), 1u);
+            auto expected = PipelineStage::PixelShader | PipelineStage::DepthStencil;
+            if (scenario != 0) expected |= PipelineStage::VertexShader;
+            EXPECT_EQ(waits[0].DstStages, expected);
+        };
+        RunGraph();
+        ASSERT_TRUE(_recorded);
+    }
 }
 
 TEST_F(RDGExecutionTest, FenceWaitsMergeLiveFirstUsesAfterEmptyUpload) {
@@ -2549,15 +3451,12 @@ TEST_F(RDGExecutionTest, FenceWaitsMergeLiveFirstUsesAfterEmptyUpload) {
     FakeBuffer culled{64, BufferUse::Vertex};
     ProbeTexture texture{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        const auto vb = graph.ImportBuffer({.Target = &vertices, .InitialState = BufferState::Vertex, .WaitFence = RDGFenceSync{&producer, 42}});
+        const auto vb = graph.ImportBuffer({.Target = &vertices, .InitialState = BufferSyncState::Vertex(), .WaitFence = RDGFenceSync{&producer, 42}});
         graph.UploadBuffer(vb, 0, RDGUploadSource::Generated(4, 0,
             +[](const int&, RDGUploadWriteContext&) noexcept { return false; },
             +[](int&, RDGUploadPrepareContext&) noexcept -> uint64_t { return 0; }));
-        graph.AddRasterPass("draw", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; })
-            .WriteColor(0, graph.CreateTexture(ColorDescriptor()), LoadAction::Clear, StoreAction::Store)
-            .ReadBuffer(vb, BufferState::Vertex).ReadBuffer(vb, BufferState::Indirect).NeverCull();
-        const auto input = graph.ImportTexture({.Target = &texture, .InitialState = TextureState::Common,
-                                               .WaitFence = RDGFenceSync{&producer, 38}, .SignalFence = RDGFenceSync{&completion, 7}});
+        graph.AddRasterPass("draw", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, graph.CreateTexture(ColorDescriptor()), LoadAction::Clear, StoreAction::Store).ReadBuffer(vb, BufferSyncState::Vertex()).ReadBuffer(vb, BufferSyncState::Indirect()).NeverCull();
+        const auto input = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .WaitFence = RDGFenceSync{&producer, 38}, .SignalFence = RDGFenceSync{&completion, 7}});
         graph.AddComputePass("sample", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; }).ReadTexture(input).NeverCull();
         graph.ImportBuffer({.Target = &culled, .WaitFence = RDGFenceSync{&unused, 99}, .SignalFence = RDGFenceSync{&unused, 100}});
         graph.AddSignalFence(&completion, 7);
@@ -2593,11 +3492,11 @@ TEST(RDG, BackBufferRejectsOrdinaryImportInEitherOrderAndReusedSyncAcrossFrames)
     RDGBackBufferImportDescriptor first{.Target = &a, .VulkanAcquireSemaphore = &sync, .VulkanReleaseSemaphore = &release};
     RDGBackBufferImportDescriptor second{.Target = &b, .VulkanAcquireSemaphore = &otherAcquire, .VulkanReleaseSemaphore = &sync};
     RDGBuilder ordinaryFirst{slot}, frameFirst{slot}, reused{slot};
-    ordinaryFirst.ImportTexture(&a, TextureState::Undefined);
+    ordinaryFirst.ImportTexture(&a, TextureSyncState::Undefined());
     ordinaryFirst.ImportBackBuffer(first);
     EXPECT_FALSE(ordinaryFirst.Compile());
     frameFirst.ImportBackBuffer(first);
-    frameFirst.ImportTexture(&a, TextureState::Undefined);
+    frameFirst.ImportTexture(&a, TextureSyncState::Undefined());
     EXPECT_FALSE(frameFirst.Compile());
     reused.ImportBackBuffer(first);
     reused.ImportBackBuffer(second);
@@ -2636,20 +3535,102 @@ TEST(RDG, InvalidAcquiredFrameFailsCompilation) {
     EXPECT_FALSE(graph.Compile());
 }
 
+TEST(RDG, LoweredTiledInputsRequireSampledImportsAndDefinedContents) {
+    FakeGpu gpu;
+    gpu.Device->Capabilities.Limits.MaxColorAttachments = 8;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    auto source = ColorDescriptor();
+    source.Usage = TextureUse::RenderTarget | TextureUse::PixelLocal;
+    ProbeTexture imported{source};
+    TiledPassLayoutDesc desc{.Attachments = {{.Format = source.Format, .Load = LoadAction::DontCare, .Store = StoreAction::Discard},
+                                             {.Format = source.Format, .Load = LoadAction::Clear}},
+                             .Stages = {{.Colors = {{0}}}, {.Colors = {{1}}, .Inputs = {{0}}}},
+                             .Mode = TiledPassMode::ForceMultiPassLowering};
+    const auto tiled = gpu.Context.GetDevice().GetExtension<TiledPassExtension>();
+    ASSERT_TRUE(tiled);
+    const auto layout = tiled->CreateTiledPassLayout(desc).Unwrap();
+    for (const bool external : {true, false})
+        for (const bool overwrite : {false, true}) {
+            RDGBuilder graph{slot};
+            const auto input = external ? graph.ImportTexture(&imported, TextureSyncState::Undefined()) : graph.CreateTexture(source);
+            const auto output = graph.CreateTexture(ColorDescriptor());
+            graph.AddTiledPass("input", layout, [&](RDGTiledPassBuilder& group) {
+                group.BindAttachment(0, input).BindAttachment(1, output).NeverCull();
+                const auto record = +[](const unsigned&, RDGRasterPassContext&) noexcept { return true; };
+                group.AddStage("write", 0u, [&](RDGTiledStageBuilder& stage, unsigned&) { if(overwrite)stage.DeclareFullOverwrite(0,TextureAspect::Color); }, record);
+                group.AddStage("read", 1u, record);
+            });
+            EXPECT_EQ(bool(graph.Compile()), !external && overwrite);
+        }
+}
+
+TEST_F(RDGExecutionTest, TiledLoweringPreservesIntermediateAttachmentsAndRemapsInputSlots) {
+    _device->Capabilities.Limits.MaxColorAttachments = 8;
+    auto desc = ColorDescriptor();
+    desc.Usage = TextureUse::RenderTarget | TextureUse::PixelLocal;
+    desc.Hints = ResourceHint::Memoryless;
+    const auto tiled = _device->GetExtension<TiledPassExtension>();
+    ASSERT_TRUE(tiled);
+    const auto layout = tiled->CreateTiledPassLayout({.Attachments = {{.Format = desc.Format, .Load = LoadAction::Clear, .Store = StoreAction::Discard},
+                                                                      {.Format = desc.Format, .Load = LoadAction::Clear}},
+                                                      .Stages = {{.Colors = {{0}}}, {.Colors = {{1}}, .Inputs = {{}, {0}}}, {.Colors = {{0}}}}})
+                            .Unwrap();
+    _setup = [&](RDGBuilder& graph) {
+        const auto first = graph.CreateTexture(desc), second = graph.CreateTexture(ColorDescriptor());
+        graph.AddTiledPass("reuse", layout, [&](RDGTiledPassBuilder& group) {
+            group.BindAttachment(0, first).BindAttachment(1, second).NeverCull();
+            auto record = +[](const uint32_t& index, RDGRasterPassContext& ctx) noexcept {
+                EXPECT_FALSE(ctx.ResolvePixelLocal(0));
+                EXPECT_EQ(bool(ctx.ResolvePixelLocal(1)), index == 1);
+                return true;
+            };
+            for (uint32_t i = 0; i < 3; ++i) group.AddStage("stage", i, record);
+        });
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.RasterScopes.size(), 3u);
+    EXPECT_EQ(_trace.RasterScopes[0].Colors.front().Load, LoadAction::Clear);
+    EXPECT_EQ(_trace.RasterScopes[0].Colors.front().Store, StoreAction::Store);
+    EXPECT_EQ(_trace.RasterScopes[2].Colors.front().Load, LoadAction::Load);
+    EXPECT_EQ(_trace.RasterScopes[2].Colors.front().Store, StoreAction::Discard);
+    for (const auto& texture : _trace.TextureAllocations) {
+        EXPECT_TRUE(texture.Usage.HasFlag(TextureUse::Resource));
+        EXPECT_FALSE(texture.Hints.HasFlag(ResourceHint::Memoryless));
+    }
+}
+
+TEST(RDG, ExternalTransfersRequireCommonBoundaries) {
+    ProbeTexture texture{ColorDescriptor()};
+    FakeBuffer buffer{64, BufferUse::Vertex};
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    for (bool acquire : {true, false}) {
+        RDGBuilder images{slot};
+        images.MarkOutput(images.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::ShaderRead(), .FinalState = TextureSyncState::ShaderRead(), .Ownership = {acquire, !acquire}}));
+        EXPECT_FALSE(images.Compile());
+        RDGBuilder buffers{slot};
+        buffers.MarkOutput(buffers.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Vertex(), .FinalState = BufferSyncState::Vertex(), .Ownership = {acquire, !acquire}}));
+        EXPECT_FALSE(buffers.Compile());
+    }
+}
+
 TEST(RDG, DuplicateImportsRequireConsistentOwnership) {
     FakeBuffer buffer{64, BufferUse::Vertex};
     FakeGpu gpu;
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     RDGBuilder graph{scheduler->BeginFrame()};
-    graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::Vertex, .Ownership = {true, false}});
-    graph.ImportBuffer(&buffer, BufferState::Vertex);
+    graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .Ownership = {true, false}});
+    graph.ImportBuffer(&buffer, BufferSyncState::Common());
     EXPECT_FALSE(graph.Compile());
 }
 
-TEST_F(RDGExecutionTest, SameStateGroupReadStillAcquiresExternalOwnership) {
+TEST_F(RDGExecutionTest, GroupReadAcquiresExternalOwnershipFromCommon) {
     FakeBuffer buffer{64, BufferUse::CopySource};
     _setup = [&](RDGBuilder& graph) {
-        const auto handle = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferState::CopySource, .Ownership = {true, false}});
+        const auto handle = graph.ImportBuffer({.Target = &buffer, .InitialState = BufferSyncState::Common(), .Ownership = {true, false}});
         {
             struct PassData {
                 decltype(&_trace) TraceRef;
@@ -2664,15 +3645,18 @@ TEST_F(RDGExecutionTest, SameStateGroupReadStillAcquiresExternalOwnership) {
     RunGraph();
     ASSERT_EQ(_trace.Barriers.size(), 1u);
     const auto& barrier = std::get<BarrierBufferDescriptor>(_trace.Barriers[0]);
-    EXPECT_EQ(barrier.Before, barrier.After);
-    EXPECT_EQ(barrier.ExternalTransfer, ExternalOwnershipTransfer::Acquire);
+    EXPECT_EQ(barrier.Before, BufferSyncState::Common());
+    EXPECT_EQ(barrier.After, BufferSyncState::CopySource());
+    ASSERT_EQ(_trace.Acquires.size(), 1u);
+    EXPECT_EQ(std::get<ExternalBufferBarrier>(_trace.Acquires.front()).Target, &buffer);
+    EXPECT_TRUE(_trace.Releases.empty());
 }
 
 TEST_F(RDGExecutionTest, BorrowConsumesAtPrepareAndRecordUsesFrozenBytes) {
     ByteBuffer target{{.Size = 4, .Usage = BufferUse::CopyDestination}, _trace};
     array<byte, 4> bytes{byte{1}, byte{2}, byte{3}, byte{4}};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
         graph.UploadBuffer(dst, 0, RDGUploadSource::BorrowedBytes(bytes));
         graph.MarkOutput(dst);
     };
@@ -2686,7 +3670,7 @@ TEST_F(RDGExecutionTest, ScratchReuseAfterPrepareKeepsRecordedUploadsAndBarriers
     ByteBuffer target{{.Size = 64, .Usage = BufferUse::CopyDestination}, _trace};
     const array<byte, 4> bytes{byte{1}, byte{2}, byte{3}, byte{4}};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common(), BufferSyncState::Common());
         for (uint32_t i = 0; i < 16; ++i) graph.UploadBuffer(dst, i * bytes.size(), RDGUploadSource::BorrowedBytes(bytes));
         graph.MarkOutput(dst);
     };
@@ -2704,8 +3688,8 @@ TEST_F(RDGExecutionTest, ScratchReuseAfterPrepareKeepsRecordedUploadsAndBarriers
     for (const auto& barrier : _trace.Barriers) {
         const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier);
         if (!buffer || buffer->Target != &target) continue;
-        entersCopy |= buffer->Before == BufferState::Common && buffer->After == BufferState::CopyDestination;
-        exitsCopy |= buffer->Before == BufferState::CopyDestination && buffer->After == BufferState::Common;
+        entersCopy |= buffer->Before == BufferSyncState::Common() && buffer->After == BufferSyncState::CopyDest();
+        exitsCopy |= buffer->Before == BufferSyncState::CopyDest() && buffer->After == BufferSyncState::Common();
     }
     EXPECT_TRUE(entersCopy);
     EXPECT_TRUE(exitsCopy);
@@ -2717,7 +3701,7 @@ TEST_F(RDGExecutionTest, OwnedSourceMovesAllocationAndSnapshotsRemainExplicit) {
     auto* source = owned.data();
     array<byte, 4> snapshot{byte{5}, byte{6}, byte{7}, byte{8}};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
         graph.UploadBuffer(dst, 0, RDGUploadSource::OwnedBytes(std::move(owned)));
         graph.UploadBuffer(dst, 4, RDGUploadSource::SnapshotBytes(snapshot));
         // 移交后的原地址仍指向来源存储；只在消费前验证没有复制。
@@ -2779,7 +3763,7 @@ TEST_F(RDGExecutionTest, ActualDynamicSizeReservesPaddingAndSharesPhysicalReadSt
                 return true; }, +[](Data& data, RDGPrepareContext& ctx) noexcept {
                 *data.Constants = ctx.ResolveBuffer(data.A);
                 *data.Vertices = ctx.ResolveBuffer(data.B);
-                return true; }).ReadBuffer(a, BufferState::CBuffer).ReadBuffer(b, BufferState::Vertex).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).NeverCull();
+                return true; }).ReadBuffer(a, BufferSyncState::CBuffer()).ReadBuffer(b, BufferSyncState::Vertex()).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).NeverCull();
     };
     _afterCompile = [&] { EXPECT_EQ(layouts, 0u); EXPECT_EQ(writes, 0u); };
     RunGraph();
@@ -2820,7 +3804,7 @@ TEST_F(RDGExecutionTest, UploadCommandsAndCopyOnlySlicesShareStagingPage) {
     }).ReadBuffer(copy).ReadBuffer(vertex).ReadBuffer(constants).NeverCull();
 
     ByteBuffer target{{.Size = bytes.size(), .Usage = BufferUse::CopyDestination}, _trace};
-    const auto dst = graph.ImportBuffer(&target, BufferState::Common);
+    const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
     graph.UploadBuffer(dst, 0, RDGUploadSource::BorrowedBytes(bytes));
     graph.MarkOutput(dst);
     auto desc = ColorDescriptor();
@@ -2890,7 +3874,7 @@ TEST_F(RDGExecutionTest, ZeroDynamicSliceKeepsRasterClearWithoutAllocatingBuffer
         graph.AddRasterPass("empty", instances, +[](const RDGBufferHandle& handle, RDGRasterPassContext& ctx) noexcept {
             EXPECT_EQ(ctx.ResolveBuffer(handle).Size, 0u);
             EXPECT_FALSE(ctx.ResolveBuffer(handle).Buffer);
-            return true; }).ReadBuffer(instances, BufferState::Vertex).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
+            return true; }).ReadBuffer(instances, BufferSyncState::Vertex()).WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
         graph.MarkOutput(color);
     };
     RunGraph();
@@ -2905,8 +3889,8 @@ TEST_F(RDGExecutionTest, UploadBatchesKeepAllMembersAndIntermediateConsumerOrder
     ByteBuffer target{{.Size = 8, .Usage = BufferUse::CopyDestination | BufferUse::CopySource}, _trace};
     ByteBuffer observed{{.Size = 8, .Usage = BufferUse::CopyDestination}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common);
-        const auto out = graph.ImportBuffer(&observed, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
+        const auto out = graph.ImportBuffer(&observed, BufferSyncState::Common());
         const array<byte, 4> a{byte{1}, byte{2}, byte{3}, byte{4}}, b{byte{5}, byte{6}, byte{7}, byte{8}}, c{byte{9}};
         graph.UploadBuffer(dst, 0, RDGUploadSource::SnapshotBytes(a));
         graph.UploadBuffer(dst, 4, RDGUploadSource::SnapshotBytes(b));
@@ -2930,7 +3914,7 @@ TEST_F(RDGExecutionTest, UploadBatchesKeepAllMembersAndIntermediateConsumerOrder
 TEST_F(RDGExecutionTest, SmallBufferUploadsShareOneGpuScopeAndKeepOverlappingWrites) {
     ByteBuffer target{{.Size = 2048, .Usage = BufferUse::CopyDestination}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
         for (uint32_t i = 0; i < 512; ++i) {
             const array bytes{static_cast<byte>(i & 255), byte{2}, byte{3}, byte{4}};
             graph.UploadBuffer(dst, i * 4, RDGUploadSource::SnapshotBytes(bytes));
@@ -2955,7 +3939,7 @@ TEST_F(RDGExecutionTest, SmallTextureUploadsShareOneGpuScope) {
     desc.Usage |= TextureUse::CopyDestination;
     ProbeTexture target{desc};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportTexture(&target, TextureState::ShaderRead);
+        const auto dst = graph.ImportTexture(&target, TextureSyncState::ShaderRead());
         const array<byte, 4> pixel{byte{19}};
         for (uint32_t i = 0; i < 512; ++i) {
             graph.UploadTexture(dst, {.X = i % 32, .Y = i / 32, .Width = 1, .Height = 1}, RDGTextureUploadSource::SnapshotBytes(pixel, 4));
@@ -2974,7 +3958,7 @@ TEST_F(RDGExecutionTest, SmallTextureUploadsShareOneGpuScope) {
 TEST_F(RDGExecutionTest, EmptyUploadGroupBalancesGpuScopeWithoutCopies) {
     ByteBuffer target{{.Size = 4, .Usage = BufferUse::CopyDestination}, _trace};
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportBuffer(&target, BufferState::Common);
+        const auto dst = graph.ImportBuffer(&target, BufferSyncState::Common());
         graph.UploadBuffer(dst, 0, RDGUploadSource::BorrowedBytes({}));
         graph.UploadBuffer(dst, 0, RDGUploadSource::Generated(4, uint32_t{0}, +[](const uint32_t&, RDGUploadWriteContext&) noexcept { ADD_FAILURE(); return false; }, +[](uint32_t&, RDGUploadPrepareContext&) noexcept { return uint64_t{0}; }));
         graph.MarkOutput(dst);
@@ -2991,7 +3975,7 @@ TEST_F(RDGExecutionTest, FailedTextureUploadClosesBatchAndSkipsRemainingWork) {
     ProbeTexture target{desc};
     _trace.TextureCopiesUntilFailure = 1;
     _setup = [&](RDGBuilder& graph) {
-        const auto dst = graph.ImportTexture(&target, TextureState::ShaderRead);
+        const auto dst = graph.ImportTexture(&target, TextureSyncState::ShaderRead());
         const array<byte, 4> pixel{byte{19}};
         for (uint32_t i = 0; i < 3; ++i)
             graph.UploadTexture(dst, {.X = i, .Width = 1, .Height = 1}, RDGTextureUploadSource::SnapshotBytes(pixel, 4));
@@ -3026,41 +4010,40 @@ TEST_F(RDGExecutionTest, OwnedImportRetainsTargetImmediatelyAndOnlySubmissionPub
         graph.AddCopyPass("initialize", uint32_t{0}, +[](const uint32_t&, RDGCopyPassContext&) noexcept { return true; }).WriteTexture(texture);
         graph.MarkOutput(texture);
     };
-    _afterPrepare = [&] { EXPECT_EQ(resource->GetSubmittedState(), TextureState::Undefined); };
-    _afterRecord = [&] { EXPECT_EQ(resource->GetSubmittedState(), TextureState::Undefined); };
+    _afterPrepare = [&] { EXPECT_EQ(resource->GetSubmittedState(), TextureSyncState::Undefined()); };
+    _afterRecord = [&] { EXPECT_EQ(resource->GetSubmittedState(), TextureSyncState::Undefined()); };
     RunGraph();
-    EXPECT_EQ(resource->GetSubmittedState(), TextureState::ShaderRead);
+    EXPECT_EQ(resource->GetSubmittedState(), TextureSyncState::ShaderRead());
 }
 
 TEST_F(RDGExecutionTest, PublishedExternalWriteStateSynchronizesFirstReadAndRestoresBoundary) {
     auto buffer = GpuBuffer::Create(*_device, {.Size = 16, .Usage = BufferUse::UnorderedAccess}).Unwrap();
-    EXPECT_EQ(buffer->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(buffer->GetSubmittedState(), BufferSyncState::Common());
     auto& slot = _scheduler->BeginFrame();
     auto* command = slot.AcquireCommandBuffer().Unwrap();
     command->Begin();
-    const ResourceBarrierDescriptor barrier = BarrierBufferDescriptor{buffer->GetBuffer(), BufferState::Common, BufferState::UnorderedAccess};
+    const ResourceBarrierDescriptor barrier = MakeBufferBarrier(buffer->GetBuffer(), BufferSyncState::Common(), BufferSyncState::StorageReadWrite());
     command->ResourceBarrier(std::span{&barrier, 1});
     command->End();
     _device->Queue.Submit({.CmdBuffers = std::span{&command, 1}});
-    buffer->CommitSubmittedState(BufferState::UnorderedAccess);
+    buffer->CommitSubmittedState(BufferSyncState::StorageReadWrite());
     _trace.Barriers.clear();
 
     _setup = [&](RDGBuilder& graph) {
         const auto input = graph.ImportPersistentOwned(buffer);
         EXPECT_EQ(input, graph.ImportPersistentBorrowed(*buffer));
-        graph.AddComputePass("read external UAV", input, +[](const RDGBufferHandle&, RDGComputePassContext&) noexcept { return true; })
-            .ReadBuffer(input, BufferState::UnorderedAccess).NeverCull();
+        graph.AddComputePass("read external UAV", input, +[](const RDGBufferHandle&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(input, BufferSyncState::StorageRead(PipelineStage::ComputeShader)).NeverCull();
     };
-    _afterPrepare = _afterRecord = [&] { EXPECT_EQ(buffer->GetSubmittedState(), BufferStates{BufferState::UnorderedAccess}); };
+    _afterPrepare = _afterRecord = [&] { EXPECT_EQ(buffer->GetSubmittedState(), BufferSyncState::StorageReadWrite()); };
     RunGraph();
 
     ASSERT_EQ(_trace.Barriers.size(), 2u);
-    ASSERT_TRUE(std::holds_alternative<BarrierUavDescriptor>(_trace.Barriers[0]));
-    EXPECT_EQ(std::get<BarrierUavDescriptor>(_trace.Barriers[0]).Target, buffer->GetBuffer());
+    ASSERT_TRUE(std::holds_alternative<BarrierBufferDescriptor>(_trace.Barriers[0]));
+    EXPECT_EQ(std::get<BarrierBufferDescriptor>(_trace.Barriers[0]).Target, buffer->GetBuffer());
     const auto& end = std::get<BarrierBufferDescriptor>(_trace.Barriers[1]);
-    EXPECT_EQ(end.Before, BufferStates{BufferState::UnorderedAccess});
-    EXPECT_EQ(end.After, BufferStates{BufferState::Common});
-    EXPECT_EQ(buffer->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(end.Before, BufferSyncState::StorageRead(PipelineStage::ComputeShader));
+    EXPECT_EQ(end.After, BufferSyncState::Common());
+    EXPECT_EQ(buffer->GetSubmittedState(), BufferSyncState::Common());
 }
 
 TEST_F(RDGExecutionTest, GeneratorSizeFailurePreventsRecordAndStatePublication) {
@@ -3073,7 +4056,7 @@ TEST_F(RDGExecutionTest, GeneratorSizeFailurePreventsRecordAndStatePublication) 
     _expectSuccess = false;
     RunGraph();
     EXPECT_EQ(_trace.Copies, 0u);
-    EXPECT_EQ(owner->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(owner->GetSubmittedState(), BufferSyncState::Common());
 }
 
 TEST_F(RDGExecutionTest, FailedRecordingDoesNotPublishPersistentTextureState) {
@@ -3090,7 +4073,7 @@ TEST_F(RDGExecutionTest, FailedRecordingDoesNotPublishPersistentTextureState) {
     RunGraph();
     EXPECT_TRUE(_prepared);
     EXPECT_FALSE(_recorded);
-    EXPECT_EQ(texture->GetSubmittedState(), TextureState::Undefined);
+    EXPECT_EQ(texture->GetSubmittedState(), TextureSyncState::Undefined());
 }
 
 TEST(RDGPersistentState, AbandonedRecordingKeepsCreationStateUntilLaterSubmission) {
@@ -3117,19 +4100,56 @@ TEST(RDGPersistentState, AbandonedRecordingKeepsCreationStateUntilLaterSubmissio
         auto compiled = graph.Compile();
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
-        EXPECT_EQ(texture->GetSubmittedState(), TextureState::Undefined);
+        EXPECT_EQ(texture->GetSubmittedState(), TextureSyncState::Undefined());
         auto* command = slot.AcquireCommandBuffer().Unwrap();
         command->Begin();
         ASSERT_TRUE(compiled->Record(*command));
         command->End();
-        EXPECT_EQ(texture->GetSubmittedState(), TextureState::Undefined);
+        EXPECT_EQ(texture->GetSubmittedState(), TextureSyncState::Undefined());
         if (submit) {
             device->Queue.Submit({.CmdBuffers = std::span{&command, 1}});
             compiled->CommitSubmittedStates();
         }
-        EXPECT_EQ(texture->GetSubmittedState(), submit ? TextureState::ShaderRead : TextureState::Undefined);
+        EXPECT_EQ(texture->GetSubmittedState(), submit ? TextureSyncState::ShaderRead() : TextureSyncState::Undefined());
         scheduler->WaitIdle();
     }
+}
+
+TEST(RDGPersistentState, RetryAfterRejectedSubmitRetainsSliceStateAndRejectsOldToken) {
+    Probe trace;
+    auto device = make_shared<ProbeDevice>(trace);
+    DeviceContext context{device, &device->Queue};
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 2;
+    ProbeTexture native{desc};
+    TextureStateTable states{desc};
+    const RDGAttachmentSlice source{0, 0, 1}, target{0, 1, 1};
+    ASSERT_TRUE(states.SetRange(source.ToSubresourceRange(), TextureSubresourceState{TextureSyncState::ShaderRead(PipelineStage::PixelShader), true}));
+    struct Data {
+        RDGPixelLocalToken Previous, Current;
+    };
+    RDGPixelLocalToken previous;
+    auto pipeline = make_unique<LossTestPipeline>(context);
+    pipeline->Setup = [&](RDGBuilder& graph) {
+        auto image = graph.ImportTexture({.Target = &native, .Subresources = &states});
+        graph.AddRasterPass("copy layer", Data{previous, {}}, [&](RDGRasterPassBuilder& pass, Data& data) {
+            previous = data.Current = pass.ReadPixelLocal(image, source);
+            pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, target).NeverCull(); }, +[](const Data& data, RDGRasterPassContext& ctx) noexcept {
+            EXPECT_FALSE(ctx.ResolvePixelLocal(data.Previous));
+            return bool(ctx.ResolvePixelLocal(data.Current)); });
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    device->Queue.OnSubmit = [&] { device->Lost = true; return false; };
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
+    scheduler->WaitIdle();
+    ASSERT_FALSE(states.Get(0, 1, TextureAspect::Color)->Defined);
+    device->Lost = false;
+    device->Queue.OnSubmit = {};
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_TRUE(states.Get(0, 1, TextureAspect::Color)->Defined);
+    EXPECT_EQ(states.Get(0, 1, TextureAspect::Color)->Sync, TextureSyncState::RenderTarget());
 }
 
 TEST(RDGTransientPool, OnlySubmittedGraphsPublishPoolAndPageStates) {
@@ -3164,12 +4184,12 @@ TEST(RDGTransientPool, OnlySubmittedGraphsPublishPoolAndPageStates) {
         }
         scheduler->WaitIdle();
         pool.BeginFrame();
-        EXPECT_EQ(pool.AcquireBuffer(desc).LastState, submit ? BufferState::CopyDestination : BufferState::Undefined);
+        EXPECT_EQ(pool.AcquireBuffer(desc).LastState, submit ? BufferSyncState::CopyDest() : BufferSyncState::Undefined());
         vector<ResourceBarrierDescriptor> barriers;
         staging.AppendReadBarriers(barriers);
         uploads.AppendReadBarriers(barriers);
         ASSERT_FALSE(barriers.empty());
-        EXPECT_EQ(std::get<BarrierBufferDescriptor>(barriers[0]).Before, submit ? BufferState::CopySource : BufferState::HostWrite);
+        EXPECT_EQ(std::get<BarrierBufferDescriptor>(barriers[0]).Before, submit ? BufferSyncState::CopySource() : BufferSyncState::HostWrite());
     }
 }
 
@@ -3294,7 +4314,7 @@ TEST_F(RDGExecutionTest, GeneratedContextMovesAndIsDestroyedAfterPrepareExactlyO
     RDGUploadSource moved;
     moved = std::move(source);
     _setup = [&](RDGBuilder& graph) {
-        const auto destination = graph.ImportBuffer(&target, BufferState::Common);
+        const auto destination = graph.ImportBuffer(&target, BufferSyncState::Common());
         graph.UploadBuffer(destination, 0, std::move(moved));
         graph.MarkOutput(destination);
     };
@@ -3329,10 +4349,7 @@ TEST_F(RDGExecutionTest, AttachmentSliceOverloadsConfigureSingleMipColorDepthAnd
         const auto depth = graph.CreateTexture(depthDesc);
         EXPECT_TRUE(graph.AddClearColor(color, {{1, 0, 0, 1}}, slice, Rect{0, 0, 4, 4}).IsValid());
         EXPECT_TRUE(graph.AddClearDepthStencil(depth, {1.0f, 0}, slice, true, false, Rect{0, 0, 4, 4}).IsValid());
-        graph.AddRasterPass("slice raster", uint32_t{0}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; })
-            .WriteColor(0, color, LoadAction::Load, StoreAction::Store, {}, slice)
-            .SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Load, StoreAction::Store, LoadAction::DontCare, StoreAction::Discard, {}, slice)
-            .NeverCull();
+        graph.AddRasterPass("slice raster", uint32_t{0}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, color, LoadAction::Load, StoreAction::Store, {}, slice).SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Load, StoreAction::Store, LoadAction::DontCare, StoreAction::Discard, {}, slice).NeverCull();
     };
     RunGraph();
     ASSERT_FALSE(_trace.RasterScopes.empty());
@@ -3397,16 +4414,10 @@ TEST_F(RDGExecutionTest, DynamicIndirectBufferAlignsToFourBytesAfterOneByteVerte
             RDGBufferSlice* OutVertex;
             RDGBufferSlice* OutIndirect;
         };
-        graph.AddRasterPass("indirect align", Capture{vertexBuf, indirectBuf, &vertexSlice, &indirectSlice},
-                            +[](const Capture& cap, RDGRasterPassContext& ctx) noexcept {
+        graph.AddRasterPass("indirect align", Capture{vertexBuf, indirectBuf, &vertexSlice, &indirectSlice}, +[](const Capture& cap, RDGRasterPassContext& ctx) noexcept {
                                 *cap.OutVertex = ctx.ResolveBuffer(cap.Vertex);
                                 *cap.OutIndirect = ctx.ResolveBuffer(cap.Indirect);
-                                return true;
-                            })
-            .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-            .ReadBuffer(vertexBuf, BufferState::Vertex)
-            .ReadBuffer(indirectBuf, BufferState::Indirect)
-            .NeverCull();
+                                return true; }).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).ReadBuffer(vertexBuf, BufferSyncState::Vertex()).ReadBuffer(indirectBuf, BufferSyncState::Indirect()).NeverCull();
     };
     RunGraph();
     ASSERT_TRUE(vertexSlice.Buffer && indirectSlice.Buffer);
@@ -3438,13 +4449,8 @@ TEST(RDG, SteadyStatePassesAndInlineGeneratorUseZeroUpstreamAllocationsAndReturn
                                            std::memcpy(ctx.Bytes.data(), &value, sizeof(value));
                                            return true;
                                        }));
-        graph.AddRasterPass(longRasterName, uint32_t{1}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; })
-            .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-            .ReadBuffer(buf, BufferState::CBuffer)
-            .NeverCull();
-        graph.AddComputePass(longComputeName, uint32_t{2}, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; })
-            .ReadBuffer(buf, BufferState::CBuffer)
-            .NeverCull();
+        graph.AddRasterPass(longRasterName, uint32_t{1}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).ReadBuffer(buf, BufferSyncState::CBuffer()).NeverCull();
+        graph.AddComputePass(longComputeName, uint32_t{2}, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(buf, BufferSyncState::CBuffer()).NeverCull();
         graph.AddCopyPass(longCopyName, uint32_t{3}, +[](const uint32_t&, RDGCopyPassContext&) noexcept { return true; })
             .NeverCull();
         ASSERT_TRUE(graph.Compile());
@@ -3617,10 +4623,10 @@ TEST_F(RDGExecutionTest, GeneratedSourceSupportsSboFallbackAndDestroysExactlyOnc
     movedInline = std::move(inlineSrc);
 
     _setup = [&](RDGBuilder& graph) {
-        const auto d0 = graph.ImportBuffer(&largeTarget, BufferState::Common);
-        const auto d1 = graph.ImportBuffer(&alignedTarget, BufferState::Common);
-        const auto d2 = graph.ImportBuffer(&throwingTarget, BufferState::Common);
-        const auto d3 = graph.ImportBuffer(&inlineTarget, BufferState::Common);
+        const auto d0 = graph.ImportBuffer(&largeTarget, BufferSyncState::Common());
+        const auto d1 = graph.ImportBuffer(&alignedTarget, BufferSyncState::Common());
+        const auto d2 = graph.ImportBuffer(&throwingTarget, BufferSyncState::Common());
+        const auto d3 = graph.ImportBuffer(&inlineTarget, BufferSyncState::Common());
         graph.UploadBuffer(d0, 0, std::move(movedLarge));
         graph.UploadBuffer(d1, 0, std::move(movedAligned));
         graph.UploadBuffer(d2, 0, std::move(movedThrowing));
@@ -3695,35 +4701,24 @@ TEST_F(RDGExecutionTest, DefaultShaderReadViewMatchesMultiMipDefaultViewWhileUav
             Nullable<TextureView*>* RtView;
             Nullable<TextureView*>* DsView;
         };
-        graph.AddRasterPass("raster default views", RasterCap{color, depth, &rtView, &dsView},
-                            +[](const RasterCap& cap, RDGRasterPassContext& ctx) noexcept {
+        graph.AddRasterPass("raster default views", RasterCap{color, depth, &rtView, &dsView}, +[](const RasterCap& cap, RDGRasterPassContext& ctx) noexcept {
                                 *cap.RtView = ctx.ResolveView(cap.Color, TextureViewUsage::RenderTarget);
                                 *cap.DsView = ctx.ResolveView(cap.Depth, TextureViewUsage::DepthWrite);
-                                return true;
-                            })
-            .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-            .SetDepthStencil(depth, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store);
+                                return true; }).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).SetDepthStencil(depth, TextureSyncState::DepthStencilWrite(), LoadAction::Clear, StoreAction::Store);
         struct ComputeCap {
             RDGTextureHandle Color;
             Nullable<TextureView*>* UavView;
         };
-        graph.AddComputePass("compute uav default view", ComputeCap{color, &uavView},
-                             +[](const ComputeCap& cap, RDGComputePassContext& ctx) noexcept {
+        graph.AddComputePass("compute uav default view", ComputeCap{color, &uavView}, +[](const ComputeCap& cap, RDGComputePassContext& ctx) noexcept {
                                  *cap.UavView = ctx.ResolveView(cap.Color, TextureViewUsage::UnorderedAccess);
-                                 return true;
-                             })
-            .WriteTexture(color, TextureState::UnorderedAccess);
+                                 return true; }).WriteTexture(color);
         struct SampleCap {
             RDGTextureHandle Color;
             Nullable<TextureView*>* SampledView;
         };
-        graph.AddComputePass("compute shader read default view", SampleCap{color, &sampledView},
-                             +[](const SampleCap& cap, RDGComputePassContext& ctx) noexcept {
+        graph.AddComputePass("compute shader read default view", SampleCap{color, &sampledView}, +[](const SampleCap& cap, RDGComputePassContext& ctx) noexcept {
                                  *cap.SampledView = ctx.ResolveView(cap.Color, TextureViewUsage::Resource);
-                                 return true;
-                             })
-            .ReadTexture(color, TextureState::ShaderRead)
-            .NeverCull();
+                                 return true; }).ReadTexture(color, TextureSyncState::ShaderRead()).NeverCull();
         graph.MarkOutput(color);
         graph.MarkOutput(depth);
     };
@@ -3890,11 +4885,7 @@ TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMa
                 const auto args = graph.CreateDynamicBuffer(
                     RDGDynamicBufferDescriptor{.MaxSize = maxBytes, .Usage = BufferUse::Indirect},
                     RDGUploadSource::Generated(maxBytes, uint32_t{0}, +[](const uint32_t&, RDGUploadWriteContext&) noexcept { return true; }));
-                graph.AddRasterPass("indirect", uint32_t{0}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; })
-                    .UseMeshPass({0})
-                    .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
-                    .ReadBuffer(args, BufferState::Indirect)
-                    .NeverCull();
+                graph.AddRasterPass("indirect", uint32_t{0}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; }).UseMeshPass({0}).WriteColor(0, color, LoadAction::Clear, StoreAction::Store).ReadBuffer(args, BufferSyncState::Indirect()).NeverCull();
             }
         }
         bool SubmitFrame(FrameSlot&, RDGSubmitPlan&) noexcept override { return true; }
@@ -3938,8 +4929,8 @@ TEST(RDG, AccessTableSlotBucketsDistinguishHighBitBufferFromTextureZeroAndRespec
     radray::detail::RDGAccessTable table{&arena};
 
     // 直接构造含 (false, 0x80000000u) 与 (true, 0u) 的合成 RDGAccess 记录，验证无 32 位最高位别名冲突。
-    auto [bufHighBit, inserted0] = table.FindOrEmplace({false, 0x80000000u, 101u, true, false, false});
-    auto [texZero, inserted1] = table.FindOrEmplace({true, 0u, 202u, true, false, false});
+    auto [bufHighBit, inserted0] = table.FindOrEmplace({.Texture = false, .Index = 0x80000000u, .Access = AccessFlags{101u}, .Read = true, .Write = false, .Preserve = false});
+    auto [texZero, inserted1] = table.FindOrEmplace({.Texture = true, .Index = 0u, .Access = AccessFlags{202u}, .Read = true, .Write = false, .Preserve = false});
     ASSERT_TRUE(inserted0 && inserted1);
     EXPECT_NE(bufHighBit, texZero);
     EXPECT_TRUE(table.AccessBuckets.empty());
@@ -3947,7 +4938,7 @@ TEST(RDG, AccessTableSlotBucketsDistinguishHighBitBufferFromTextureZeroAndRespec
 
     // 填满线性阈值 16 项：保持 AccessBuckets 为空且容量为 0。
     for (uint32_t i = 0; i < 14; ++i) {
-        auto [entry, inserted] = table.FindOrEmplace({false, 1000u + i, 300u + i, true, false, false});
+        auto [entry, inserted] = table.FindOrEmplace({.Texture = false, .Index = 1000u + i, .Access = AccessFlags{300u + i}, .Read = true, .Write = false, .Preserve = false});
         ASSERT_TRUE(inserted);
         ASSERT_NE(entry, nullptr);
     }
@@ -3956,38 +4947,38 @@ TEST(RDG, AccessTableSlotBucketsDistinguishHighBitBufferFromTextureZeroAndRespec
     EXPECT_EQ(table.AccessBuckets.capacity(), 0u);
     ASSERT_TRUE(table.Find(false, 0x80000000u));
     ASSERT_TRUE(table.Find(true, 0u));
-    EXPECT_EQ(table.Find(false, 0x80000000u)->State, 101u);
-    EXPECT_EQ(table.Find(true, 0u)->State, 202u);
+    EXPECT_EQ(table.Find(false, 0x80000000u)->Access.value(), 101u);
+    EXPECT_EQ(table.Find(true, 0u)->Access.value(), 202u);
 
     // 跨过 16 -> 17 项建桶阈值：分配 64 桶，最高位缓冲与 0 号纹理依然完全独立。
-    auto [entry17, inserted17] = table.FindOrEmplace({true, 1u, 401u, true, false, false});
+    auto [entry17, inserted17] = table.FindOrEmplace({.Texture = true, .Index = 1u, .Access = AccessFlags{401u}, .Read = true, .Write = false, .Preserve = false});
     ASSERT_TRUE(inserted17);
     ASSERT_NE(entry17, nullptr);
     EXPECT_EQ(table.Accesses.size(), 17u);
     EXPECT_EQ(table.AccessBuckets.size(), 64u);
     ASSERT_TRUE(table.Find(false, 0x80000000u));
     ASSERT_TRUE(table.Find(true, 0u));
-    EXPECT_EQ(table.Find(false, 0x80000000u)->State, 101u);
-    EXPECT_EQ(table.Find(true, 0u)->State, 202u);
+    EXPECT_EQ(table.Find(false, 0x80000000u)->Access.value(), 101u);
+    EXPECT_EQ(table.Find(true, 0u)->Access.value(), 202u);
     EXPECT_FALSE(table.Find(true, 0x80000000u));
     EXPECT_FALSE(table.Find(false, 0u));
 
     // 重复查找返回已有槽位且不插入。
-    auto [dupHigh, dupInserted] = table.FindOrEmplace({false, 0x80000000u, 999u, false, true, true});
+    auto [dupHigh, dupInserted] = table.FindOrEmplace({.Texture = false, .Index = 0x80000000u, .Access = AccessFlags{999u}, .Read = false, .Write = true, .Preserve = true});
     EXPECT_FALSE(dupInserted);
-    EXPECT_EQ(dupHigh->State, 101u);
+    EXPECT_EQ(dupHigh->Access.value(), 101u);
     EXPECT_EQ(table.Accesses.size(), 17u);
 
     // 填至 32 项仍保持 64 桶（装载率 32/64 = 1/2）。
     for (uint32_t i = 0; i < 15; ++i) {
-        auto [_, inserted] = table.FindOrEmplace({true, 100u + i, 500u + i, true, false, false});
+        auto [_, inserted] = table.FindOrEmplace({.Texture = true, .Index = 100u + i, .Access = AccessFlags{500u + i}, .Read = true, .Write = false, .Preserve = false});
         ASSERT_TRUE(inserted);
     }
     EXPECT_EQ(table.Accesses.size(), 32u);
     EXPECT_EQ(table.AccessBuckets.size(), 64u);
 
     // 跨过 32 -> 33 项首次扩桶重哈希（64 -> 128 桶），扩桶前后全部记录均可精确命中。
-    auto [entry33, inserted33] = table.FindOrEmplace({false, 0x80000001u, 601u, true, false, false});
+    auto [entry33, inserted33] = table.FindOrEmplace({.Texture = false, .Index = 0x80000001u, .Access = AccessFlags{601u}, .Read = true, .Write = false, .Preserve = false});
     ASSERT_TRUE(inserted33);
     ASSERT_NE(entry33, nullptr);
     EXPECT_EQ(table.Accesses.size(), 33u);
@@ -3995,18 +4986,18 @@ TEST(RDG, AccessTableSlotBucketsDistinguishHighBitBufferFromTextureZeroAndRespec
     ASSERT_TRUE(table.Find(false, 0x80000000u));
     ASSERT_TRUE(table.Find(true, 0u));
     ASSERT_TRUE(table.Find(false, 0x80000001u));
-    EXPECT_EQ(table.Find(false, 0x80000000u)->State, 101u);
-    EXPECT_EQ(table.Find(true, 0u)->State, 202u);
-    EXPECT_EQ(table.Find(false, 0x80000001u)->State, 601u);
+    EXPECT_EQ(table.Find(false, 0x80000000u)->Access.value(), 101u);
+    EXPECT_EQ(table.Find(true, 0u)->Access.value(), 202u);
+    EXPECT_EQ(table.Find(false, 0x80000001u)->Access.value(), 601u);
     for (uint32_t i = 0; i < 14; ++i) {
         const auto found = table.Find(false, 1000u + i);
         ASSERT_TRUE(found);
-        EXPECT_EQ(found->State, 300u + i);
+        EXPECT_EQ(found->Access.value(), 300u + i);
     }
     for (uint32_t i = 0; i < 15; ++i) {
         const auto found = table.Find(true, 100u + i);
         ASSERT_TRUE(found);
-        EXPECT_EQ(found->State, 500u + i);
+        EXPECT_EQ(found->Access.value(), 500u + i);
     }
 }
 
@@ -4031,14 +5022,14 @@ TEST_F(RDGExecutionTest, DensePassCrossesBucketBuildAndRehashThresholdsAndResolv
 
     _setup = [&](RDGBuilder& graph) {
         const auto color = graph.CreateTexture(ColorDescriptor());
-        const auto undeclared = graph.ImportTexture(&undeclaredTex, TextureState::ShaderRead);
+        const auto undeclared = graph.ImportTexture(&undeclaredTex, TextureSyncState::ShaderRead());
         array<RDGBufferHandle, kBufferCount> bufHandles{};
         array<RDGTextureHandle, kTextureCount> texHandles{};
         for (uint32_t i = 0; i < kBufferCount; ++i) {
-            bufHandles[i] = graph.ImportBuffer(buffers[i].get(), BufferState::Common, BufferState::Common);
+            bufHandles[i] = graph.ImportBuffer(buffers[i].get(), BufferSyncState::Common(), BufferSyncState::Common());
         }
         for (uint32_t i = 0; i < kTextureCount; ++i) {
-            texHandles[i] = graph.ImportTexture(textures[i].get(), TextureState::ShaderRead, TextureState::ShaderRead);
+            texHandles[i] = graph.ImportTexture(textures[i].get(), TextureSyncState::ShaderRead(), TextureSyncState::ShaderRead());
         }
 
         struct PassData {
@@ -4068,12 +5059,12 @@ TEST_F(RDGExecutionTest, DensePassCrossesBucketBuildAndRehashThresholdsAndResolv
             });
         // 1 个颜色附件 + 24 个 Buffer + 24 个 Texture = 49 项独立访问，越过 16->17 与 32->33（64->128 桶）。
         pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store);
-        for (uint32_t i = 0; i < 8; ++i) pass.ReadTexture(texHandles[i], TextureState::ShaderRead);
-        for (uint32_t i = 0; i < kBufferCount; ++i) pass.ReadBuffer(bufHandles[i], BufferState::Vertex);
-        for (uint32_t i = 8; i < kTextureCount; ++i) pass.ReadTexture(texHandles[i], TextureState::ShaderRead);
+        for (uint32_t i = 0; i < 8; ++i) pass.ReadTexture(texHandles[i], TextureSyncState::ShaderRead());
+        for (uint32_t i = 0; i < kBufferCount; ++i) pass.ReadBuffer(bufHandles[i], BufferSyncState::Vertex());
+        for (uint32_t i = 8; i < kTextureCount; ++i) pass.ReadTexture(texHandles[i], TextureSyncState::ShaderRead());
         // 扩桶重哈希后再对早期登记（< 16 项时）的 Buffer 声明只读状态合并，与对早期 Texture 重复读。
-        pass.ReadBuffer(bufHandles[0], BufferState::ShaderRead);
-        pass.ReadTexture(texHandles[0], TextureState::ShaderRead);
+        pass.ReadBuffer(bufHandles[0], BufferSyncState::ShaderRead());
+        pass.ReadTexture(texHandles[0], TextureSyncState::ShaderRead());
         graph.MarkOutput(color);
     };
 
@@ -4086,7 +5077,7 @@ TEST_F(RDGExecutionTest, DensePassCrossesBucketBuildAndRehashThresholdsAndResolv
     for (const auto& barrier : _trace.Barriers) {
         if (const auto* bufBarrier = std::get_if<BarrierBufferDescriptor>(&barrier)) {
             if (bufBarrier->Target == buffers[0].get() &&
-                bufBarrier->After == (BufferState::Vertex | BufferState::ShaderRead)) {
+                bufBarrier->After == (MergeReadOnlyBufferSync(BufferSyncState::Vertex(), BufferSyncState::ShaderRead()))) {
                 sawMergedBufferState = true;
             }
         }
@@ -4107,7 +5098,7 @@ TEST_F(RDGExecutionTest, BucketedComputePassReadThenWriteSameUavMergesWriteFlagA
         const auto output = graph.CreateBuffer({.Size = 16, .Usage = BufferUse::UnorderedAccess});
         array<RDGBufferHandle, kPaddingBuffers> padHandles{};
         for (uint32_t i = 0; i < kPaddingBuffers; ++i) {
-            padHandles[i] = graph.ImportBuffer(padding[i].get(), BufferState::ShaderRead);
+            padHandles[i] = graph.ImportBuffer(padding[i].get(), BufferSyncState::ShaderRead());
         }
 
         struct TraceData {
@@ -4119,19 +5110,19 @@ TEST_F(RDGExecutionTest, BucketedComputePassReadThenWriteSameUavMergesWriteFlagA
             return true;
         };
 
-        graph.AddComputePass("init", TraceData{&_trace, "init"}, record).WriteBuffer(uav, BufferState::UnorderedAccess);
+        graph.AddComputePass("init", TraceData{&_trace, "init"}, record).WriteBuffer(uav);
 
         // 不设 NeverCull：仅当同状态 Read + Write 正确合并 Write=true 并成为 LastWriter 时，该 Pass 才会被保留。
         auto update = graph.AddComputePass("update", TraceData{&_trace, "update"}, record);
         for (const auto handle : padHandles) {
-            update.ReadBuffer(handle, BufferState::ShaderRead);
+            update.ReadBuffer(handle, BufferSyncState::ShaderRead());
         }
-        update.ReadBuffer(uav, BufferState::UnorderedAccess);
-        update.WriteBuffer(uav, BufferState::UnorderedAccess);
+        update.ReadBuffer(uav, BufferSyncState::StorageRead(PipelineStage::ComputeShader));
+        update.WriteBuffer(uav);
 
         graph.AddComputePass("consumer", TraceData{&_trace, "consumer"}, record)
-            .ReadBuffer(uav, BufferState::ShaderRead)
-            .WriteBuffer(output, BufferState::UnorderedAccess);
+            .ReadBuffer(uav, BufferSyncState::ShaderRead())
+            .WriteBuffer(output);
         graph.MarkOutput(output);
     };
 
@@ -4149,7 +5140,7 @@ TEST(RDG, Sparse1024CopyPassesReadingHighIndexBufferDoNotAllocateBuckets) {
         tables.reserve(1024);
         for (uint32_t i = 0; i < 1024; ++i) {
             auto& table = tables.emplace_back(&arena);
-            auto [entry, inserted] = table.FindOrEmplace({false, 4095u, static_cast<uint32_t>(BufferState::CopySource), true, false, false});
+            auto [entry, inserted] = table.FindOrEmplace({.Index = 4095u, .Stages = PipelineStage::Copy, .Access = AccessFlag::CopyRead, .Read = true});
             ASSERT_TRUE(inserted && entry != nullptr);
             EXPECT_TRUE(table.AccessBuckets.empty());
             EXPECT_EQ(table.AccessBuckets.capacity(), 0u);
@@ -4188,11 +5179,11 @@ TEST(RDG, Sparse1024CopyPassesReadingHighIndexBufferDoNotAllocateBuckets) {
             auto& slot = scheduler->BeginFrame();
             RDGBuilder graph{slot};
             RDGBufferHandle target;
-            if (!readHighIndex) target = graph.ImportBuffer(&sharedBuf, BufferState::CopySource);
+            if (!readHighIndex) target = graph.ImportBuffer(&sharedBuf, BufferSyncState::CopySource());
             for (uint32_t i = 0; i < 4095; ++i) {
                 (void)graph.CreateBuffer({.Size = 64, .Usage = BufferUse::CopySource});
             }
-            if (readHighIndex) target = graph.ImportBuffer(&sharedBuf, BufferState::CopySource);
+            if (readHighIndex) target = graph.ImportBuffer(&sharedBuf, BufferSyncState::CopySource());
             ASSERT_EQ(target.Index, readHighIndex ? 4095u : 0u);
             for (uint32_t i = 0; i < 1024; ++i) {
                 graph.AddCopyPass("sparse_copy", &executedCount, +[](uint32_t* const& counter, RDGCopyPassContext&) noexcept {
@@ -4233,8 +5224,8 @@ TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
         RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
         FakeBuffer src{32, BufferUse::CopySource};
         FakeBuffer dst{32, BufferUse::CopyDestination};
-        const auto s = graph.ImportBuffer(&src, BufferState::Common);
-        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        const auto s = graph.ImportBuffer(&src, BufferSyncState::Common());
+        const auto d = graph.ImportBuffer(&dst, BufferSyncState::Common());
         graph.CopyBuffer(s, 0, d, 0, 16);
         graph.CopyBuffer(s, 0, d, 0, 0);
         graph.MarkOutput(d);
@@ -4244,7 +5235,7 @@ TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
     {
         RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
         FakeBuffer both{32, BufferUse::CopySource | BufferUse::CopyDestination};
-        const auto h = graph.ImportBuffer(&both, BufferState::Common);
+        const auto h = graph.ImportBuffer(&both, BufferSyncState::Common());
         graph.CopyBuffer(h, 0, h, 16, 16);
         EXPECT_FALSE(graph.Compile());
         scheduler->RunFrame();
@@ -4253,8 +5244,8 @@ TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
         RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
         FakeBuffer src{32, BufferUse::CopySource};
         FakeBuffer dst{32, BufferUse::CopyDestination};
-        const auto s = graph.ImportBuffer(&src, BufferState::Common);
-        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        const auto s = graph.ImportBuffer(&src, BufferSyncState::Common());
+        const auto d = graph.ImportBuffer(&dst, BufferSyncState::Common());
         graph.CopyBuffer(s, 2, d, 0, 16);
         EXPECT_FALSE(graph.Compile());
         scheduler->RunFrame();
@@ -4262,7 +5253,7 @@ TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
     {
         RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
         FakeBuffer dst{32, BufferUse::CopyDestination};
-        const auto d = graph.ImportBuffer(&dst, BufferState::Common);
+        const auto d = graph.ImportBuffer(&dst, BufferSyncState::Common());
         const array<BufferRange, 1> ranges{BufferRange{0, 20}};
         const array<RDGBufferUploadDestination, 1> dests{RDGBufferUploadDestination{d, ranges}};
         const array<byte, 16> small{};
@@ -4274,8 +5265,8 @@ TEST(RDG, CopyBufferAndUploadBuffersValidateRangesAlignmentAndUsage) {
         RDGBuilder graph{scheduler->BeginFrame(), RDGDeviceConstraints{.BufferCopyAlignment = 4}};
         FakeBuffer a{64, BufferUse::CopyDestination};
         FakeBuffer b{64, BufferUse::CopyDestination};
-        const auto ha = graph.ImportBuffer(&a, BufferState::Common);
-        const auto hb = graph.ImportBuffer(&b, BufferState::Common);
+        const auto ha = graph.ImportBuffer(&a, BufferSyncState::Common());
+        const auto hb = graph.ImportBuffer(&b, BufferSyncState::Common());
         const array<BufferRange, 2> rangesA{BufferRange{0, 16}, BufferRange{32, 16}};
         const array<BufferRange, 1> rangesB{BufferRange{8, 16}};
         const array<RDGBufferUploadDestination, 2> dests{
@@ -4316,9 +5307,9 @@ TEST_F(RDGExecutionTest, ScatterUploadBuffersAndCopyBufferEmitExpectedCopiesAndB
     };
     RunGraph();
     EXPECT_EQ(_trace.Copies, 5u);
-    EXPECT_EQ(a->GetSubmittedState(), BufferStates{BufferState::Common});
-    EXPECT_EQ(b->GetSubmittedState(), BufferStates{BufferState::Common});
-    EXPECT_EQ(c->GetSubmittedState(), BufferStates{BufferState::Common});
+    EXPECT_EQ(a->GetSubmittedState(), BufferSyncState::Common());
+    EXPECT_EQ(b->GetSubmittedState(), BufferSyncState::Common());
+    EXPECT_EQ(c->GetSubmittedState(), BufferSyncState::Common());
     _scheduler->WaitIdle();
 }
 

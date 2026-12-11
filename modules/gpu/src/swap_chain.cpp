@@ -57,8 +57,6 @@ bool HdrMetadataDescriptor::IsValid() const noexcept {
            std::isfinite(MaxFrameAverageLightLevel) && MaxFrameAverageLightLevel >= 0;
 }
 
-GpuObjectTags SwapChain::GetTag() const noexcept { return GpuObjectTag::SwapChain; }
-
 std::string_view format_as(NativeSurfaceType value) noexcept {
     return EnumNameOr(value);
 }

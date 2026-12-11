@@ -12,8 +12,10 @@
 #include <radray/logger.h>
 #include <radray/profiler.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/platform.h>
+#include <radray/ring_buffer.h>
 #include <radray/scope_guard.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/frame_slot.h>
@@ -36,58 +38,6 @@ namespace radray {
 namespace detail::surface_presenter {
 using Code = gpu::SwapChainResultCode;
 
-template <class T>
-class SmallRing {
-public:
-    bool Empty() const noexcept { return _count == 0; }
-    size_t Size() const noexcept { return _count; }
-    T& Front() noexcept { return _data[_head]; }
-    const T& Front() const noexcept { return _data[_head]; }
-    const T& operator[](size_t index) const noexcept { return _data[(_head + index) & (_data.size() - 1)]; }
-
-    void PushBack(T value) {
-        if (_count == _data.size()) Grow();
-        _data[(_head + _count) & (_data.size() - 1)] = std::move(value);
-        ++_count;
-    }
-
-    void PopFront() noexcept {
-        _head = (_head + 1) & (_data.size() - 1);
-        --_count;
-    }
-
-    void PopFrontN(size_t n) noexcept {
-        _head = (_head + n) & (_data.size() - 1);
-        _count -= n;
-    }
-
-    void Clear() noexcept {
-        _head = 0;
-        _count = 0;
-    }
-
-    template <class Fn>
-    void ForEachSpan(Fn&& fn) const noexcept {
-        if (_count == 0) return;
-        const size_t cap = _data.size();
-        const size_t first = std::min(_count, cap - _head);
-        fn(std::span<const T>{_data.data() + _head, first});
-        if (_count > first) fn(std::span<const T>{_data.data(), _count - first});
-    }
-
-private:
-    void Grow() {
-        const size_t newCap = _data.empty() ? size_t{8} : _data.size() * 2;
-        vector<T> next(newCap);
-        for (size_t i = 0; i < _count; ++i) next[i] = std::move(_data[(_head + i) & (_data.size() - 1)]);
-        _data = std::move(next);
-        _head = 0;
-    }
-
-    vector<T> _data;
-    size_t _head{0};
-    size_t _count{0};
-};
 }  // namespace detail::surface_presenter
 
 namespace {
@@ -360,7 +310,7 @@ struct VulkanReleaseSemaphore {
 struct VulkanChainState {
     gpu::vulkan::SwapChainVulkan* Native;
     vector<VulkanReleaseSemaphore> ReleaseSemaphores;
-    SmallRing<VkFence> PendingFences;
+    RingBuffer<VkFence> PendingFences;
     vector<VkFence> FreeFences;
     uint64_t LastId{};
     bool UsePresentWait{};
@@ -464,16 +414,18 @@ VkResult VulkanChainState::AcquirePresentFence(VkFence& fence) noexcept {
 }
 
 bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
+    const auto extension = device.GetExtension<gpu::VulkanExtension>();
+    if (!extension) return false;
     const auto count = Native->GetBackBufferCount();
     ReleaseSemaphores.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        auto owner = device.CreateVulkanBinarySemaphore();
+        auto owner = extension->CreateBinarySemaphore();
         if (!owner) return false;
         auto* semaphore = static_cast<gpu::VulkanBinarySemaphore*>(gpu::detail::UnwrapValidationObject(owner.Get()).Get());
         if (!semaphore) return false;
         auto native = gpu::vulkan::VulkanBinarySemaphoreVulkan::From(*semaphore);
         if (!native || !native->IsValid() || native->Native->Device != Native->Device) return false;
-        // 借用原生包装对象。Owner 覆盖整代，Present 时仍检查底层信号量是否有效。
+        // 此处检查并借用原生信号量，Owner 保活至本代交换链退役。
         ReleaseSemaphores.push_back({owner.Release(), native.Get()});
     }
     return true;
@@ -483,11 +435,11 @@ gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t l
     auto& device = *Native->Device;
     uint64_t presentId{};
     if (Native->Config.LowLatency && latencyId) {
+        if (latencyId <= LastId) return {.Status = gpu::SwapChainResultCode::InvalidArgument};
         presentId = latencyId;
-        LastId = latencyId;
     } else if (UsePresentWait && (Native->Config.Wait2 || device.PresentWait)) {
         if (LastId == std::numeric_limits<uint64_t>::max()) RADRAY_ABORT("Vulkan present IDs exhausted");
-        presentId = ++LastId;
+        presentId = LastId + 1;
     }
     VkFence fence{};
     if (device.SwapChainMaintenance) {
@@ -501,6 +453,7 @@ gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t l
     const bool success = result.Status == Code::Ok || result.Status == Code::Suboptimal;
     // OUT_OF_DATE 与 SURFACE_LOST 仍入队等待信号量和呈现围栏。只有成功提交的 ID 可用于节流。
     if (success || result.Status == Code::OutOfDate || result.Status == Code::SurfaceLost) {
+        if (presentId) LastId = presentId;
         HadQueuedPresent = true;
         if (fence) PendingFences.PushBack(fence);
     } else if (fence) {
@@ -630,7 +583,7 @@ struct SurfacePacer::SharedState {
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
     Nullable<gpu::vulkan::SwapChainVulkan*> Chain{nullptr};
-    detail::surface_presenter::SmallRing<uint64_t> SuccessfulIds;
+    RingBuffer<uint64_t> SuccessfulIds;
     bool ActiveVkWaiter{};
 #endif
 
@@ -729,6 +682,9 @@ struct SurfacePacer::SharedState {
                 while (!SuccessfulIds.Empty() && SuccessfulIds.Front() <= id) SuccessfulIds.PopFront();
             return gpu::vulkan::GetPresentStatus(vr);
         }
+#else
+        // DXGI applies the latency limit to the swap chain when it is configured.
+        (void)latency;
 #endif
         return Code::Ok;
     }
@@ -982,7 +938,7 @@ public:
         if (self.ImageIndex < self.DefaultViews.size()) {
             const auto& fast = self.DefaultViews[self.ImageIndex];
             if (fast.View && fast.Target == desc.Target && fast.Desc.Range == desc.Range &&
-                fast.Desc.Dim == desc.Dim && fast.Desc.Format == desc.Format && fast.Desc.Usage == desc.Usage) {
+                fast.Desc.Dim == desc.Dim && fast.Desc.Format == desc.Format && fast.Desc.Usage == desc.Usage && fast.Desc.PixelLocalLayout == desc.PixelLocalLayout) {
                 RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewHits);
                 RADRAY_PROFILE_PLOT("RadRay.SurfacePresenter.Views.Hits", static_cast<int64_t>(self.BackBufferViewHits));
                 return fast.View;
@@ -990,7 +946,7 @@ public:
         }
         for (const auto& owner : self.Views) {
             const auto d = owner->GetDesc();
-            if (d.Target == desc.Target && d.Range == desc.Range && d.Dim == desc.Dim && d.Format == desc.Format && d.Usage == desc.Usage) {
+            if (d.Target == desc.Target && d.Range == desc.Range && d.Dim == desc.Dim && d.Format == desc.Format && d.Usage == desc.Usage && d.PixelLocalLayout == desc.PixelLocalLayout) {
                 if (self.ImageIndex < self.DefaultViews.size() && !self.DefaultViews[self.ImageIndex].View)
                     self.DefaultViews[self.ImageIndex] = {desc.Target, owner.get(), desc};
                 RADRAY_PROFILE_COUNTER_INC(self.BackBufferViewHits);
@@ -1112,10 +1068,12 @@ void SurfacePresenter::State::RetireChain(bool hasSuccessor) noexcept {
 }
 
 bool SurfacePresenter::State::AllocateSemaphores(vector<unique_ptr<gpu::VulkanBinarySemaphore>>& result, uint32_t count) noexcept {
+    const auto extension = Device.GetDevice().GetExtension<gpu::VulkanExtension>();
+    if (!extension) return false;
     vector<unique_ptr<gpu::VulkanBinarySemaphore>> semaphores;
     semaphores.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        auto semaphore = Device.GetDevice().CreateVulkanBinarySemaphore();
+        auto semaphore = extension->CreateBinarySemaphore();
         if (!semaphore) return false;
         semaphores.push_back(semaphore.Release());
     }
@@ -1274,7 +1232,8 @@ void SurfacePresenter::State::Cancel() noexcept {
             if (!Device.GetDevice().IsDeviceLost()) RADRAY_ABORT("Failed to reserve surface cancellation fence");
             return;
         }
-        if (Device.GetQueue().Submit({.SignalFences = {&*signal, 1}, .VulkanWaitSemaphores = {&wait, 1}}))
+        const auto extension = Device.GetDevice().GetExtension<gpu::VulkanExtension>();
+        if (extension && extension->Submit(&Device.GetQueue(), {.SignalFences = {&*signal, 1}}, {.WaitSemaphores = {&wait, 1}}))
             signal->Target->Wait(signal->Value);
         else if (!Device.GetDevice().IsDeviceLost())
             RADRAY_ABORT("Failed to consume acquired surface semaphore");
@@ -1307,7 +1266,7 @@ uint32_t SurfaceFrame::GetWidth() const noexcept { return _owner ? GetTexture()-
 uint32_t SurfaceFrame::GetHeight() const noexcept { return _owner ? GetTexture()->GetDesc().Height : 0; }
 gpu::TextureFormat SurfaceFrame::GetFormat() const noexcept { return _owner ? GetTexture()->GetDesc().Format : gpu::TextureFormat::UNKNOWN; }
 
-RDGTextureHandle SurfaceFrame::ImportToGraph(RDGBuilder& graph, gpu::TextureState initialState) {
+RDGTextureHandle SurfaceFrame::ImportToGraph(RDGBuilder& graph, gpu::TextureSyncState initialState) {
     if (!_owner) RADRAY_ABORT("SurfaceFrame: empty token");
     auto& state = *_owner->_state;
     const auto& slot = graph.GetFrameSlot();

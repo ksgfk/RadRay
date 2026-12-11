@@ -188,8 +188,8 @@ void CSMain() {
     writeManifest(false);
     ASSERT_EQ(RunCli(), 0);
 
-    auto dxDecoded = DecodeDxilShaderArtifact(dxBytes, {ShaderTarget::DXIL, dxEnv.GpuArtifact, kShaderToolchainIdentity});
-    auto vkDecoded = DecodeSpirvShaderArtifact(vkBytes, {ShaderTarget::SPIRV, vkEnv.GpuArtifact, kShaderToolchainIdentity});
+    auto dxDecoded = DecodeDxilShaderArtifact(dxBytes, {ShaderTarget::DXIL, dxEnv.GpuArtifact, ShaderToolchainIdentityForSchema(dxEnv.SchemaVersion)});
+    auto vkDecoded = DecodeSpirvShaderArtifact(vkBytes, {ShaderTarget::SPIRV, vkEnv.GpuArtifact, ShaderToolchainIdentityForSchema(vkEnv.SchemaVersion)});
     ASSERT_TRUE(dxDecoded.Succeeded() && vkDecoded.Succeeded());
     ShaderReflectionPolicy expectedPolicy;
     expectedPolicy.PushConstants.push_back({.Name = "SharedPush", .PushId = 1, .PromoteDxilCBufferToRootConstants = true});

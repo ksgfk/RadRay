@@ -7,8 +7,8 @@
 namespace radray::gpu::vulkan {
 namespace {
 Nullable<SwapChainVulkan*> LatencyChain(SwapChain* chain, DeviceVulkan* device) noexcept {
-    auto* vk = dynamic_cast<SwapChainVulkan*>(chain);
-    return vk && vk->Device == device && vk->SleepSemaphore && vk->IsValid() && !device->IsDeviceLost() ? vk : nullptr;
+    auto* vk = static_cast<SwapChainVulkan*>(chain);
+    return vk->SleepSemaphore && !device->IsDeviceLost() ? vk : nullptr;
 }
 }  // namespace
 
@@ -40,7 +40,7 @@ SwapChainResultCode LowLatencyVulkan::Sleep(SwapChain* chain, std::optional<uint
 
 void LowLatencyVulkan::SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarker marker) noexcept {
     auto vk = LatencyChain(chain, _device);
-    if (!vk || !frameId || marker > LatencyMarker::TriggerFlash) return;
+    if (!vk) return;
     VkSetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, nullptr, frameId, static_cast<VkLatencyMarkerNV>(marker)};
     _device->Ftb.vkSetLatencyMarkerNV(_device->Device, vk->Chain, &info);
 }

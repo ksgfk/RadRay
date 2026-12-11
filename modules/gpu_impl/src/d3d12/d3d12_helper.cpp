@@ -1,6 +1,11 @@
 #include <radray/gpu_impl/backend/d3d12_helper.h>
 
+#include <directx/d3d12.h>
+#include <directx/d3d12sdklayers.h>
+
 #include <radray/logger.h>
+#include <radray/gpu/types.h>
+#include <radray/types.h>
 #include <radray/utility.h>
 #include <radray/text_encoding.h>
 
@@ -267,6 +272,20 @@ DXGI_FORMAT FormatToTypeless(DXGI_FORMAT fmt) noexcept {
     return DXGI_FORMAT_UNKNOWN;
 }
 
+DXGI_FORMAT MapTexturePlaneFormat(const TextureViewDescriptor& desc, uint32_t plane) noexcept {
+    if (plane == 1) {
+        return desc.Target->GetDesc().Format == TextureFormat::D24_UNORM_S8_UINT
+                   ? DXGI_FORMAT_X24_TYPELESS_G8_UINT
+                   : DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    }
+    return MapShaderResourceType(desc.Format);
+}
+
+DXGI_FORMAT MapTextureViewFormat(const TextureViewDescriptor& desc, TextureAspects aspects) noexcept {
+    if (desc.Usage != TextureViewUsage::Resource) return MapType(desc.Format);
+    return MapTexturePlaneFormat(desc, aspects == TextureAspect::Stencil ? 1 : 0);
+}
+
 DXGI_FORMAT MapShaderResourceType(TextureFormat v) noexcept {
     DXGI_FORMAT fmt = MapType(v);
     switch (v) {
@@ -521,11 +540,6 @@ D3D12_BLEND MapBlendAlpha(BlendFactor v) noexcept {
     Unreachable();
 }
 
-std::optional<D3D12_COLOR_WRITE_ENABLE> MapColorWrites(ColorWrites v) noexcept {
-    if (v.value() & ~uint32_t(ColorWrite::All)) return std::nullopt;
-    return static_cast<D3D12_COLOR_WRITE_ENABLE>(v.value());
-}
-
 D3D12_COMPARISON_FUNC MapType(CompareFunction v) noexcept {
     switch (v) {
         case CompareFunction::Never: return D3D12_COMPARISON_FUNC_NEVER;
@@ -562,78 +576,59 @@ D3D12_INDEX_BUFFER_STRIP_CUT_VALUE MapType(IndexFormat v) noexcept {
     Unreachable();
 }
 
-D3D12_RESOURCE_STATES MapType(BufferStates v) noexcept {
+namespace {
+D3D12_RESOURCE_STATES ShaderResourceState(PipelineStages stages, D3D12_COMMAND_LIST_TYPE type) noexcept {
+    using enum PipelineStage;
+    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (stages & (AllCommands | AllGraphics)) return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    const bool pixel = stages.HasFlag(PixelShader);
+    const bool other = bool(stages & (VertexShader | ComputeShader));
+    if (pixel == other) return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    return pixel ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+}
+}  // namespace
+
+D3D12_RESOURCE_STATES LegacyBufferStateD3D12(BufferSyncState state, D3D12_COMMAND_LIST_TYPE type) noexcept {
+    using enum AccessFlag;
+    const auto access = state.Access;
+    if (access & (StorageRead | ShaderWrite)) return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (access & (CopyWrite | HostRead)) return D3D12_RESOURCE_STATE_COPY_DEST;
     D3D12_RESOURCE_STATES result = D3D12_RESOURCE_STATE_COMMON;
-    if (v.HasFlag(BufferState::CopySource)) {
-        result |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-    }
-    if (v.HasFlag(BufferState::CopyDestination)) {
-        result |= D3D12_RESOURCE_STATE_COPY_DEST;
-    }
-    if (v.HasFlag(BufferState::Index)) {
-        result |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
-    }
-    if (v.HasFlag(BufferState::Vertex) || v.HasFlag(BufferState::CBuffer)) {
-        result |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    }
-    if (v.HasFlag(BufferState::ShaderRead)) {
-        result |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    }
-    if (v.HasFlag(BufferState::UnorderedAccess)) {
-        result |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-    if (v.HasFlag(BufferState::Indirect)) {
-        result |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    }
+    if (access.HasFlag(CopyRead)) result |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (access.HasFlag(IndexRead)) result |= D3D12_RESOURCE_STATE_INDEX_BUFFER;
+    if (access & (VertexRead | ConstantRead)) result |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    if (access.HasFlag(IndirectRead)) result |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    if (access.HasFlag(ShaderRead)) result |= ShaderResourceState(state.Stages, type);
     return result;
 }
 
-D3D12_RESOURCE_STATES MapType(TextureStates v) noexcept {
-    D3D12_RESOURCE_STATES result = D3D12_RESOURCE_STATE_COMMON;
-    if (v.HasFlag(TextureState::Present)) {
-        result |= D3D12_RESOURCE_STATE_PRESENT;
+D3D12_RESOURCE_STATES LegacyTextureStateD3D12(TextureSyncState state, TextureAspect aspect, D3D12_COMMAND_LIST_TYPE type) noexcept {
+    using enum TextureLayout;
+    switch (TextureSyncForAspect(state, aspect).Layout) {
+        case Undefined:
+        case Common: return D3D12_RESOURCE_STATE_COMMON;
+        case Present: return D3D12_RESOURCE_STATE_PRESENT;
+        case CopySource: return D3D12_RESOURCE_STATE_COPY_SOURCE;
+        case CopyDest: return D3D12_RESOURCE_STATE_COPY_DEST;
+        case ShaderRead: return ShaderResourceState(state.Stages, type);
+        case RenderTarget: return D3D12_RESOURCE_STATE_RENDER_TARGET;
+        case DepthStencilRead: {
+            auto result = D3D12_RESOURCE_STATE_DEPTH_READ;
+            if (state.Access.HasFlag(AccessFlag::ShaderRead)) result |= ShaderResourceState(state.Stages, type);
+            if (state.Access.HasFlag(AccessFlag::PixelLocalRead)) result |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            return result;
+        }
+        case DepthStencilWrite: return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        case UnorderedAccess: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        case ResolveSource: return D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        case ResolveDest:
+        case AttachmentResolveDest: return D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        case PixelLocalRead:
+            return aspect == TextureAspect::Color ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        case DepthReadStencilWrite:
+        case DepthWriteStencilRead: RADRAY_ABORT("Mixed depth/stencil transitions require a single plane");
     }
-    if (v.HasFlag(TextureState::CopySource)) {
-        result |= D3D12_RESOURCE_STATE_COPY_SOURCE;
-    }
-    if (v.HasFlag(TextureState::CopyDestination)) {
-        result |= D3D12_RESOURCE_STATE_COPY_DEST;
-    }
-    if (v.HasFlag(TextureState::ShaderRead)) {
-        result |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    }
-    if (v.HasFlag(TextureState::RenderTarget)) {
-        result |= D3D12_RESOURCE_STATE_RENDER_TARGET;
-    }
-    if (v.HasFlag(TextureState::DepthRead)) {
-        result |= D3D12_RESOURCE_STATE_DEPTH_READ;
-    }
-    if (v.HasFlag(TextureState::DepthWrite)) {
-        result |= D3D12_RESOURCE_STATE_DEPTH_WRITE;
-    }
-    if (v.HasFlag(TextureState::UnorderedAccess)) {
-        result |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-    if (v.HasFlag(TextureState::ResolveSource)) {
-        result |= D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-    }
-    if (v.HasFlag(TextureState::ResolveDestination) || v.HasFlag(TextureState::AttachmentResolveDestination)) {
-        result |= D3D12_RESOURCE_STATE_RESOLVE_DEST;
-    }
-    return result;
-}
-
-D3D12_RESOURCE_STATES ResolveShaderResourceStatesD3D12(D3D12_RESOURCE_STATES states, ShaderStages stages, D3D12_COMMAND_LIST_TYPE type) noexcept {
-    constexpr auto shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    if (!(states & shader)) return states;
-    auto selected = D3D12_RESOURCE_STATE_COMMON;
-    if (stages) {
-        if (stages.HasFlag(ShaderStage::Pixel)) selected |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        if (stages & (ShaderStage::Vertex | ShaderStage::Compute)) selected |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    } else {
-        selected = type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : shader;
-    }
-    return (states & ~shader) | selected;
+    RADRAY_ABORT("Invalid texture layout");
 }
 
 bool AreResourceStatesSupportedD3D12(D3D12_RESOURCE_STATES states, D3D12_COMMAND_LIST_TYPE type) noexcept {
@@ -841,6 +836,9 @@ std::string_view format_as(D3D12_MESSAGE_CATEGORY v) noexcept {
         case D3D12_MESSAGE_CATEGORY_RESOURCE_MANIPULATION: return "RESOURCE_MANIPULATION";
         case D3D12_MESSAGE_CATEGORY_EXECUTION: return "EXECUTION";
         case D3D12_MESSAGE_CATEGORY_SHADER: return "SHADER";
+#if D3D12_SDK_VERSION >= 620
+        case D3D12_MESSAGE_CATEGORY_STATE_OBJECT_DATABASE: return "STATE_OBJECT_DATABASE";
+#endif
     }
     return "UNKNOWN";
 }

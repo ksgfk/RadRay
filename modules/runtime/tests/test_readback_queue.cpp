@@ -33,7 +33,7 @@ public:
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         auto next = Submitted + 1;
         plan.AddSignalFence(&Fence, next);
-        if (!slot.GetQueue().Submit(plan.Build())) return false;
+        if (!plan.Submit(slot.GetQueue())) return false;
         Submitted = next;
         Reads.MarkSubmitted(Submitted);
         return true;
@@ -75,8 +75,8 @@ TEST(AsyncReadbackQueue, MapsAtReservationAndInvalidatesAtConsumption) {
     StagingBufferPool staging{*gpu.Device, 64};
     DynamicBufferArena uploads{*gpu.Device, 64};
     RDGBuilder graph{slot};
-    const auto srcBuffer = graph.ImportBuffer(buffer.get(), gpu::BufferState::CopySource);
-    const auto srcTexture = graph.ImportTexture(texture.get(), gpu::TextureState::CopySource);
+    const auto srcBuffer = graph.ImportBuffer(buffer.get(), gpu::BufferSyncState::CopySource());
+    const auto srcTexture = graph.ImportTexture(texture.get(), gpu::TextureSyncState::CopySource());
     ASSERT_TRUE(reads.EnqueueReservedBuffer(graph, 1, srcBuffer));
     ASSERT_TRUE(reads.EnqueueReserved(graph, 2, srcTexture));
     auto compiled = graph.Compile();
@@ -113,7 +113,7 @@ TEST(AsyncReadbackQueue, CancelledGraphCannotPrepareAReusedRequestId) {
     StagingBufferPool staging{*gpu.Device, 64};
     DynamicBufferArena uploads{*gpu.Device, 64};
     const auto build = [&](RDGBuilder& graph, uint64_t size) {
-        auto handle = graph.ImportBuffer(source.get(), gpu::BufferState::CopySource);
+        auto handle = graph.ImportBuffer(source.get(), gpu::BufferSyncState::CopySource());
         EXPECT_TRUE(reads.EnqueueBuffer(graph, 7, handle, 0, size));
         return graph.Compile();
     };
@@ -157,7 +157,7 @@ TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffer
         void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
             Reads.BeginFrame();
             if (Size) {
-                EXPECT_TRUE(Reads.EnqueueBuffer(graph, 1, graph.ImportBuffer(&Source, gpu::BufferState::CopySource), 0, Size));
+                EXPECT_TRUE(Reads.EnqueueBuffer(graph, 1, graph.ImportBuffer(&Source, gpu::BufferSyncState::CopySource()), 0, Size));
             }
         }
         bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
@@ -276,7 +276,7 @@ TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
         }
         bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
             plan.AddSignalFence(&Fence, 1);
-            if (!slot.GetQueue().Submit(plan.Build())) return false;
+            if (!plan.Submit(slot.GetQueue())) return false;
             Reads.MarkSubmitted(1);
             return true;
         }

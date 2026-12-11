@@ -20,8 +20,12 @@
 #include <radray/allocator.h>
 #include <radray/intrusive_ptr.h>
 #include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <radray/gpu_impl/backend/vulkan_render_pass.h>
 #include <radray/gpu_impl/sampler_cache.h>
+#include <radray/gpu/bootstrap.h>
+#include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu/external_resource.h>
 
 namespace radray::gpu::vulkan {
@@ -39,8 +43,10 @@ class LegacySemaphoreVulkan;
 class TimelineSemaphoreVulkan;
 class BufferViewVulkan;
 class ImageVulkan;
+class ImageViewVulkan;
 class PipelineLayoutVulkan;
 class GraphicsPipelineVulkan;
+struct NativePipelineCacheVulkan;
 class ComputePipelineVulkan;
 class SamplerVulkan;
 
@@ -100,7 +106,6 @@ public:
 
     ~VMA() noexcept override;
 
-    GpuObjectTags GetTag() const noexcept override;
 
     bool IsValid() const noexcept override;
 
@@ -189,6 +194,7 @@ struct RenderPassDepthStencilAttachmentDescriptor {
 struct RenderPassExecutionKeyVulkan {
     InlineVector<RenderPassColorAttachmentDescriptor, 8> ColorAttachments;
     std::optional<RenderPassDepthStencilAttachmentDescriptor> DepthStencilAttachment;
+    LayoutKeyVulkan Layout{};
     static RenderPassExecutionKeyVulkan Build(const RenderPassBeginDescriptor& scope, const AttachmentSignature& signature);
     static RenderPassExecutionKeyVulkan Representative(const AttachmentSignature& signature);
     friend bool operator==(const RenderPassExecutionKeyVulkan&, const RenderPassExecutionKeyVulkan&) noexcept = default;
@@ -212,6 +218,7 @@ struct FramebufferKeyVulkan {
     uint32_t Width, Height, Layers;
     InlineVector<FramebufferAttachmentVulkan, 8> Attachments;
     InlineVector<TextureFormat, 8> Formats;
+    LayoutKeyVulkan Layout{};
     friend bool operator==(const FramebufferKeyVulkan&, const FramebufferKeyVulkan&) noexcept = default;
 };
 
@@ -223,16 +230,25 @@ struct FramebufferKeyHashVulkan {
     size_t operator()(const FramebufferKeyVulkan& key) const noexcept;
 };
 
-struct NativeRenderPassVulkan {
-    void Retain() noexcept;
-    void Release() noexcept;
+bool SupportsLayoutVulkan(VkImageLayout layout, VkImageUsageFlags usage, TextureAspects aspects, bool separate) noexcept;
+VkImageUsageFlags TextureUsageFlagsVulkan(TextureUses usage) noexcept;
+VkImageUsageFlags GetTextureUsageVulkan(Texture& texture) noexcept;
+VkImageUsageFlags GetViewUsageVulkan(TextureView& view) noexcept;
+VkImageLayout GetInputLayoutVulkan(TextureView& view) noexcept;
+
+VkRenderPass CreateNativeRenderPassVulkan(DeviceVulkan& device, const RenderPassDescriptionVulkan& desc);
+TextureViewUsage DepthViewUsageVulkan(const AttachmentReferenceVulkan& reference) noexcept;
+
+struct NativeRenderPassVulkan final : RenderPassReservation {
+    void Retain() noexcept override;
+    void Release() noexcept override;
 
     VulkanRenderPassCache* Cache;
     RenderPassExecutionKeyVulkan Key;
     VkRenderPass Native{VK_NULL_HANDLE};
     string Name;
     uint32_t Uses{0};
-    std::optional<list<NativeRenderPassVulkan*>::iterator> Idle;
+    list<NativeRenderPassVulkan*>::iterator Position;
 };
 
 struct NativeFramebufferVulkan {
@@ -244,7 +260,7 @@ struct NativeFramebufferVulkan {
     VkFramebuffer Native{VK_NULL_HANDLE};
     string Name;
     uint32_t Uses{0};
-    std::optional<list<NativeFramebufferVulkan*>::iterator> Idle;
+    list<NativeFramebufferVulkan*>::iterator Position;
 };
 
 /// Owns native storage; command references count use, independently of cache residency.
@@ -259,7 +275,7 @@ public:
     IntrusivePtr<NativeRenderPassVulkan> Acquire(const RenderPassExecutionKeyVulkan& key, std::string_view name = {});
     IntrusivePtr<NativeFramebufferVulkan> Acquire(const FramebufferKeyVulkan& key, VkRenderPass pass, std::span<const VkImageView> views, std::string_view name = {});
     std::pair<IntrusivePtr<NativeRenderPassVulkan>, IntrusivePtr<NativeFramebufferVulkan>> AcquireScope(
-        const RenderPassExecutionKeyVulkan& pass, const FramebufferKeyVulkan& framebuffer,
+        const RenderPassExecutionKeyVulkan& pass, Nullable<NativeRenderPassVulkan*> reserved, const FramebufferKeyVulkan& framebuffer,
         std::span<const VkImageView> views, std::span<const uint64_t> pins, std::string_view name);
     uint64_t AllocateViewId();
     bool IsImageless() const noexcept;
@@ -291,13 +307,39 @@ private:
     unordered_map<FramebufferKeyVulkan, unique_ptr<NativeFramebufferVulkan>, FramebufferKeyHashVulkan> _framebuffers;
     unordered_map<uint64_t, unordered_set<NativeFramebufferVulkan*>> _byView;
     unordered_map<uint64_t, uint32_t> _viewCommandUses;
-    list<NativeRenderPassVulkan*> _idlePasses;
-    list<NativeFramebufferVulkan*> _idleFramebuffers;
+    // One list node per cache entry. Changing residency must not allocate on a cache hit.
+    list<NativeRenderPassVulkan*> _activePasses, _idlePasses;
+    list<NativeFramebufferVulkan*> _activeFramebuffers, _idleFramebuffers;
 #ifdef RADRAY_ENABLE_PROFILER
     uint64_t _passHits{0}, _passMisses{0}, _passCreates{0};
     uint64_t _framebufferHits{0}, _framebufferMisses{0}, _framebufferCreates{0};
     uint64_t _passEvictions{0}, _framebufferEvictions{0};
 #endif
+};
+
+class VulkanExtensionVulkan final : public VulkanExtension {
+public:
+    explicit VulkanExtensionVulkan(DeviceVulkan& device) noexcept;
+
+    Nullable<IntrusivePtr<RenderPassReservation>> PrepareRenderPass(const RenderPassBeginDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(
+        CommandBuffer* command, const RenderPassBeginDescriptor& desc, RenderPassReservation& reservation) noexcept override;
+
+    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override;
+
+    bool Submit(CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept override;
+
+private:
+    DeviceVulkan& _device;
+};
+
+class TiledPassExtensionVulkan final : public TiledPassExtension {
+public:
+    explicit TiledPassExtensionVulkan(Device& owner) noexcept;
+    Nullable<shared_ptr<const TiledPassLayout>> CreateTiledPassLayout(const TiledPassLayoutDesc& desc, std::string_view name) override;
+
+private:
+    Device& _owner;
 };
 
 class DeviceVulkan final : public Device {
@@ -354,15 +396,11 @@ public:
 
     Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept override;
 
-    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override;
-
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override;
 
     Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept override;
 
     Nullable<unique_ptr<TextureView>> CreateTextureView(const TextureViewDescriptor& desc) noexcept override;
-
-    std::pair<bool, string> ValidateTextureView(const TextureViewDescriptor& desc) const;
 
     Nullable<unique_ptr<Shader>> CreateShader(const ShaderDescriptor& desc) noexcept override;
 
@@ -373,6 +411,9 @@ public:
     Nullable<unique_ptr<ShaderParameterSet>> CreateShaderParameterSet(const ShaderParameterSetDescriptor& desc) noexcept override;
 
     Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc, Nullable<const SubpassTargetVulkan*> target, Nullable<std::string_view*> unsupported = nullptr) noexcept;
+    VkPipeline CreateSubpassPipeline(const GraphicsPipelineStateDescriptor& desc, VkRenderPass pass, uint32_t subpass,
+                                     VkShaderModule vs, VkShaderModule ps, Nullable<NativePipelineCacheVulkan*> cache) noexcept;
     Nullable<unique_ptr<PipelineCache>> CreatePipelineCache(std::span<const byte> initialData) noexcept override;
 
     Nullable<unique_ptr<ComputePipelineState>> CreateComputePipelineState(const ComputePipelineStateDescriptor& desc) noexcept override;
@@ -413,6 +454,8 @@ public:
     uint32_t LocalHeapBits{0};
     std::array<vector<unique_ptr<QueueVulkan>>, (size_t)QueueType::MAX_COUNT> Queues;
     DeviceFuncTable Ftb;
+    Nullable<PFN_vkGetCalibratedTimestampsKHR> GetCalibratedTimestamps{nullptr};
+    VkResult TimestampDomainResult{VK_SUCCESS};
     unique_ptr<VulkanRenderPassCache> RenderPassCache;
     DescriptorSetAllocatorVulkan DescriptorSetAllocator;
     std::mutex SamplerMutex;
@@ -437,6 +480,9 @@ public:
     void EnsureLostDeviceDrained() noexcept;
 
 private:
+    TextureSupport QueryImageSupport(const TextureSupportQuery& query, bool memoryless) const noexcept;
+    VulkanExtensionVulkan _vulkanExtension;
+    TiledPassExtensionVulkan _tiledPassExtension{*this};
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceVulkan> _externalResourceExtension;
     unique_ptr<LowLatencyVulkan> _lowLatency;
@@ -484,6 +530,10 @@ public:
     // Profiler GPU timestamp context for this queue; null when unavailable.
     void* ProfilerContext{nullptr};
 #endif
+
+private:
+    friend class VulkanExtensionVulkan;
+    bool SubmitImpl(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept;
 };
 
 class CommandAllocatorVulkan final : public CommandAllocator {
@@ -541,6 +591,9 @@ public:
     void PopDebugGroup() noexcept override;
 
     Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept override;
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(
+        const RenderPassBeginDescriptor& desc, Nullable<const RenderPassInstanceVulkan*> instance,
+        Nullable<NativeRenderPassVulkan*> reserved = nullptr) noexcept;
 
     void EndRenderPass(unique_ptr<GraphicsCommandEncoder> encoder) noexcept override;
 
@@ -577,15 +630,14 @@ public:
     CommandAllocatorVulkan* CmdPool;
     VkCommandBuffer CmdBuffer;
 #ifdef RADRAY_ENABLE_PROFILER
-    // Profiler GPU zones opened by PushDebugGroup; timestamps are legal inside Vulkan render passes,
-    // so every debug group maps to one zone.
+    // Keep debug groups balanced even where a timestamp needs more than one slot.
     struct ProfilerZoneStack;
     unique_ptr<ProfilerZoneStack> ProfilerZones;
+    uint32_t TimestampQueryWidth{1};
 #endif
     vector<IntrusivePtr<NativeRenderPassVulkan>> PassPins;
     vector<IntrusivePtr<NativeFramebufferVulkan>> FramebufferPins;
     vector<uint64_t> AttachmentViewPins;
-
     void ReleaseRenderScopeReferences() noexcept;
 };
 
@@ -602,6 +654,11 @@ public:
     void Destroy() noexcept override;
 
     CommandBuffer* GetCommandBuffer() const noexcept override;
+
+    bool NextSubpass() noexcept;
+    bool SubpassBarrier(const SubpassDependencyVulkan& barrier) noexcept;
+    shared_ptr<const RenderPassLayoutVulkan> RenderLayout;
+    uint32_t SubpassIndex{};
 
     void SetViewport(Viewport vp) noexcept override;
 
@@ -684,7 +741,6 @@ public:
 
     ~LegacyFenceVulkan() noexcept override;
 
-    GpuObjectTags GetTag() const noexcept final;
 
     bool IsValid() const noexcept override;
 
@@ -707,7 +763,6 @@ public:
 
     ~LegacySemaphoreVulkan() noexcept;
 
-    GpuObjectTags GetTag() const noexcept final;
 
     bool IsValid() const noexcept override;
 
@@ -758,7 +813,6 @@ public:
 
     ~TimelineSemaphoreVulkan() noexcept;
 
-    GpuObjectTags GetTag() const noexcept final;
 
     bool IsValid() const noexcept override;
 
@@ -783,7 +837,6 @@ public:
 
     ~SurfaceVulkan() noexcept override;
 
-    GpuObjectTags GetTag() const noexcept final;
 
     bool IsValid() const noexcept override;
 
@@ -828,6 +881,7 @@ public:
 
 class BufferVulkan final : public Buffer {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     BufferVulkan(
         DeviceVulkan* device,
         VkBuffer buffer,
@@ -877,7 +931,6 @@ public:
 
     ~BufferViewVulkan() noexcept override;
 
-    GpuObjectTags GetTag() const noexcept final;
 
     bool IsValid() const noexcept override;
 
@@ -936,6 +989,7 @@ public:
 
 class ImageViewVulkan final : public TextureView {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     ImageViewVulkan(
         DeviceVulkan* device,
         ImageVulkan* image,
@@ -962,6 +1016,8 @@ public:
     SubresourceRange NativeRange{};
     VkFormat RawFormat{VK_FORMAT_UNDEFINED};
     VkImageUsageFlags NativeUsage{0};
+    // Immutable descriptor layout for this input view, independent of the image's boundary state.
+    VkImageLayout InputLayout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
 
 struct ShaderParameterSetLayoutEntryVulkan {
@@ -987,6 +1043,7 @@ public:
     vector<ShaderParameterSetLayoutEntryVulkan> Entries;
     vector<uint32_t> DynamicOrder;
     vector<VkDescriptorPoolSize> PoolSizes;
+    size_t TexelViewCount{};
 };
 class PipelineLayoutVulkan final : public PipelineLayout {
 public:
@@ -1039,7 +1096,19 @@ public:
         unique_ptr<BufferViewVulkan> Owner;
     };
     vector<PendingWrite> Pending;
+    // Only allocated for sets containing input attachments.
     vector<unique_ptr<BufferViewVulkan>> TexelBufferViews;
+};
+
+struct NativePipelineCacheVulkan {
+    NativePipelineCacheVulkan(DeviceVulkan& device, VkPipelineCache cache) noexcept;
+    ~NativePipelineCacheVulkan() noexcept;
+    DeviceVulkan& Device;
+    VkPipelineCache Cache;
+    mutable std::mutex Mutex;
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t GraphicsPipelineCalls{}, ComputePipelineCalls{};
+#endif
 };
 
 class PipelineCacheVulkan final : public PipelineCache {
@@ -1050,12 +1119,7 @@ public:
     void Destroy() noexcept override;
     vector<byte> GetData() const noexcept override;
 
-    DeviceVulkan& Device;
-    VkPipelineCache Cache;
-    mutable std::mutex Mutex;
-#ifdef RADRAY_ENABLE_PROFILER
-    uint64_t GraphicsPipelineCalls{}, ComputePipelineCalls{};
-#endif
+    shared_ptr<NativePipelineCacheVulkan> Native;
 };
 
 class GraphicsPipelineVulkan final : public GraphicsPipelineState {
@@ -1133,6 +1197,7 @@ public:
 
 class SamplerVulkan final : public Sampler {
 public:
+    uint64_t GetBindingIdentity() const noexcept override;
     SamplerVulkan(
         DeviceVulkan* device,
         VkSampler sampler) noexcept;

@@ -33,9 +33,9 @@ public:
     void AppendReadBarriers(std::vector<gpu::ResourceBarrierDescriptor, Allocator>& barriers) const {
         for (const auto& page : _pages) {
             if (!page.Cursor) continue;
-            if (page.SubmittedState != gpu::BufferState::HostWrite)
-                barriers.emplace_back(gpu::BarrierBufferDescriptor{page.Buffer.get(), page.SubmittedState, gpu::BufferState::HostWrite});
-            barriers.emplace_back(gpu::BarrierBufferDescriptor{page.Buffer.get(), gpu::BufferState::HostWrite, page.Reads});
+            if (page.SubmittedState != gpu::BufferSyncState::HostWrite())
+                barriers.emplace_back(gpu::MakeBufferBarrier(page.Buffer.get(), page.SubmittedState, gpu::BufferSyncState::HostWrite()));
+            barriers.emplace_back(gpu::MakeBufferBarrier(page.Buffer.get(), gpu::BufferSyncState::HostWrite(), page.Reads));
         }
     }
     // 只能在包含这些页的命令正常提交后调用。
@@ -49,7 +49,7 @@ protected:
     enum class IdlePagePolicy : uint8_t { ReleaseAll, KeepOneStandardPagePerMemoryType };
     MappedBufferPages(gpu::Device& device, uint64_t pageSize, gpu::BufferUses usage, IdlePagePolicy idlePagePolicy) noexcept;
     ~MappedBufferPages() noexcept = default;
-    std::optional<UploadAllocation> AllocateInDomain(gpu::MemoryType memory, uint64_t size, uint64_t alignment, uint64_t reservedSize, gpu::BufferStates reads);
+    std::optional<UploadAllocation> AllocateInDomain(gpu::MemoryType memory, uint64_t size, uint64_t alignment, uint64_t reservedSize, gpu::BufferSyncState reads);
 
 private:
     struct Page {
@@ -61,8 +61,8 @@ private:
         uint8_t IdleFrames{0};
         uint64_t Cursor{0};
         uint64_t DirtyBegin{0}, DirtyEnd{0};
-        gpu::BufferStates Reads{};
-        gpu::BufferStates SubmittedState{gpu::BufferState::HostWrite};
+        gpu::BufferSyncState Reads{};
+        gpu::BufferSyncState SubmittedState{gpu::BufferSyncState::HostWrite()};
     };
     gpu::Device& _device;
     bool _deviceUploadExhausted{};

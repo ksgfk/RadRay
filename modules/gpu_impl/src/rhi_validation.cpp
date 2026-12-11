@@ -1,8 +1,17 @@
 #include <radray/gpu_impl/rhi_validation.h>
+#include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/types.h>
+#include <radray/enum_flags.h>
+#include <radray/inline_vector.h>
+#include <radray/intrusive_ptr.h>
+#include <radray/nullable.h>
 #include <radray/gpu/low_latency.h>
+#include "external_resource.h"
 #include "swap_chain.h"
-#include <radray/utility.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/vulkan_extension.h>
+#include <radray/types.h>
+#include <radray/gpu/validation.h>
 
 #include <radray/logger.h>
 
@@ -16,14 +25,25 @@
 #include <mutex>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
+#include <variant>
 #include <radray/basic_math.h>
 
 #include <magic_enum/magic_enum.hpp>
 #ifdef RADRAY_ENABLE_D3D12
+#include "d3d12/rhi_validation_d3d12.h"
 #include <radray/gpu_impl/backend/d3d12_impl.h>
+#include <radray/gpu_impl/backend/d3d12_helper.h>
+#include <dxgi.h>
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
+#include "vk/rhi_validation_vulkan.h"
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <radray/gpu_impl/backend/vulkan_render_pass.h>
+#else
+#include <radray/utility.h>
 #endif
 
 namespace radray::gpu::detail {
@@ -32,8 +52,14 @@ namespace {
 struct ObjectRecord;
 
 struct ValidationContext {
+    // Backend-specific checks require the actual implementation. A proxy device may
+    // expose the same public backend without owning native command or view objects.
     shared_ptr<Device> NativeDevice;
+#ifdef RADRAY_ENABLE_D3D12
+    Nullable<d3d12::DeviceD3D12*> D3D12Device{nullptr};
+#endif
 #ifdef RADRAY_ENABLE_VULKAN
+    Nullable<Device*> PublicDevice{nullptr};
     Nullable<vulkan::DeviceVulkan*> VulkanDevice{nullptr};
 #endif
     GpuValidationOptions Options;
@@ -62,74 +88,6 @@ struct ValidationContext {
         return found == Objects.end() ? Nullable<ObjectRecord*>{nullptr} : found->second;
     }
 };
-
-#ifdef RADRAY_ENABLE_VULKAN
-struct DescriptorCountsVulkan {
-    uint64_t Samplers{0};
-    uint64_t UniformBuffers{0};
-    uint64_t DynamicUniformBuffers{0};
-    uint64_t StorageBuffers{0};
-    uint64_t DynamicStorageBuffers{0};
-    uint64_t SampledImages{0};
-    uint64_t StorageImages{0};
-    uint64_t Resources{0};
-
-    void Add(const BindingDescriptor& binding) noexcept {
-        switch (binding.Kind) {
-            case BindingKind::Sampler: Samplers += binding.Count; return;
-            case BindingKind::CBuffer:
-                UniformBuffers += binding.Count;
-                if (binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic) DynamicUniformBuffers += binding.Count;
-                break;
-            case BindingKind::StructuredBuffer:
-            case BindingKind::RWStructuredBuffer:
-            case BindingKind::RawBuffer:
-            case BindingKind::RWRawBuffer:
-                StorageBuffers += binding.Count;
-                if (binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic) DynamicStorageBuffers += binding.Count;
-                break;
-            case BindingKind::Texture:
-            case BindingKind::TypedBuffer: SampledImages += binding.Count; break;
-            case BindingKind::RWTexture:
-            case BindingKind::RWTypedBuffer: StorageImages += binding.Count; break;
-        }
-        Resources += binding.Count;
-    }
-};
-
-bool ValidateLayoutLimitsVulkan(const ValidationContext& context, const vulkan::DeviceVulkan& device,
-                                const PipelineLayoutDescriptor& layout) noexcept {
-    const auto& limits = device.Properties.limits;
-    DescriptorCountsVulkan total;
-    array<DescriptorCountsVulkan, 3> stages{};
-    const ShaderStage stageTypes[] = {ShaderStage::Vertex, ShaderStage::Pixel, ShaderStage::Compute};
-    for (const auto& group : layout.Groups)
-        for (const auto& binding : group.Layout->GetDesc().Bindings) {
-            total.Add(binding);
-            for (size_t i = 0; i < stages.size(); ++i)
-                if (binding.Stages.HasFlag(stageTypes[i])) stages[i].Add(binding);
-        }
-    const auto fits = [&context](uint64_t count, uint32_t limit, std::string_view name) {
-        return count <= limit || context.Reject("CreatePipelineLayout", radray::format("{} exceeds {}", count, name));
-    };
-    if (!fits(total.Samplers, limits.maxDescriptorSetSamplers, "maxDescriptorSetSamplers") ||
-        !fits(total.UniformBuffers - total.DynamicUniformBuffers, limits.maxDescriptorSetUniformBuffers, "maxDescriptorSetUniformBuffers") ||
-        !fits(total.DynamicUniformBuffers, limits.maxDescriptorSetUniformBuffersDynamic, "maxDescriptorSetUniformBuffersDynamic") ||
-        !fits(total.StorageBuffers - total.DynamicStorageBuffers, limits.maxDescriptorSetStorageBuffers, "maxDescriptorSetStorageBuffers") ||
-        !fits(total.DynamicStorageBuffers, limits.maxDescriptorSetStorageBuffersDynamic, "maxDescriptorSetStorageBuffersDynamic") ||
-        !fits(total.SampledImages, limits.maxDescriptorSetSampledImages, "maxDescriptorSetSampledImages") ||
-        !fits(total.StorageImages, limits.maxDescriptorSetStorageImages, "maxDescriptorSetStorageImages")) return false;
-    for (const auto& stage : stages) {
-        if (!fits(stage.Samplers, limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers") ||
-            !fits(stage.UniformBuffers, limits.maxPerStageDescriptorUniformBuffers, "maxPerStageDescriptorUniformBuffers") ||
-            !fits(stage.StorageBuffers, limits.maxPerStageDescriptorStorageBuffers, "maxPerStageDescriptorStorageBuffers") ||
-            !fits(stage.SampledImages, limits.maxPerStageDescriptorSampledImages, "maxPerStageDescriptorSampledImages") ||
-            !fits(stage.StorageImages, limits.maxPerStageDescriptorStorageImages, "maxPerStageDescriptorStorageImages") ||
-            !fits(stage.Resources, limits.maxPerStageResources, "maxPerStageResources")) return false;
-    }
-    return true;
-}
-#endif
 
 struct ObjectRecord {
     shared_ptr<ValidationContext> Context;
@@ -163,8 +121,8 @@ struct ObjectRecord {
                Context->Reject(operation, "object is destroyed or invalid");
     }
 
-    bool CanDestroy(std::string_view operation) const noexcept {
-        if (Open) return Context->Reject(operation, "object has an open recording or encoder");
+    bool CanDestroy() const noexcept {
+        if (Open) return false;
         std::lock_guard lock{Context->Mutex};
         // The caller reports after releasing the lock, including callbacks from other workers.
         return Dependents == 0;
@@ -203,7 +161,7 @@ public:
     ValidatedObject(shared_ptr<ValidationContext> context, T* native)
         : ObjectRecord(std::move(context), native, static_cast<T*>(this), false) {}
     ~ValidatedObject() noexcept override {
-        if (Live && !CanDestroy("destructor")) Context->Fatal("destructor", "object still has dependents or an open recording");
+        if (Live && !CanDestroy()) Context->Fatal("destructor", "object still has dependents or an open recording");
         if (Live && Owned) Native->Destroy();
         Retire();
     }
@@ -214,7 +172,7 @@ public:
             Context->Reject("Destroy", "object is borrowed from its owner");
             return;
         }
-        if (!CanDestroy("Destroy")) {
+        if (!CanDestroy()) {
             Context->Reject("Destroy", "object still has dependents or an open recording");
             return;
         }
@@ -243,14 +201,16 @@ Nullable<ObjectRecord*> LookupRecord(const ValidationContext& context, GpuObject
 }
 
 template <class T>
-Nullable<T*> Lookup(const ValidationContext& context, T* object, std::string_view operation) noexcept {
+Nullable<T*> Lookup(const ValidationContext& context, T* object, std::string_view operation, Nullable<uint64_t*> objectId = nullptr) noexcept {
     const auto record = LookupRecord(context, object, operation);
     if (!record) return nullptr;
-    if (record->Public->GetTag() != object->GetTag()) {
+    auto* native = dynamic_cast<T*>(record->Native);
+    if (!native) {
         context.Reject(operation, "object type mismatch");
         return nullptr;
     }
-    return static_cast<T*>(record->Native);
+    if (objectId) *objectId.Get() = record->ObjectId;
+    return native;
 }
 
 template <class Wrapper, class T>
@@ -285,6 +245,7 @@ bool Is3D(const TextureDescriptor& desc) noexcept { return desc.Dim == TextureDi
 // Half-open intervals. All endpoints originate in checked buffer ranges.
 class BufferValidation final : public ValidatedObject<Buffer> {
 public:
+    uint64_t GetBindingIdentity() const noexcept override { return 0; }
     BufferValidation(shared_ptr<ValidationContext> context, unique_ptr<Buffer> native)
         : ValidatedObject(std::move(context), std::move(native)), Desc(Real()->GetDesc()) {}
     BufferDescriptor Desc;
@@ -296,7 +257,10 @@ public:
     }
     bool ValidateMapped(BufferRange range, BufferUse usage, std::string_view operation) const noexcept {
         if (!Ready(operation) || Context->NativeDevice->IsDeviceLost()) return false;
-        return (Desc.Usage.HasFlag(usage) && BufferRangeFits(Desc.Size, range)) || Context->Reject(operation, "mapped memory usage or range is invalid");
+        const bool mapped = usage == BufferUse::MapRead ? Desc.Memory == MemoryType::HostReadBack
+                                                        : (Desc.Memory == MemoryType::HostUpload || Desc.Memory == MemoryType::DeviceUpload);
+        return (mapped && Desc.Usage.HasFlag(usage) && Real()->GetMappedData() && BufferRangeFits(Desc.Size, range)) ||
+               Context->Reject(operation, "mapped memory usage or range is invalid");
     }
     bool FlushMappedRange(BufferRange range) noexcept override {
         return ValidateMapped(range, BufferUse::MapWrite, "FlushMappedRange") && Real()->FlushMappedRange(range);
@@ -327,6 +291,7 @@ public:
 
 class TextureViewValidation final : public ValidatedObject<TextureView> {
 public:
+    uint64_t GetBindingIdentity() const noexcept override { return 0; }
     TextureViewValidation(shared_ptr<ValidationContext> context, unique_ptr<TextureView> native, Texture* texture)
         : ValidatedObject(std::move(context), std::move(native)), Desc(Real()->GetDesc()) {
         Desc.Target = texture;
@@ -351,18 +316,26 @@ public:
 
 class SamplerValidation final : public ValidatedObject<Sampler> {
 public:
+    uint64_t GetBindingIdentity() const noexcept override { return 0; }
     using ValidatedObject::ValidatedObject;
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
 };
 
 class FenceValidation final : public ValidatedObject<Fence> {
 public:
-    using ValidatedObject::ValidatedObject;
+    FenceValidation(shared_ptr<ValidationContext> context, unique_ptr<Fence> native, bool external = false)
+        : ValidatedObject(std::move(context), std::move(native)), External(external) {}
     std::mutex SignalMutex;
+    const bool External;
     uint64_t LastSignal{0};
+    uint64_t SignalFloor() const noexcept {
+        // An external timeline can advance on a different device between two submissions.
+        return External ? std::max(LastSignal, Real()->GetCompletedValue()) : LastSignal;
+    }
     bool Signal(uint64_t value) noexcept override {
         if (!Ready("Signal")) return false;
         std::lock_guard lock{SignalMutex};
+        if (value == std::numeric_limits<uint64_t>::max()) return Context->Reject("Signal", "reserved fence value");
         if (value < Real()->GetCompletedValue()) return Context->Reject("Signal", "fence timeline value would decrease");
         if (!Real()->Signal(value)) return false;
         LastSignal = std::max(LastSignal, value);
@@ -411,6 +384,7 @@ struct BindingInfo {
     uint32_t Binding{0}, Count{0};
     BindingKind Kind{BindingKind::CBuffer};
     bool Dynamic{false}, Immutable{false};
+    std::optional<uint32_t> InputSlot{};
 };
 class BindingGroupLayoutValidation final : public ValidatedObject<BindingGroupLayout> {
 public:
@@ -418,6 +392,18 @@ public:
     vector<BindingDescriptor> Descriptors;
     vector<BindingInfo> Bindings;
     BindingGroupLayoutDescriptor GetDesc() const noexcept override { return {Descriptors}; }
+    bool Compatible(const BindingGroupLayoutValidation& source) const noexcept {
+        if (this == &source) return true;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Context->VulkanDevice)
+            return vulkan::CompatibleGroups(*vulkan::CastVkObject(Real()), *vulkan::CastVkObject(source.Real()));
+#endif
+#ifdef RADRAY_ENABLE_D3D12
+        if (Context->D3D12Device)
+            return d3d12::CompatibleGroups(*d3d12::CastD3D12Object(Real()), *d3d12::CastD3D12Object(source.Real()));
+#endif
+        return Descriptors == source.Descriptors;
+    }
     Nullable<const BindingInfo*> Resolve(uint32_t id, std::string_view operation) const noexcept {
         if (!Ready(operation)) return nullptr;
         const auto found = std::find_if(Bindings.begin(), Bindings.end(), [&](const auto& b) { return b.Binding == id; });
@@ -451,10 +437,28 @@ public:
     }
     BindingGroupLayoutValidation* Layout;
     std::atomic<bool> Sealed{false};
-    vector<vector<std::optional<ShaderParameterValue>>> Values;
-    bool ValidateValue(const BindingInfo& binding, const ShaderParameterValue& value, std::string_view operation) const noexcept {
-        const auto validateBuffer = [&](Buffer* buffer, BufferRange range, bool texel, uint32_t stride, TextureFormat format) {
-            const auto native = Lookup(*Context, buffer, operation);
+    struct Slot {
+        ShaderParameterValue Value{};
+        uint64_t ObjectId{};
+        GpuObject* Object() const noexcept {
+            if (const auto* buffer = std::get_if<ShaderBufferBinding>(&Value)) return buffer->Target;
+            if (const auto* texel = std::get_if<ShaderTexelBufferBinding>(&Value)) return texel->Target;
+            if (const auto* view = std::get_if<TextureView*>(&Value)) return *view;
+            return *std::get_if<Sampler*>(&Value);
+        }
+    };
+    vector<vector<Slot>> Values;
+    bool PendingTables{};
+    // The descriptor and format were checked at Set. Later uses must refer to the same live object,
+    // even if the allocator has already reused a destroyed wrapper's address.
+    bool LiveValue(const Slot& slot, std::string_view operation) const noexcept {
+        if (!slot.ObjectId) return Context->Reject(operation, "required resource is unset");
+        const auto record = LookupRecord(*Context, slot.Object(), operation);
+        return record && (record->ObjectId == slot.ObjectId || Context->Reject(operation, "bound resource was replaced"));
+    }
+    bool ConvertValue(const BindingInfo& binding, ShaderParameterValue& value, uint64_t& objectId, std::string_view operation) const noexcept {
+        const auto validateBuffer = [&](Buffer*& buffer, BufferRange range, bool texel, uint32_t stride, TextureFormat format) {
+            const auto native = Lookup(*Context, buffer, operation, &objectId);
             if (!native) return false;
             const auto desc = buffer->GetDesc();
             const auto kind = binding.Kind;
@@ -472,8 +476,13 @@ public:
                 if (range.Offset % std::max(uint64_t{1}, limits.StorageBufferOffsetAlignment) || (limits.MaxStorageBufferRange && size > limits.MaxStorageBufferRange))
                     return Context->Reject(operation, "storage buffer range or alignment is invalid");
             }
-            if (texel && (!ValidEnum(format) || format == TextureFormat::UNKNOWN || IsDepthStencilFormat(format) || IsBlockCompressedFormat(format) || range.Offset % GetTextureFormatBytesPerPixel(format) || size % GetTextureFormatBytesPerPixel(format)))
-                return Context->Reject(operation, "texel buffer format or range is invalid");
+            if (texel) {
+                if (!ValidEnum(format) || format == TextureFormat::UNKNOWN || IsDepthStencilFormat(format) || IsBlockCompressedFormat(format))
+                    return Context->Reject(operation, "invalid texel buffer format");
+                const auto element = GetTextureFormatBytesPerPixel(format);
+                if (!element || range.Offset % element || size % element)
+                    return Context->Reject(operation, "texel range must contain whole elements");
+            }
             if ((kind == BindingKind::StructuredBuffer || kind == BindingKind::RWStructuredBuffer) && (!stride || size % stride || range.Offset % stride))
                 return Context->Reject(operation, "structured buffer stride or range is invalid");
             if ((kind == BindingKind::RawBuffer || kind == BindingKind::RWRawBuffer) && (stride || range.Offset % 4 || size % 4))
@@ -482,16 +491,15 @@ public:
             if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12) {
                 if (stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
                     return Context->Reject(operation, "structured buffer stride exceeds the D3D12 limit");
-                if (texel) {
-                    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-                    support.Format = d3d12::MapType(format);
-                    const auto required = D3D12_FORMAT_SUPPORT1_BUFFER | (kind == BindingKind::RWTypedBuffer ? D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW : D3D12_FORMAT_SUPPORT1_SHADER_LOAD);
-                    const auto device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
-                    if (FAILED(device->Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || (support.Support1 & required) != required)
-                        return Context->Reject(operation, "typed buffer format is unsupported by D3D12");
-                }
+                if (texel && Context->D3D12Device && !d3d12::SupportsTexelBuffer(*Context->D3D12Device.Get(), format, kind))
+                    return Context->Reject(operation, "typed buffer format is unsupported by D3D12");
             }
 #endif
+#ifdef RADRAY_ENABLE_VULKAN
+            if (texel && Context->VulkanDevice && !vulkan::SupportsTexelBuffer(*Context->VulkanDevice.Get(), format, kind, size))
+                return Context->Reject(operation, "typed buffer format or element count is unsupported by Vulkan");
+#endif
+            buffer = native.Get();
             return true;
         };
         switch (binding.Kind) {
@@ -500,43 +508,41 @@ public:
             case BindingKind::RWStructuredBuffer:
             case BindingKind::RawBuffer:
             case BindingKind::RWRawBuffer: {
-                const auto* input = std::get_if<ShaderBufferBinding>(&value);
+                auto* input = std::get_if<ShaderBufferBinding>(&value);
                 return input ? validateBuffer(input->Target, input->Range, false, input->StructureByteStride, TextureFormat::UNKNOWN) : Context->Reject(operation, "binding requires ShaderBufferBinding");
             }
             case BindingKind::TypedBuffer:
             case BindingKind::RWTypedBuffer: {
-                const auto* input = std::get_if<ShaderTexelBufferBinding>(&value);
+                auto* input = std::get_if<ShaderTexelBufferBinding>(&value);
                 return input ? validateBuffer(input->Target, input->Range, true, 0, input->Format) : Context->Reject(operation, "binding requires ShaderTexelBufferBinding");
             }
             case BindingKind::Texture:
             case BindingKind::RWTexture: {
-                const auto* input = std::get_if<TextureView*>(&value);
+                auto* input = std::get_if<TextureView*>(&value);
                 if (!input) return Context->Reject(operation, "binding requires TextureView");
-                const auto native = Lookup(*Context, *input, operation);
+                const auto native = Lookup(*Context, *input, operation, &objectId);
                 if (!native) return false;
                 const auto desc = (*input)->GetDesc();
                 const auto target = Lookup(*Context, desc.Target, operation);
                 if (!target) return false;
+                *input = native.Get();
+                if (binding.InputSlot) {
+                    if (desc.Usage == TextureViewUsage::PixelLocal) return true;
+                    return Context->Reject(operation, "input attachment binding requires an input attachment view");
+                }
                 const auto expected = binding.Kind == BindingKind::RWTexture ? TextureViewUsage::UnorderedAccess : TextureViewUsage::Resource;
                 return desc.Usage == expected || Context->Reject(operation, "texture view usage does not match the binding");
             }
             case BindingKind::Sampler: {
-                const auto* input = std::get_if<Sampler*>(&value);
-                return input ? bool(Lookup(*Context, *input, operation)) : Context->Reject(operation, "binding requires Sampler");
+                auto* input = std::get_if<Sampler*>(&value);
+                if (!input) return Context->Reject(operation, "binding requires Sampler");
+                const auto native = Lookup(*Context, *input, operation, &objectId);
+                if (!native) return false;
+                *input = native.Get();
+                return true;
             }
         }
         return Context->Reject(operation, "unsupported binding kind");
-    }
-    ShaderParameterValue Unwrap(ShaderParameterValue value) const noexcept {
-        std::visit([&](auto& input) {
-            using V = std::decay_t<decltype(input)>;
-            if constexpr (std::is_same_v<V, ShaderBufferBinding> || std::is_same_v<V, ShaderTexelBufferBinding>)
-                input.Target = static_cast<Buffer*>(Context->Find(input.Target).Get()->Native);
-            else
-                input = static_cast<std::remove_pointer_t<V>*>(Context->Find(input).Get()->Native);
-        },
-                   value);
-        return value;
     }
     bool Set(uint32_t bindingId, uint32_t element, ShaderParameterValue value) noexcept override {
         if (!Ready("Set")) return false;
@@ -544,12 +550,22 @@ public:
         if (!binding) return false;
         if (Sealed || element >= binding.Get()->Count || binding.Get()->Immutable)
             return Context->Reject("Set", "parameter set is sealed, or group, array element, or immutable slot is invalid");
-        if (!ValidateValue(*binding.Get(), value, "Set")) return false;
-        if (!Real()->Set(bindingId, element, Unwrap(value))) return false;
-        Values[static_cast<size_t>(binding.Get() - Layout->Bindings.data())][element] = value;
+        Slot slot{value};
+        if (!ConvertValue(*binding.Get(), value, slot.ObjectId, "Set")) return false;
+        if (!Real()->Set(bindingId, element, value)) return false;
+        Values[static_cast<size_t>(binding.Get() - Layout->Bindings.data())][element] = slot;
+        if (!binding->Dynamic && Context->NativeDevice->GetBackend() == GpuBackend::D3D12) PendingTables = true;
         return true;
     }
-    bool FlushWrites() noexcept override { return Ready("FlushWrites") && Real()->FlushWrites(); }
+    bool FlushWrites() noexcept override {
+        if (!Ready("FlushWrites")) return false;
+        for (const auto& values : Values)
+            for (const auto& slot : values)
+                if (slot.ObjectId && !LiveValue(slot, "FlushWrites")) return false;
+        if (!Real()->FlushWrites()) return false;
+        PendingTables = false;
+        return true;
+    }
     void ResetBindingsForReuse() noexcept override {
         if (!Ready("ResetBindingsForReuse")) return;
         bool active;
@@ -558,12 +574,13 @@ public:
             active = Dependents != 0;
         }
         if (active) {
-            Context->Reject("ResetBindingsForReuse", "set is still bound by an active encoder");
+            Context->Reject("ResetBindingsForReuse", "set is referenced by a command epoch");
             return;
         }
         Real()->ResetBindingsForReuse();
         for (auto& values : Values)
-            for (auto& value : values) value.reset();
+            for (auto& value : values) value = {};
+        PendingTables = false;
         Sealed = false;
     }
 };
@@ -589,6 +606,13 @@ public:
         }
     }
     PipelineLayoutValidation* Layout;
+#ifdef RADRAY_ENABLE_VULKAN
+    vulkan::SubpassTargetVulkan Target{};
+    void Destroy() noexcept override {
+        ValidatedObject::Destroy();
+        if (!Live) Target = {};
+    }
+#endif
     AttachmentSignature Signature;
     vector<VertexBufferLayout> Buffers;
     PrimitiveState Primitive;
@@ -634,6 +658,7 @@ public:
     CommandAllocatorValidation* Allocator;
     RecordingState State{RecordingState::Initial};
     Nullable<ObjectRecord*> Active{nullptr};
+    uint32_t TimestampQueryWidth{1};
     uint32_t DebugDepth{0};
     vector<ObjectRecord*> EpochReferences;
     vector<std::pair<const GpuObject*, uint64_t>> RecordedObjects;
@@ -654,7 +679,7 @@ public:
     }
     void Destroy() noexcept override {
         if (!Live) return;
-        if (!CanDestroy("Destroy")) {
+        if (!CanDestroy()) {
             Context->Reject("Destroy", "command has an open recording or encoder");
             return;
         }
@@ -732,7 +757,13 @@ public:
         --DebugDepth;
     }
     void ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept override;
+    bool CanBeginRenderPass() noexcept;
     Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept override;
+    template <class BeginFn>
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginValidatedRenderPass(const RenderPassBeginDescriptor& desc, BeginFn&& begin) noexcept;
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept;
+#endif
     void EndRenderPass(unique_ptr<GraphicsCommandEncoder> encoder) noexcept override;
     Nullable<unique_ptr<ComputeCommandEncoder>> BeginComputePass() noexcept override;
     void EndComputePass(unique_ptr<ComputeCommandEncoder> encoder) noexcept override;
@@ -747,6 +778,7 @@ public:
     void WriteTimestamp(const QueryTimestampDescriptor& desc) noexcept override;
     void ResolveQueryData(const QueryResolveDescriptor& desc) noexcept override;
     bool ValidateTransferQueue(const TextureDescriptor& texture, const TextureRegion2D& image, uint64_t bufferOffset, std::string_view operation) const noexcept;
+    void RecordTextureBufferCopy(Texture* texture, SubresourceRange range, Buffer* buffer, uint64_t offset, bool toTexture) noexcept;
     bool ValidateTextureBufferCopy(Texture* texture, SubresourceRange range, Buffer* buffer, uint64_t offset, bool toTexture, std::string_view operation) noexcept;
     bool ValidateQueryQueue(std::string_view operation, std::optional<QueryPipelineStage> stage = std::nullopt) const noexcept;
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
@@ -775,6 +807,39 @@ public:
     CommandBufferValidation* Command;
     Nullable<PipelineLayoutValidation*> Layout{nullptr};
     unordered_map<uint32_t, ShaderParameterSetValidation*> BoundSets;
+    struct AttachmentAccess {
+        Texture* Target;
+        SubresourceRange Range;
+        TextureAspects Written;
+    };
+    vector<AttachmentAccess> Attachments;
+
+    void AddAttachment(TextureView& view, TextureAspects used, TextureAspects written) {
+        const auto desc = view.GetDesc();
+        // CreateValidatedTextureView has already validated the view and its range.
+        auto range = ResolveSubresourceRange(desc.Target->GetDesc(), desc.Range);
+        range.Aspects &= used;
+        Attachments.push_back({desc.Target, range, range.Aspects & written});
+    }
+
+    bool AllowsBinding(const ShaderParameterValue& value) const noexcept {
+        const auto* texture = std::get_if<TextureView*>(&value);
+        if (!texture || Attachments.empty()) return true;
+        const auto view = (*texture)->GetDesc();
+        const auto range = NormalizeSubresourceRange(view.Target->GetDesc(), view.Range);
+        if (!range) return false;
+        for (const auto& attachment : Attachments) {
+            const auto& other = attachment.Range;
+            if (view.Target != attachment.Target ||
+                range->BaseMipLevel >= other.BaseMipLevel + other.MipLevelCount ||
+                other.BaseMipLevel >= range->BaseMipLevel + range->MipLevelCount ||
+                range->BaseArrayLayer >= other.BaseArrayLayer + other.ArrayLayerCount ||
+                other.BaseArrayLayer >= range->BaseArrayLayer + range->ArrayLayerCount) continue;
+            const auto conflicting = view.Usage == TextureViewUsage::UnorderedAccess ? other.Aspects : attachment.Written;
+            if (range->Aspects & conflicting) return false;
+        }
+        return true;
+    }
     bool Active(std::string_view operation) const noexcept {
         if (!this->Ready(operation)) return false;
         return (this->Open && Command->State == CommandBufferValidation::RecordingState::Recording && Command->Active.Get() == this) || this->Context->Reject(operation, "encoder is not active on its command buffer");
@@ -783,84 +848,73 @@ public:
         if (!this->Ready("GetCommandBuffer")) this->Context->Fatal("GetCommandBuffer", "cannot query a destroyed encoder");
         return Command;
     }
+    virtual bool MatchesInput(uint32_t, TextureView*) const noexcept { return false; }
     void BindShaderParameterSet(uint32_t group, ShaderParameterSet* input, std::span<const ShaderParameterDynamicOffset> offsets) noexcept override {
-        if (!Active("BindShaderParameterSet")) return;
+        BindParameters(group, input, offsets);
+    }
+    bool BindParameters(uint32_t group, ShaderParameterSet* input, std::span<const ShaderParameterDynamicOffset> offsets) noexcept {
+        if (!Active("BindShaderParameterSet")) return false;
         if (!Layout) {
-            this->Context->Reject("BindShaderParameterSet", "bind a pipeline before its parameters");
-            return;
+            return this->Context->Reject("BindShaderParameterSet", "bind a pipeline before its parameters");
         }
         const auto set = WrapperOf<ShaderParameterSetValidation>(*this->Context, input, "BindShaderParameterSet");
-        if (!set) return;
+        if (!set) return false;
         const auto target = Layout.Get()->FindGroup(group);
         if (!target) {
-            this->Context->Reject("BindShaderParameterSet", "unknown group slot");
-            return;
+            return this->Context->Reject("BindShaderParameterSet", "unknown group slot");
         }
+        if (!target.Get()->Compatible(*set.Get()->Layout)) {
+            return this->Context->Reject("BindShaderParameterSet", "incompatible group layout or native descriptor mapping");
+        }
+        if (set->PendingTables) return this->Context->Reject("BindShaderParameterSet", "flush pending D3D12 descriptor tables before binding");
+        size_t expectedCount = 0;
         for (const auto& expected : target.Get()->Bindings) {
             if (expected.Immutable) continue;
             const auto actual = set.Get()->Layout->Resolve(expected.Binding, "BindShaderParameterSet");
-            if (!actual || actual.Get()->Kind != expected.Kind || actual.Get()->Count < expected.Count) {
-                this->Context->Reject("BindShaderParameterSet", "group slot cannot accept the supplied resource type or count");
-                return;
-            }
+            if (!actual) return false;
             const auto index = static_cast<size_t>(actual.Get() - set.Get()->Layout->Bindings.data());
             for (uint32_t element = 0; element < expected.Count; ++element) {
-                const auto& value = set.Get()->Values[index][element];
-                if (!value || !set.Get()->ValidateValue(expected, *value, "BindShaderParameterSet")) {
-                    this->Context->Reject("BindShaderParameterSet", "required resource is unset or invalid");
-                    return;
+                const auto& slot = set.Get()->Values[index][element];
+                if (!set->LiveValue(slot, "BindShaderParameterSet")) return false;
+                if (expected.InputSlot) {
+                    const auto* view = std::get_if<TextureView*>(&slot.Value);
+                    if (view && MatchesInput(*expected.InputSlot, *view)) continue;
+                    return this->Context->Reject("BindShaderParameterSet", "input attachment does not match the current framebuffer slot, mip, layer or aspect");
+                }
+                if (!AllowsBinding(slot.Value)) {
+                    return this->Context->Reject("BindShaderParameterSet", "shader texture overlaps a render attachment with conflicting write access");
                 }
             }
-        }
-        unordered_set<uint32_t> seen;
-        size_t expectedCount = 0;
-        for (const auto& binding : target.Get()->Bindings)
-            if (binding.Dynamic) ++expectedCount;
-        for (const auto& offset : offsets) {
-            const auto binding = target.Get()->Resolve(offset.BindingId, "BindShaderParameterSet");
-            if (!binding || !binding.Get()->Dynamic || offset.ArrayIndex != 0 || !seen.insert(offset.BindingId).second) {
-                this->Context->Reject("BindShaderParameterSet", "unexpected or duplicate dynamic offset");
-                return;
-            }
-            const auto source = set.Get()->Layout->Resolve(offset.BindingId, "BindShaderParameterSet");
-            if (!source) return;
-            const auto index = static_cast<size_t>(source.Get() - set.Get()->Layout->Bindings.data());
+            if (!expected.Dynamic) continue;
+            ++expectedCount;
+            const auto offset = std::ranges::find(offsets, expected.Binding, &ShaderParameterDynamicOffset::BindingId);
+            if (offset == offsets.end() || offset->ArrayIndex != 0)
+                return this->Context->Reject("BindShaderParameterSet", "each dynamic binding requires exactly one offset at array index zero");
             const auto& value = set.Get()->Values[index][0];
-            const auto* buffer = value ? std::get_if<ShaderBufferBinding>(&*value) : nullptr;
+            const auto* buffer = std::get_if<ShaderBufferBinding>(&value.Value);
             if (!buffer) {
-                this->Context->Reject("BindShaderParameterSet", "dynamic buffer is unset");
-                return;
+                return this->Context->Reject("BindShaderParameterSet", "dynamic buffer is unset");
             }
             const auto desc = buffer->Target->GetDesc();
             const auto& limits = this->Context->NativeDevice->GetCapabilities().Limits;
-            const auto alignment = binding.Get()->Kind == BindingKind::CBuffer ? limits.CBufferOffsetAlignment : limits.StorageBufferOffsetAlignment;
-            if (offset.Offset % std::max(uint64_t{1}, alignment) || offset.Offset > desc.Size - buffer->Range.Offset ||
-                RangeSize(desc, buffer->Range) > desc.Size - buffer->Range.Offset - offset.Offset) {
-                this->Context->Reject("BindShaderParameterSet", "dynamic buffer offset exceeds range or alignment");
-                return;
+            const auto alignment = expected.Kind == BindingKind::CBuffer ? limits.CBufferOffsetAlignment : limits.StorageBufferOffsetAlignment;
+            if (offset->Offset % std::max(uint64_t{1}, alignment) || offset->Offset > desc.Size - buffer->Range.Offset ||
+                RangeSize(desc, buffer->Range) > desc.Size - buffer->Range.Offset - offset->Offset) {
+                return this->Context->Reject("BindShaderParameterSet", "dynamic buffer offset exceeds range or alignment");
             }
         }
-        if (seen.size() != expectedCount) {
-            this->Context->Reject("BindShaderParameterSet", "each dynamic binding requires exactly one offset");
-            return;
-        }
-        Command->Track(input);
-        for (const auto& expected : target.Get()->Bindings) {
-            if (expected.Immutable) continue;
-            const auto* actual = set.Get()->Layout->Resolve(expected.Binding, "BindShaderParameterSet").Get();
-            const auto index = static_cast<size_t>(actual - set.Get()->Layout->Bindings.data());
-            for (uint32_t i = 0; i < expected.Count; ++i) {
-                std::visit([&](const auto& value) {
-                    using V = std::decay_t<decltype(value)>;
-                    if constexpr (std::is_pointer_v<V>) Command->Track(value);
-                    else Command->Track(value.Target);
-                }, *set.Get()->Values[index][i]);
-            }
+        // Every required offset was found. Any remaining entry is a duplicate or an unknown binding.
+        if (offsets.size() != expectedCount) {
+            return this->Context->Reject("BindShaderParameterSet", "each dynamic binding requires exactly one offset");
         }
         this->Real()->BindShaderParameterSet(group, set.Get()->Real(), offsets);
-        this->AddDependency(set.Get());
+        Command->Pin(set.Get());
+        for (const auto& values : set->Values)
+            for (const auto& slot : values)
+                if (slot.ObjectId) Command->Track(slot.Object());
         set.Get()->Sealed = true;
         BoundSets[group] = set.Get();
+        return true;
     }
     bool SetPushConstants(uint32_t pushId, uint32_t byteOffset, std::span<const byte> data) noexcept override {
         if (!Active("SetPushConstants")) return false;
@@ -878,25 +932,27 @@ public:
                 (this->Context->NativeDevice->GetBackend() == GpuBackend::D3D12 &&
                  std::none_of(layout->Bindings.begin(), layout->Bindings.end(), [](const auto& b) { return !b.Immutable; }))) continue;
             const auto found = BoundSets.find(group.GroupSlot);
-            if (found == BoundSets.end() || !this->Context->Find(found->second) || !found->second->Ready(operation))
-                return this->Context->Reject(operation, "parameter group is not bound or was destroyed");
+            if (found == BoundSets.end()) return this->Context->Reject(operation, "parameter group is not bound");
+            if (!found->second->Ready(operation)) return false;
             const auto& set = *found->second;
             for (size_t i = 0; i < set.Values.size(); ++i) {
                 const auto& binding = set.Layout->Bindings[i];
                 if (binding.Immutable) continue;
                 for (const auto& value : set.Values[i])
-                    if (!value || !set.ValidateValue(binding, *value, operation)) return false;
+                    if (!set.LiveValue(value, operation)) return false;
             }
         }
         return true;
     }
-    bool Indirect(Buffer* buffer, uint64_t offset, uint64_t bytes, std::string_view operation) const noexcept {
-        if (!Lookup(*this->Context, buffer, operation)) return false;
-        const auto desc = buffer->GetDesc();
-        if (!desc.Usage.HasFlag(BufferUse::Indirect) || offset % 4 || !RangeFits(desc.Size, offset, bytes, true))
-            return this->Context->Reject(operation, "indirect argument usage, alignment, or range is invalid");
-        Command->Track(buffer);
-        return true;
+    Nullable<Buffer*> Indirect(Buffer* buffer, uint64_t offset, uint64_t bytes, std::string_view operation) const noexcept {
+        const auto native = Lookup(*this->Context, buffer, operation);
+        if (!native) return nullptr;
+        const auto desc = native->GetDesc();
+        if (!desc.Usage.HasFlag(BufferUse::Indirect) || offset % 4 || !RangeFits(desc.Size, offset, bytes, true)) {
+            this->Context->Reject(operation, "indirect argument usage, alignment, or range is invalid");
+            return nullptr;
+        }
+        return native;
     }
 };
 
@@ -909,62 +965,124 @@ public:
     Nullable<GraphicsPipelineValidation*> Pipeline{nullptr};
     unordered_map<uint32_t, VertexBufferView> VertexBuffers;
     std::optional<IndexBufferView> IndexBuffer;
+#ifdef RADRAY_ENABLE_VULKAN
+    vulkan::SubpassTargetVulkan Target{};
+    vector<TextureView*> FramebufferViews;
+    bool MatchesInput(uint32_t slot, TextureView* view) const noexcept override {
+        if (!Target.Layout) return false;
+        const auto& inputs = Target.Layout->GetDesc().Subpasses[Target.Index].Inputs;
+        if (slot >= inputs.size() || inputs[slot].Attachment >= FramebufferViews.size()) return false;
+        const auto* attachment = static_cast<TextureViewValidation*>(FramebufferViews[inputs[slot].Attachment]);
+        return vulkan::MatchesInputAttachmentVulkan(*vulkan::CastVkObject(static_cast<TextureViewValidation*>(view)->Real()),
+                                                    attachment->Real()->GetDesc(), inputs[slot]);
+    }
+    void EnterSubpass() {
+        const auto& stage = Target.Layout->GetDesc().Subpasses[Target.Index];
+        Command->TimestampQueryWidth = stage.GetTimestampQueryWidth();
+        Signature = Target.Layout->GetSignature(Target.Index);
+        DepthUsage = TextureViewUsage::UNKNOWN;
+        Pipeline = nullptr;
+        Layout = nullptr;
+        VertexBuffers.clear();
+        IndexBuffer.reset();
+        BoundSets.clear();
+        Attachments.clear();
+        const auto add = [&](const vulkan::AttachmentReferenceVulkan& ref, TextureAspects writes) {
+            if (ref.Attachment != VK_ATTACHMENT_UNUSED) AddAttachment(*FramebufferViews[ref.Attachment], ref.Aspects, writes);
+        };
+        for (const auto& ref : stage.Colors) add(ref, TextureAspect::Color);
+        for (const auto& ref : stage.Resolves) add(ref, TextureAspect::Color);
+        for (const auto& ref : stage.Inputs) add(ref, {});
+        if (stage.DepthStencil.Attachment != VK_ATTACHMENT_UNUSED) {
+            DepthUsage = vulkan::DepthViewUsageVulkan(stage.DepthStencil);
+            TextureAspects writes{};
+            if (!IsDepthReadOnly(DepthUsage)) writes |= TextureAspect::Depth;
+            if (!IsStencilReadOnly(DepthUsage)) writes |= TextureAspect::Stencil;
+            add(stage.DepthStencil, writes);
+            add(stage.DepthStencilResolve, stage.DepthStencilResolve.Aspects);
+        }
+    }
+#endif
+    bool StageFailed{};
+    bool CheckStage(bool success) noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+        if (!success && Target.Layout) StageFailed = true;
+#endif
+        return success;
+    }
+    void BindShaderParameterSet(uint32_t group, ShaderParameterSet* input, std::span<const ShaderParameterDynamicOffset> offsets) noexcept override {
+        if (!StageFailed) CheckStage(BindParameters(group, input, offsets));
+    }
+    bool SetPushConstants(uint32_t pushId, uint32_t byteOffset, std::span<const byte> data) noexcept override {
+        return !StageFailed && CheckStage(EncoderValidation::SetPushConstants(pushId, byteOffset, data));
+    }
     void SetViewport(Viewport viewport) noexcept override {
-        if (!Active("SetViewport")) return;
+        if (StageFailed || !CheckStage(Active("SetViewport"))) return;
         if (!std::isfinite(viewport.X) || !std::isfinite(viewport.Y) || !std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) || !std::isfinite(viewport.MinDepth) || !std::isfinite(viewport.MaxDepth) || viewport.Width <= 0 || viewport.Height == 0 || (viewport.Height < 0 && Context->NativeDevice->GetBackend() != GpuBackend::Vulkan) || viewport.MinDepth < 0 || viewport.MaxDepth > 1 || viewport.MinDepth > viewport.MaxDepth) {
-            Context->Reject("SetViewport", "viewport bounds or depth range is invalid");
+            CheckStage(Context->Reject("SetViewport", "viewport bounds or depth range is invalid"));
             return;
         }
         Real()->SetViewport(viewport);
     }
     void SetScissor(Rect rect) noexcept override {
-        if (!Active("SetScissor")) return;
+        if (StageFailed || !CheckStage(Active("SetScissor"))) return;
         if (rect.X < 0 || rect.Y < 0 || !rect.Width || !rect.Height || uint64_t(rect.X) + rect.Width > std::numeric_limits<int32_t>::max() || uint64_t(rect.Y) + rect.Height > std::numeric_limits<int32_t>::max()) {
-            Context->Reject("SetScissor", "scissor bounds are invalid");
+            CheckStage(Context->Reject("SetScissor", "scissor bounds are invalid"));
             return;
         }
         Real()->SetScissor(rect);
     }
     void BindGraphicsPipelineState(GraphicsPipelineState* input) noexcept override {
-        if (!Active("BindGraphicsPipelineState")) return;
+        if (!StageFailed) CheckStage(BindPipeline(input));
+    }
+    bool BindPipeline(GraphicsPipelineState* input) noexcept {
+        if (!Active("BindGraphicsPipelineState")) return false;
         const auto pipeline = WrapperOf<GraphicsPipelineValidation>(*Context, input, "BindGraphicsPipelineState");
-        if (!pipeline) return;
+        if (!pipeline) return false;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (pipeline.Get()->Target != Target)
+            return Context->Reject("BindGraphicsPipelineState", "incompatible Vulkan render pass or subpass index");
+#endif
         if (pipeline.Get()->Signature != Signature) {
-            Context->Reject("BindGraphicsPipelineState", "pipeline attachment signature does not match render scope");
-            return;
+            return Context->Reject("BindGraphicsPipelineState", "pipeline attachment signature does not match render scope");
         }
         if ((IsDepthReadOnly(DepthUsage) && pipeline.Get()->WritesDepth) || (IsStencilReadOnly(DepthUsage) && pipeline.Get()->WritesStencil)) {
-            Context->Reject("BindGraphicsPipelineState", "pipeline writes a read-only depth/stencil attachment");
-            return;
+            return Context->Reject("BindGraphicsPipelineState", "pipeline writes a read-only depth/stencil attachment");
         }
         Real()->BindGraphicsPipelineState(pipeline.Get()->Real());
         Command->Track(input);
         AddDependency(pipeline.Get());
-        if (Layout.Get() != pipeline.Get()->Layout) BoundSets.clear();
+        auto* selected = pipeline.Get()->Layout;
+        if (Layout.Get() != selected) BoundSets.clear();
         if (Pipeline.Get() != pipeline.Get()) VertexBuffers.clear();
         Pipeline = pipeline;
-        Layout = pipeline.Get()->Layout;
+        Layout = selected;
+        return true;
     }
     void SetStencilReference(uint8_t reference) noexcept override {
-        if (!Active("SetStencilReference")) return;
+        if (StageFailed || !CheckStage(Active("SetStencilReference"))) return;
         Real()->SetStencilReference(reference);
     }
     void BindVertexBuffers(std::span<const VertexBufferBinding> bindings) noexcept override {
-        if (!Active("BindVertexBuffers")) return;
+        if (StageFailed || !CheckStage(Active("BindVertexBuffers"))) return;
         if (!Pipeline) {
-            Context->Reject("BindVertexBuffers", "bind a pipeline before vertex buffers");
+            CheckStage(Context->Reject("BindVertexBuffers", "bind a pipeline before vertex buffers"));
             return;
         }
-        vector<VertexBufferBinding> nativeBindings;
-        unordered_set<uint32_t> seen;
+        InlineVector<VertexBufferBinding, 8> nativeBindings;
         uint32_t low = std::numeric_limits<uint32_t>::max(), high = 0;
         const auto maximum = Context->NativeDevice->GetCapabilities().Limits.MaxVertexInputBindings;
         for (const auto& binding : bindings) {
             const auto native = Lookup(*Context, binding.View.Target, "BindVertexBuffers");
-            if (!native) return;
+            if (!CheckStage(bool(native))) return;
             const auto desc = binding.View.Target->GetDesc();
-            if (binding.Binding >= maximum || !seen.insert(binding.Binding).second || !desc.Usage.HasFlag(BufferUse::Vertex) || !RangeFits(desc.Size, binding.View.Offset, binding.View.Size) || binding.View.Size > std::numeric_limits<uint32_t>::max()) {
-                Context->Reject("BindVertexBuffers", "vertex buffer slot, usage, or range is invalid");
+            const auto slot = std::ranges::find(Pipeline->Buffers, binding.Binding, &VertexBufferLayout::Binding);
+            if (slot == Pipeline->Buffers.end()) {
+                CheckStage(Context->Reject("BindVertexBuffers", "slot is absent from the current pipeline vertex input"));
+                return;
+            }
+            if (binding.Binding >= maximum || std::ranges::find(nativeBindings, binding.Binding, &VertexBufferBinding::Binding) != nativeBindings.end() || !desc.Usage.HasFlag(BufferUse::Vertex) || !RangeFits(desc.Size, binding.View.Offset, binding.View.Size) || binding.View.Size > std::numeric_limits<uint32_t>::max()) {
+                CheckStage(Context->Reject("BindVertexBuffers", "vertex buffer slot, usage, or range is invalid"));
                 return;
             }
             nativeBindings.push_back({binding.Binding, {native.Get(), binding.View.Offset, binding.View.Size}});
@@ -972,7 +1090,7 @@ public:
             high = std::max(high, binding.Binding);
         }
         if (!bindings.empty() && high - low + 1 != bindings.size()) {
-            Context->Reject("BindVertexBuffers", "vertex buffer bindings must be contiguous");
+            CheckStage(Context->Reject("BindVertexBuffers", "vertex buffer bindings must be contiguous"));
             return;
         }
         Real()->BindVertexBuffers(nativeBindings);
@@ -982,12 +1100,12 @@ public:
         }
     }
     void BindIndexBuffer(IndexBufferView view) noexcept override {
-        if (!Active("BindIndexBuffer")) return;
+        if (StageFailed || !CheckStage(Active("BindIndexBuffer"))) return;
         const auto native = Lookup(*Context, view.Target, "BindIndexBuffer");
-        if (!native) return;
+        if (!CheckStage(bool(native))) return;
         const auto desc = view.Target->GetDesc();
         if (!desc.Usage.HasFlag(BufferUse::Index) || (view.Stride != 2 && view.Stride != 4) || view.Offset >= desc.Size || view.Offset % view.Stride) {
-            Context->Reject("BindIndexBuffer", "index buffer usage, stride, or offset is invalid");
+            CheckStage(Context->Reject("BindIndexBuffer", "index buffer usage, stride, or offset is invalid"));
             return;
         }
         auto converted = view;
@@ -996,50 +1114,63 @@ public:
         Command->Track(view.Target);
         IndexBuffer = view;
     }
-    bool DrawReady(std::string_view operation, bool indexed) const noexcept {
+    bool DrawReady(std::string_view operation, bool indexed, uint64_t vertexEnd = 0, uint64_t instanceEnd = 0) noexcept {
+        return !StageFailed && CheckStage(ValidateDraw(operation, indexed, vertexEnd, instanceEnd));
+    }
+    bool ValidateDraw(std::string_view operation, bool indexed, uint64_t vertexEnd, uint64_t instanceEnd) const noexcept {
         if (!Active(operation)) return false;
-        if (!Pipeline || !Context->Find(Pipeline.Get()) || !Pipeline.Get()->Ready(operation)) return Context->Reject(operation, "graphics pipeline is not bound or has been destroyed");
+        if (!Pipeline) return Context->Reject(operation, "graphics pipeline is not bound");
+        if (!Pipeline->Ready(operation)) return false;
         if (!ParametersReady(operation)) return false;
         for (const auto& binding : Pipeline.Get()->Buffers) {
             const auto found = VertexBuffers.find(binding.Binding);
-            if (found == VertexBuffers.end() || !Lookup(*Context, found->second.Target, operation)) return Context->Reject(operation, "required vertex buffer has not been bound");
+            if (found == VertexBuffers.end()) return Context->Reject(operation, "required vertex buffer has not been bound");
+            if (!Lookup(*Context, found->second.Target, operation)) return false;
+            // Vertex indices come from the GPU on indexed draws. Direct instance bounds are still known.
+            const auto end = binding.StepMode == VertexStepMode::Vertex ? vertexEnd : instanceEnd;
+            if (end && end > found->second.Size / binding.ArrayStride)
+                return Context->Reject(operation, "vertex or instance buffer range is too small");
         }
         if (indexed) {
-            if (!IndexBuffer || !Lookup(*Context, IndexBuffer->Target, operation)) return Context->Reject(operation, "index buffer has not been bound");
+            if (!IndexBuffer) return Context->Reject(operation, "index buffer has not been bound");
+            if (!Lookup(*Context, IndexBuffer->Target, operation)) return false;
             if (Pipeline.Get()->Primitive.StripIndexFormat && GetIndexFormatSizeInBytes(*Pipeline.Get()->Primitive.StripIndexFormat) != IndexBuffer->Stride) return Context->Reject(operation, "index format does not match primitive restart format");
         }
         return true;
     }
     void Draw(uint32_t count, uint32_t instances, uint32_t first, uint32_t firstInstance) noexcept override {
-        if (!DrawReady("Draw", false)) return;
-        if (count && instances)
-            for (const auto& binding : Pipeline.Get()->Buffers) {
-                const auto& view = VertexBuffers.at(binding.Binding);
-                const uint64_t end = binding.StepMode == VertexStepMode::Vertex ? uint64_t(first) + count : uint64_t(firstInstance) + instances;
-                if (end * binding.ArrayStride > view.Size) {
-                    Context->Reject("Draw", "vertex or instance buffer range is too small");
-                    return;
-                }
-            }
+        if (!DrawReady("Draw", false, count && instances ? uint64_t{first} + count : 0, count && instances ? uint64_t{firstInstance} + instances : 0)) return;
         Real()->Draw(count, instances, first, firstInstance);
     }
     void DrawIndexed(uint32_t count, uint32_t instances, uint32_t first, int32_t vertexOffset, uint32_t firstInstance) noexcept override {
-        if (!DrawReady("DrawIndexed", true)) return;
+        if (!DrawReady("DrawIndexed", true, 0, count && instances ? uint64_t{firstInstance} + instances : 0)) return;
         if (instances && (uint64_t(first) + count) * IndexBuffer->Stride > IndexBuffer->Target->GetDesc().Size - IndexBuffer->Offset) {
-            Context->Reject("DrawIndexed", "index buffer range is too small");
+            CheckStage(Context->Reject("DrawIndexed", "index buffer range is too small"));
             return;
         }
         Real()->DrawIndexed(count, instances, first, vertexOffset, firstInstance);
     }
-    void DrawIndirect(Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
-        if (DrawReady("DrawIndirect", false) && (Context->NativeDevice->GetCapabilities().Features.IndirectDraw || Context->Reject("DrawIndirect", "indirect draws are unsupported")) && Indirect(buffer, offset, uint64_t(count) * sizeof(DrawIndirectArguments), "DrawIndirect")) {
-            Real()->DrawIndirect(Lookup(*Context, buffer, "DrawIndirect").Get(), offset, count);
+    void RecordIndirect(Buffer* buffer, uint64_t offset, uint32_t count, bool indexed) noexcept {
+        const auto operation = indexed ? "DrawIndexedIndirect" : "DrawIndirect";
+        if (!DrawReady(operation, indexed)) return;
+        if (!Context->NativeDevice->GetCapabilities().Features.IndirectDraw) {
+            CheckStage(Context->Reject(operation, "indirect draws are unsupported"));
+            return;
         }
+        const auto stride = indexed ? sizeof(DrawIndexedIndirectArguments) : sizeof(DrawIndirectArguments);
+        const auto native = Indirect(buffer, offset, count * uint64_t{stride}, operation);
+        if (!CheckStage(bool(native))) return;
+        if (indexed)
+            Real()->DrawIndexedIndirect(native.Get(), offset, count);
+        else
+            Real()->DrawIndirect(native.Get(), offset, count);
+        Command->Track(buffer);
+    }
+    void DrawIndirect(Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
+        RecordIndirect(buffer, offset, count, false);
     }
     void DrawIndexedIndirect(Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
-        if (DrawReady("DrawIndexedIndirect", true) && (Context->NativeDevice->GetCapabilities().Features.IndirectDraw || Context->Reject("DrawIndirect", "indirect draws are unsupported")) && Indirect(buffer, offset, uint64_t(count) * sizeof(DrawIndexedIndirectArguments), "DrawIndexedIndirect")) {
-            Real()->DrawIndexedIndirect(Lookup(*Context, buffer, "DrawIndexedIndirect").Get(), offset, count);
-        }
+        RecordIndirect(buffer, offset, count, true);
     }
 };
 
@@ -1060,7 +1191,8 @@ public:
     }
     bool DispatchReady(std::string_view operation) const noexcept {
         if (!Active(operation)) return false;
-        return (Pipeline && Context->Find(Pipeline.Get()) && Pipeline.Get()->Ready(operation) && ParametersReady(operation)) || Context->Reject(operation, "compute pipeline or parameters are not bound");
+        if (!Pipeline || !Context->Find(Pipeline.Get())) return Context->Reject(operation, "compute pipeline is not bound");
+        return Pipeline->Ready(operation) && ParametersReady(operation);
     }
     void Dispatch(uint32_t x, uint32_t y, uint32_t z) noexcept override {
         if (!DispatchReady("Dispatch")) return;
@@ -1075,54 +1207,124 @@ public:
         Real()->Dispatch(x, y, z);
     }
     void DispatchIndirect(Buffer* buffer, uint64_t offset) noexcept override {
-        if (DispatchReady("DispatchIndirect") && (Context->NativeDevice->GetCapabilities().Features.IndirectDispatch || Context->Reject("DispatchIndirect", "indirect dispatch is unsupported")) && Indirect(buffer, offset, sizeof(DispatchIndirectArguments), "DispatchIndirect")) {
-            Real()->DispatchIndirect(Lookup(*Context, buffer, "DispatchIndirect").Get(), offset);
+        if (!DispatchReady("DispatchIndirect")) return;
+        if (!Context->NativeDevice->GetCapabilities().Features.IndirectDispatch) {
+            Context->Reject("DispatchIndirect", "indirect dispatch is unsupported");
+            return;
         }
+        const auto native = Indirect(buffer, offset, sizeof(DispatchIndirectArguments), "DispatchIndirect");
+        if (!native) return;
+        Real()->DispatchIndirect(native.Get(), offset);
+        Command->Track(buffer);
     }
 };
 
-Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
-    if (!Recording("BeginRenderPass")) return nullptr;
-    if (Allocator->Queue->GetQueueType() != QueueType::Direct) {
-        Context->Reject("BeginRenderPass", "render pass requires a graphics queue");
+bool CommandBufferValidation::CanBeginRenderPass() noexcept {
+    return Recording("BeginRenderPass") &&
+           (Allocator->Queue->GetQueueType() == QueueType::Direct || Context->Reject("BeginRenderPass", "render pass requires a graphics queue"));
+}
+
+#ifdef RADRAY_ENABLE_VULKAN
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(
+    const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept {
+    if (!CanBeginRenderPass()) return nullptr;
+    if (!Context->VulkanDevice || !instance.Layout || &instance.Layout->GetOwner() != Context->PublicDevice.Get()) {
+        Context->Reject("BeginRenderPass", "explicit subpasses require a layout owned by this Vulkan device");
         return nullptr;
     }
-    vector<RenderPassColorAttachment> colors(desc.Colors.begin(), desc.Colors.end());
-    auto converted = desc;
-    for (auto& color : colors) {
-        const auto view = Lookup(*Context, color.View, "BeginRenderPass");
+    vector<vulkan::BoundAttachmentVulkan> attachments(instance.Attachments.begin(), instance.Attachments.end());
+    for (auto& a : attachments) {
+        const auto view = Lookup(*Context, a.View, "BeginRenderPass");
         if (!view) return nullptr;
+        a.View = view.Get();
+    }
+    const vulkan::RenderPassInstanceVulkan converted{instance.Layout, attachments};
+    if (!vulkan::ValidateRenderPassInstanceVulkan(desc, converted, *Context->VulkanDevice.Get())) {
+        Context->Reject("BeginRenderPass", "invalid explicit Vulkan render pass attachments or dimensions");
+        return nullptr;
+    }
+    auto native = static_cast<vulkan::CommandBufferVulkan*>(Real())->BeginRenderPass(desc, &converted);
+    if (!native) return nullptr;
+    auto encoder = make_unique<GraphicsEncoderValidation>(Context, native.Release(), this, instance.Layout->GetSignature(0), TextureViewUsage::UNKNOWN);
+    for (const auto& a : instance.Attachments) {
+        encoder->FramebufferViews.push_back(a.View);
+        Pin(Context->Find(a.View).Get());
+    }
+    encoder->Target = {instance.Layout, 0};
+    encoder->EnterSubpass();
+    Active = encoder.get();
+    return encoder;
+}
+#endif
+
+std::optional<AttachmentSignature> ConvertRenderScope(
+    const ValidationContext& context, std::string_view operation, RenderPassBeginDescriptor& scope,
+    InlineVector<RenderPassColorAttachment, 8>& colors) noexcept {
+    if (scope.Colors.size() > context.NativeDevice->GetCapabilities().Limits.MaxColorAttachments) {
+        context.Reject(operation, "too many color attachments");
+        return std::nullopt;
+    }
+    for (auto color : scope.Colors) {
+        const auto view = Lookup(context, color.View, operation);
+        if (!view) return std::nullopt;
         color.View = view.Get();
         if (color.ResolveTarget) {
-            const auto target = Lookup(*Context, color.ResolveTarget.Get(), "BeginRenderPass");
-            if (!target) return nullptr;
+            const auto target = Lookup(context, color.ResolveTarget.Get(), operation);
+            if (!target) return std::nullopt;
             color.ResolveTarget = target.Get();
         }
+        colors.push_back(color);
     }
-    if (converted.DepthStencil) {
-        const auto view = Lookup(*Context, converted.DepthStencil->View, "BeginRenderPass");
-        if (!view) return nullptr;
-        converted.DepthStencil->View = view.Get();
-        if (converted.DepthStencil->Resolve) {
-            const auto target = Lookup(*Context, converted.DepthStencil->Resolve->Target, "BeginRenderPass");
-            if (!target) return nullptr;
-            converted.DepthStencil->Resolve->Target = target.Get();
+    scope.Colors = colors;
+    if (scope.DepthStencil) {
+        const auto view = Lookup(context, scope.DepthStencil->View, operation);
+        if (!view) return std::nullopt;
+        scope.DepthStencil->View = view.Get();
+        if (scope.DepthStencil->Resolve) {
+            const auto target = Lookup(context, scope.DepthStencil->Resolve->Target, operation);
+            if (!target) return std::nullopt;
+            scope.DepthStencil->Resolve->Target = target.Get();
         }
     }
-    const auto signature = ValidateRenderScope(desc, *Context->NativeDevice);
-    if (!signature) {
-        Context->Reject("BeginRenderPass", "attachments, load/store operations, or render area are invalid");
-        return nullptr;
-    }
-    converted.Colors = colors;
-    auto native = Real()->BeginRenderPass(converted);
+    const auto signature = ValidateRenderScope(scope, *context.NativeDevice);
+    if (!signature) context.Reject(operation, "attachments, load/store operations, or render area are invalid");
+    return signature;
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
+    return BeginValidatedRenderPass(desc, [&](const auto& scope, const AttachmentSignature&) { return Real()->BeginRenderPass(scope); });
+}
+
+template <class BeginFn>
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginValidatedRenderPass(
+    const RenderPassBeginDescriptor& desc, BeginFn&& begin) noexcept {
+    if (!CanBeginRenderPass()) return nullptr;
+    InlineVector<RenderPassColorAttachment, 8> colors;
+    auto converted = desc;
+    const auto signature = ConvertRenderScope(*Context, "BeginRenderPass", converted, colors);
+    if (!signature) return nullptr;
+    auto native = begin(converted, *signature);
     if (!native) return nullptr;
     auto encoder = make_unique<GraphicsEncoderValidation>(Context, native.Release(), this, *signature, desc.DepthStencil ? desc.DepthStencil->View->GetDesc().Usage : TextureViewUsage::UNKNOWN);
     for (const auto& color : desc.Colors) {
+        encoder->AddAttachment(*color.View, TextureAspect::Color, TextureAspect::Color);
+        if (color.ResolveTarget) encoder->AddAttachment(*color.ResolveTarget.Get(), TextureAspect::Color, TextureAspect::Color);
         Pin(Context->Find(color.View).Get());
         if (color.ResolveTarget) Pin(Context->Find(color.ResolveTarget.Get()).Get());
     }
     if (desc.DepthStencil) {
+        const auto& attachment = *desc.DepthStencil;
+        const auto usage = attachment.View->GetDesc().Usage;
+        TextureAspects written;
+        if (!IsDepthReadOnly(usage)) written |= TextureAspect::Depth;
+        if (!IsStencilReadOnly(usage)) written |= TextureAspect::Stencil;
+        encoder->AddAttachment(*attachment.View, TextureAspect::Depth | TextureAspect::Stencil, written);
+        if (attachment.Resolve) {
+            TextureAspects resolved;
+            if (attachment.Resolve->DepthMode != ResolveMode::None) resolved |= TextureAspect::Depth;
+            if (attachment.Resolve->StencilMode != ResolveMode::None) resolved |= TextureAspect::Stencil;
+            encoder->AddAttachment(*attachment.Resolve->Target, resolved, resolved);
+        }
         Pin(Context->Find(desc.DepthStencil->View).Get());
         if (desc.DepthStencil->Resolve) Pin(Context->Find(desc.DepthStencil->Resolve->Target).Get());
     }
@@ -1140,6 +1342,7 @@ void CommandBufferValidation::EndRenderPass(unique_ptr<GraphicsCommandEncoder> e
     }
     auto native = wrapper.Get()->TakeNative();
     Real()->EndRenderPass(std::move(native));
+    TimestampQueryWidth = 1;
     wrapper.Get()->Open = false;
     wrapper.Get()->Retire();
     Active = nullptr;
@@ -1175,162 +1378,105 @@ void CommandBufferValidation::EndComputePass(unique_ptr<ComputeCommandEncoder> e
     encoder.reset();
 }
 
-bool BufferStateUsage(BufferStates states, BufferUses usage) noexcept {
-    if (!states || (states.value() & ~((uint32_t(BufferState::HostWrite) << 1) - 1))) return false;
-    const std::pair<BufferState, BufferUse> requirements[]{
-        {BufferState::CopySource, BufferUse::CopySource}, {BufferState::CopyDestination, BufferUse::CopyDestination}, {BufferState::Vertex, BufferUse::Vertex}, {BufferState::Index, BufferUse::Index}, {BufferState::CBuffer, BufferUse::CBuffer}, {BufferState::ShaderRead, BufferUse::Resource}, {BufferState::UnorderedAccess, BufferUse::UnorderedAccess}, {BufferState::Indirect, BufferUse::Indirect}, {BufferState::HostRead, BufferUse::MapRead}, {BufferState::HostWrite, BufferUse::MapWrite}};
-    for (const auto& [state, use] : requirements)
-        if (states.HasFlag(state) && !usage.HasFlag(use)) return false;
-    return true;
-}
-
-bool TextureStateUsage(TextureStates states, TextureUses usage) noexcept {
-    if ((states.HasFlag(TextureState::DepthReadStencilWrite) || states.HasFlag(TextureState::DepthWriteStencilRead)) &&
-        (!usage.HasFlag(TextureUse::DepthStencilRead) || !usage.HasFlag(TextureUse::DepthStencilWrite))) return false;
-    if (states.HasFlag(TextureState::AttachmentResolveDestination) && (!usage.HasFlag(TextureUse::RenderTarget) && !usage.HasFlag(TextureUse::DepthStencilWrite))) return false;
-    if (!states || (states.value() & ~((uint32_t(TextureState::AttachmentResolveDestination) << 1) - 1))) return false;
-    const std::pair<TextureState, TextureUse> requirements[]{
-        {TextureState::CopySource, TextureUse::CopySource}, {TextureState::CopyDestination, TextureUse::CopyDestination}, {TextureState::ShaderRead, TextureUse::Resource}, {TextureState::UnorderedAccess, TextureUse::UnorderedAccess}, {TextureState::RenderTarget, TextureUse::RenderTarget}, {TextureState::DepthRead, TextureUse::DepthStencilRead}, {TextureState::DepthWrite, TextureUse::DepthStencilWrite}, {TextureState::ResolveSource, TextureUse::CopySource}, {TextureState::ResolveDestination, TextureUse::CopyDestination}};
-    for (const auto& [state, use] : requirements)
-        if (states.HasFlag(state) && !usage.HasFlag(use)) return false;
-    return true;
-}
-
 void CommandBufferValidation::ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept {
     if (!Recording("ResourceBarrier")) return;
-    vector<ResourceBarrierDescriptor> converted;
+    const auto queue = Allocator->Queue->GetQueueType();
+    const auto queueStages = Context->NativeDevice->GetCapabilities().Queues[static_cast<size_t>(queue)].SupportedQueueStages;
+    InlineVector<ResourceBarrierDescriptor, 8> converted;
     converted.reserve(barriers.size());
-    for (auto barrier : barriers) {
-        const bool valid = std::visit([&](auto& value) {
-            using V = std::decay_t<decltype(value)>;
-            const auto native = Lookup(*Context, value.Target, "ResourceBarrier");
-            if (!native) return false;
-            if constexpr (std::is_same_v<V, BarrierBufferDescriptor>) {
-                const auto desc = value.Target->GetDesc();
-                if (!BufferRangeFits(desc.Size, value.Range) || !BufferStateUsage(value.Before, desc.Usage) || !BufferStateUsage(value.After, desc.Usage) || value.After.HasFlag(BufferState::Undefined)) return false;
-                if ((value.BeforeStages.value() | value.AfterStages.value()) & ~ShaderStages{ShaderStage::Graphics | ShaderStage::Compute}.value()) return false;
-            } else if constexpr (std::is_same_v<V, BarrierTextureDescriptor>) {
-                const auto desc = value.Target->GetDesc();
-                const auto range = NormalizeSubresourceRange(desc, value.Range);
-                if (!range) return false;
-                const auto allAspects = GetTextureFormatAspects(desc.Format);
-                if (allAspects.HasFlag(TextureAspect::Stencil) && range->Aspects != allAspects && !Context->NativeDevice->GetCapabilities().Features.IndependentDepthStencilTransitions) return false;
-                for (const auto state : {value.Before, value.After}) {
-                    if (state.HasFlag(TextureState::AttachmentResolveDestination) && state != TextureState::AttachmentResolveDestination) return false;
-                    const auto mixed = state.value() & (uint32_t(TextureState::DepthReadStencilWrite) | uint32_t(TextureState::DepthWriteStencilRead));
-                    if (mixed && (!allAspects.HasFlag(TextureAspect::Stencil) || range->Aspects != allAspects ||
-                                  (mixed & (mixed - 1)) || (state.value() & ~(mixed | uint32_t(TextureState::ShaderRead))))) return false;
-                }
-                if (!TextureStateUsage(value.Before, desc.Usage) || !TextureStateUsage(value.After, desc.Usage) || value.After.HasFlag(TextureState::Undefined)) return false;
-                if ((value.BeforeStages.value() | value.AfterStages.value()) & ~ShaderStages{ShaderStage::Graphics | ShaderStage::Compute}.value()) return false;
-            } else {
-                if (!Context->NativeDevice->GetCapabilities().Features.UavMemoryBarrier) return false;
-                const auto tag = value.Target->GetTag();
-                if (tag == GpuObjectTag::Buffer) {
-                    if (!static_cast<Buffer*>(value.Target)->GetDesc().Usage.HasFlag(BufferUse::UnorderedAccess)) return false;
-                } else if (tag == GpuObjectTag::Texture) {
-                    if (!static_cast<Texture*>(value.Target)->GetDesc().Usage.HasFlag(TextureUse::UnorderedAccess)) return false;
-                } else {
-                    return false;
-                }
+    const auto valid = [&](const auto& value) {
+        using V = std::decay_t<decltype(value)>;
+        const auto& before = value.Before;
+        const auto& after = value.After;
+        if (!ValidBarrierScope(before.Stages, before.Access, queueStages) || !ValidBarrierScope(after.Stages, after.Access, queueStages) ||
+            !after.Stages) return false;
+        const auto desc = value.Target->GetDesc();
+        if constexpr (std::is_same_v<V, BarrierBufferDescriptor>) {
+            if (!BufferRangeFits(desc.Size, value.Range) || !BufferAccessMatchesUsage(before.Access, desc.Usage) ||
+                !BufferAccessMatchesUsage(after.Access, desc.Usage)) return false;
+        } else {
+            if (!after.IsDefined() || !TextureSyncMatchesUsage(before, desc.Usage, true) ||
+                !TextureSyncMatchesUsage(after, desc.Usage)) return false;
+            const auto range = NormalizeSubresourceRange(desc, value.Range);
+            if (!range) return false;
+            const auto allAspects = GetTextureFormatAspects(desc.Format);
+            if (allAspects.HasFlag(TextureAspect::Stencil) && range->Aspects != allAspects &&
+                !Context->NativeDevice->GetCapabilities().Features.IndependentDepthStencilTransitions) return false;
+            for (const auto layout : {before.Layout, after.Layout}) {
+                if ((layout == TextureLayout::DepthReadStencilWrite || layout == TextureLayout::DepthWriteStencilRead) &&
+                    (!allAspects.HasFlag(TextureAspect::Stencil) || range->Aspects != allAspects)) return false;
             }
-            value.Target = native.Get();
-            return true;
-        },
-                                      barrier);
-        if (!valid) {
-            Context->Reject("ResourceBarrier", "barrier state, usage, stages, or range is invalid");
-            return;
         }
+        return true;
+    };
+    const auto convert = [&](auto value) {
+        const auto native = Lookup(*Context, value.Target, "ResourceBarrier");
+        if (!native) return false;
+        value.Target = native.Get();
+        if (!valid(value)) return Context->Reject("ResourceBarrier", "barrier state, usage, stages, or range is invalid");
 #ifdef RADRAY_ENABLE_VULKAN
-        if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
+        if (Context->VulkanDevice) {
             const auto flags = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue->QueueFlags;
-            const bool supported = std::visit([&](const auto& value) {
-                using V = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<V, BarrierUavDescriptor>) {
-                    return (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
-                } else {
-                    VkPipelineStageFlags before, after;
-                    if constexpr (std::is_same_v<V, BarrierBufferDescriptor>) {
-                        before = vulkan::BufferStateToPipelineStageFlags(value.Before);
-                        after = vulkan::BufferStateToPipelineStageFlags(value.After);
-                    } else {
-                        before = vulkan::TextureStateToPipelineStageFlags(value.Before, true);
-                        after = vulkan::TextureStateToPipelineStageFlags(value.After, false);
-                    }
-                    return vulkan::ArePipelineStagesSupportedVulkan(vulkan::ResolveShaderPipelineStagesVulkan(before, value.BeforeStages, flags), flags) &&
-                           vulkan::ArePipelineStagesSupportedVulkan(vulkan::ResolveShaderPipelineStagesVulkan(after, value.AfterStages, flags), flags);
-                }
-            },
-                                              barrier);
-            if (!supported) {
-                Context->Reject("ResourceBarrier", "barrier stages are unsupported by this Vulkan queue family");
-                return;
-            }
+            const auto supported = [flags](PipelineStages stages) { return !stages || vulkan::ArePipelineStagesSupportedVulkan(vulkan::PipelineStagesToVulkan(stages), flags); };
+            if (!supported(value.Before.Stages) || !supported(value.After.Stages))
+                return Context->Reject("ResourceBarrier", "barrier stages are unsupported by this Vulkan queue family");
         }
 #endif
 #ifdef RADRAY_ENABLE_D3D12
-        if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12) {
-            const auto type = static_cast<d3d12::CmdListD3D12*>(Real())->Type;
-            const bool supported = std::visit([&](const auto& value) {
-                using V = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<V, BarrierUavDescriptor>) {
-                    return type != D3D12_COMMAND_LIST_TYPE_COPY;
-                } else {
-                    const auto stages = value.BeforeStages | value.AfterStages;
-                    if (type == D3D12_COMMAND_LIST_TYPE_COPY && stages) return false;
-                    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE && (stages & ShaderStage::Graphics)) return false;
-                    const auto validState = [&](D3D12_RESOURCE_STATES state, ShaderStages shaders) {
-                        return d3d12::AreResourceStatesSupportedD3D12(d3d12::ResolveShaderResourceStatesD3D12(state, shaders, type), type);
-                    };
-                    if constexpr (std::is_same_v<V, BarrierBufferDescriptor>) {
-                        return validState(d3d12::MapType(value.Before), value.BeforeStages) && validState(d3d12::MapType(value.After), value.AfterStages);
-                    } else {
-                        const auto range = ResolveSubresourceRange(value.Target->GetDesc(), value.Range);
-                        for (const auto aspect : {TextureAspect::Color, TextureAspect::Depth, TextureAspect::Stencil}) {
-                            if (range.Aspects.HasFlag(aspect) &&
-                                (!validState(d3d12::MapType(TextureStateForAspect(value.Before, aspect)), value.BeforeStages) ||
-                                 !validState(d3d12::MapType(TextureStateForAspect(value.After, aspect)), value.AfterStages))) return false;
-                        }
-                        return true;
-                    }
-                }
-            },
-                                              barrier);
-            if (!supported) {
-                Context->Reject("ResourceBarrier", "resource states or shader stages are unsupported by this D3D12 command list");
-                return;
-            }
-        }
+        if (Context->D3D12Device && !d3d12::SupportsBarrier(*static_cast<d3d12::CmdListD3D12*>(Real()), value))
+            return Context->Reject("ResourceBarrier", "resource states or shader stages are unsupported by this D3D12 command list");
 #endif
-        converted.push_back(barrier);
+        converted.emplace_back(value);
+        return true;
+    };
+    for (const auto& barrier : barriers) {
+        if (const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier)) {
+            if (!convert(*buffer)) return;
+        } else if (const auto* texture = std::get_if<BarrierTextureDescriptor>(&barrier)) {
+            if (!convert(*texture)) return;
+        } else {
+            Context->Reject("ResourceBarrier", "empty barrier");
+            return;
+        }
     }
-    for (const auto& barrier : barriers) std::visit([this](const auto& value) { Track(value.Target); }, barrier);
-    Real()->ResourceBarrier(converted);
+    Real()->ResourceBarrier({converted.data(), converted.size()});
+    for (const auto& barrier : barriers) {
+        if (const auto* buffer = std::get_if<BarrierBufferDescriptor>(&barrier))
+            Track(buffer->Target);
+        else
+            Track(std::get_if<BarrierTextureDescriptor>(&barrier)->Target);
+    }
 }
 
 void CommandBufferValidation::CopyBufferToBuffer(Buffer* dst, uint64_t dstOffset, Buffer* src, uint64_t srcOffset, uint64_t size) noexcept {
     if (!Recording("CopyBufferToBuffer")) return;
-    const auto destination = Lookup(*Context, dst, "CopyBufferToBuffer"), source = Lookup(*Context, src, "CopyBufferToBuffer");
-    if (!destination || !source) return;
+    const auto destination = Lookup(*Context, dst, "CopyBufferToBuffer");
+    if (!destination) return;
+    const auto source = Lookup(*Context, src, "CopyBufferToBuffer");
+    if (!source) return;
     const auto d = dst->GetDesc(), s = src->GetDesc();
     const auto alignment = std::max<uint64_t>(1, Context->NativeDevice->GetCapabilities().Limits.BufferCopyOffsetAlignment);
     if (!d.Usage.HasFlag(BufferUse::CopyDestination) || !s.Usage.HasFlag(BufferUse::CopySource) || !RangeFits(d.Size, dstOffset, size) || !RangeFits(s.Size, srcOffset, size) || dstOffset % alignment || srcOffset % alignment || (dst == src && dstOffset < srcOffset + size && srcOffset < dstOffset + size)) {
         Context->Reject("CopyBufferToBuffer", "copy usage, alignment, overlap, or range is invalid");
         return;
     }
+    Real()->CopyBufferToBuffer(destination.Get(), dstOffset, source.Get(), srcOffset, size);
     Track(src);
     Track(dst);
-    Real()->CopyBufferToBuffer(destination.Get(), dstOffset, source.Get(), srcOffset, size);
 }
 
 bool CommandBufferValidation::ValidateTransferQueue(const TextureDescriptor& texture, const TextureRegion2D& image, uint64_t bufferOffset, std::string_view operation) const noexcept {
 #ifdef RADRAY_ENABLE_VULKAN
-    if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
+    if (Context->VulkanDevice) {
         const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue;
         if (!vulkan::IsBufferImageTransferSupported(texture, image, bufferOffset, queue->QueueFlags, queue->MinImageTransferGranularity))
             return Context->Reject(operation, "buffer offset or image region violates queue family transfer limits");
     }
+#else
+    RADRAY_UNUSED(texture);
+    RADRAY_UNUSED(image);
+    RADRAY_UNUSED(bufferOffset);
+    RADRAY_UNUSED(operation);
 #endif
     return true;
 }
@@ -1338,8 +1484,9 @@ bool CommandBufferValidation::ValidateTransferQueue(const TextureDescriptor& tex
 bool CommandBufferValidation::CopyTextureToBufferRegion(const TextureToBufferCopyDescriptor& desc) noexcept {
     if (!Recording("CopyTextureToBufferRegion")) return false;
     const auto source = Lookup(*Context, desc.Source, "CopyTextureToBufferRegion");
+    if (!source) return false;
     const auto destination = Lookup(*Context, desc.Destination, "CopyTextureToBufferRegion");
-    if (!source || !destination) return false;
+    if (!destination) return false;
     const auto texture = desc.Source->GetDesc();
     const auto [valid, reason] = ValidateTextureReadbackRegion(texture, desc.Destination->GetDesc(), desc.Region, Context->NativeDevice->GetCapabilities().Limits);
     if (!valid) return Context->Reject("CopyTextureToBufferRegion", reason);
@@ -1353,8 +1500,9 @@ bool CommandBufferValidation::CopyTextureToBufferRegion(const TextureToBufferCop
 bool CommandBufferValidation::CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor& desc) noexcept {
     if (!Recording("CopyBufferToTextureRegion")) return false;
     const auto source = Lookup(*Context, desc.Source, "CopyBufferToTextureRegion");
+    if (!source) return false;
     const auto destination = Lookup(*Context, desc.Destination, "CopyBufferToTextureRegion");
-    if (!source || !destination) return false;
+    if (!destination) return false;
     const auto [valid, reason] = ValidateBufferTextureCopyRegion(desc.Source->GetDesc(), desc.Destination->GetDesc(), desc.Region, Context->NativeDevice->GetCapabilities().Limits);
     if (!valid) return Context->Reject("CopyBufferToTextureRegion", reason);
     if (!ValidateTransferQueue(desc.Destination->GetDesc(), desc.Region.Destination, desc.Region.SourceOffset, "CopyBufferToTextureRegion")) return false;
@@ -1365,18 +1513,16 @@ bool CommandBufferValidation::CopyBufferToTextureRegion(const BufferToTextureCop
 }
 
 bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, SubresourceRange range, Buffer* buffer, uint64_t offset, bool toTexture, std::string_view operation) noexcept {
-    const auto nativeTexture = Lookup(*Context, texture, operation);
-    if (!nativeTexture || !Lookup(*Context, buffer, operation)) return false;
     const auto t = texture->GetDesc();
     const auto b = buffer->GetDesc();
     if (range.ArrayLayerCount == SubresourceRange::All || range.MipLevelCount == SubresourceRange::All || !NormalizeSubresourceRange(t, range) || !t.Usage.HasFlag(toTexture ? TextureUse::CopyDestination : TextureUse::CopySource) || !b.Usage.HasFlag(toTexture ? BufferUse::CopySource : BufferUse::CopyDestination) || t.SampleCount != 1) return Context->Reject(operation, "texture-buffer copy usage or explicit subresources are invalid");
     range = ResolveSubresourceRange(t, range);
 #ifdef RADRAY_ENABLE_D3D12
-    if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12) {
+    if (Context->D3D12Device) {
         if (!std::has_single_bit(range.Aspects.value())) return Context->Reject(operation, "D3D12 buffer-texture copies require exactly one aspect");
         if (offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) return Context->Reject(operation, "texture-buffer copy offset is not aligned");
-        const auto* device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
-        const auto& nativeDesc = static_cast<d3d12::TextureD3D12*>(nativeTexture.Get())->RawDesc;
+        const auto* device = Context->D3D12Device.Get();
+        const auto& nativeDesc = static_cast<d3d12::TextureD3D12*>(texture)->RawDesc;
         const auto plane = range.Aspects == TextureAspect::Stencil ? 1u : 0u;
         const auto layers = Is3D(t) ? 1u : t.DepthOrArraySize;
         uint64_t end = offset;
@@ -1390,8 +1536,6 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
                 end = footprint.Offset + bytes;
             }
         }
-        Track(texture);
-        Track(buffer);
         return true;
     }
 #endif
@@ -1400,7 +1544,7 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
     auto pitch = std::max<uint64_t>(1, limits.TextureDataPitchAlignment);
     auto block = GetTextureFormatBlockInfo(t.Format);
 #ifdef RADRAY_ENABLE_VULKAN
-    if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
+    if (Context->VulkanDevice) {
         block = vulkan::GetTextureCopyBlockInfoVulkan(t.Format, range.Aspects);
         if (!block.BytesPerBlock) return Context->Reject(operation, "Vulkan buffer-image copies require exactly one aspect");
         if (IsDepthStencilFormat(t.Format)) {
@@ -1428,17 +1572,30 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
             end += required;
         }
     }
-    Track(texture);
-    Track(buffer);
     return true;
 }
 
+void CommandBufferValidation::RecordTextureBufferCopy(Texture* texture, SubresourceRange range, Buffer* buffer, uint64_t offset, bool toTexture) noexcept {
+    const auto operation = toTexture ? "CopyBufferToTexture" : "CopyTextureToBuffer";
+    if (!Recording(operation)) return;
+    const auto nativeTexture = Lookup(*Context, texture, operation);
+    if (!nativeTexture) return;
+    const auto nativeBuffer = Lookup(*Context, buffer, operation);
+    if (!nativeBuffer || !ValidateTextureBufferCopy(nativeTexture.Get(), range, nativeBuffer.Get(), offset, toTexture, operation)) return;
+    if (toTexture)
+        Real()->CopyBufferToTexture(nativeTexture.Get(), range, nativeBuffer.Get(), offset);
+    else
+        Real()->CopyTextureToBuffer(nativeBuffer.Get(), offset, nativeTexture.Get(), range);
+    Track(texture);
+    Track(buffer);
+}
+
 void CommandBufferValidation::CopyBufferToTexture(Texture* dst, SubresourceRange range, Buffer* src, uint64_t offset) noexcept {
-    if (Recording("CopyBufferToTexture") && ValidateTextureBufferCopy(dst, range, src, offset, true, "CopyBufferToTexture")) Real()->CopyBufferToTexture(Lookup(*Context, dst, "CopyBufferToTexture").Get(), range, Lookup(*Context, src, "CopyBufferToTexture").Get(), offset);
+    RecordTextureBufferCopy(dst, range, src, offset, true);
 }
 
 void CommandBufferValidation::CopyTextureToBuffer(Buffer* dst, uint64_t offset, Texture* src, SubresourceRange range) noexcept {
-    if (Recording("CopyTextureToBuffer") && ValidateTextureBufferCopy(src, range, dst, offset, false, "CopyTextureToBuffer")) Real()->CopyTextureToBuffer(Lookup(*Context, dst, "CopyTextureToBuffer").Get(), offset, Lookup(*Context, src, "CopyTextureToBuffer").Get(), range);
+    RecordTextureBufferCopy(src, range, dst, offset, false);
 }
 
 uint32_t NativeDimension(TextureDimension dim) noexcept {
@@ -1448,8 +1605,10 @@ uint32_t NativeDimension(TextureDimension dim) noexcept {
 
 void CommandBufferValidation::CopyTextureToTexture(const TextureCopyDescriptor& desc) noexcept {
     if (!Recording("CopyTextureToTexture")) return;
-    const auto src = Lookup(*Context, desc.Source, "CopyTextureToTexture"), dst = Lookup(*Context, desc.Destination, "CopyTextureToTexture");
-    if (!src || !dst) return;
+    const auto src = Lookup(*Context, desc.Source, "CopyTextureToTexture");
+    if (!src) return;
+    const auto dst = Lookup(*Context, desc.Destination, "CopyTextureToTexture");
+    if (!dst) return;
     if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12 && desc.Source == desc.Destination && desc.SourceMipLevel == desc.DestinationMipLevel && desc.SourceArrayLayer == desc.DestinationArrayLayer) {
         Context->Reject("CopyTextureToTexture", "D3D12 copies require different source and destination subresources");
         return;
@@ -1470,15 +1629,15 @@ void CommandBufferValidation::CopyTextureToTexture(const TextureCopyDescriptor& 
     converted.Source = src.Get();
     converted.Destination = dst.Get();
 #ifdef RADRAY_ENABLE_VULKAN
-    if (depthCopy && s.SampleCount > 1 && Context->NativeDevice->GetBackend() == GpuBackend::Vulkan &&
+    if (depthCopy && s.SampleCount > 1 && Context->VulkanDevice &&
         !(static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue->QueueFlags & VK_QUEUE_GRAPHICS_BIT)) {
         Context->Reject("CopyTextureToTexture", "multisampled depth copy requires a graphics queue");
         return;
     }
 #endif
+    Real()->CopyTextureToTexture(converted);
     Track(desc.Source);
     Track(desc.Destination);
-    Real()->CopyTextureToTexture(converted);
 }
 
 void CommandBufferValidation::ResolveTexture(const TextureResolveDescriptor& desc) noexcept {
@@ -1489,8 +1648,10 @@ void CommandBufferValidation::ResolveTexture(const TextureResolveDescriptor& des
         return;
     }
 #endif
-    const auto src = Lookup(*Context, desc.Source, "ResolveTexture"), dst = Lookup(*Context, desc.Destination, "ResolveTexture");
-    if (!src || !dst) return;
+    const auto src = Lookup(*Context, desc.Source, "ResolveTexture");
+    if (!src) return;
+    const auto dst = Lookup(*Context, desc.Destination, "ResolveTexture");
+    if (!dst) return;
     const auto s = desc.Source->GetDesc(), d = desc.Destination->GetDesc();
     if (NativeDimension(s.Dim) != 2 || NativeDimension(d.Dim) != 2 || s.Format != d.Format || IsDepthStencilFormat(s.Format) || s.SampleCount <= 1 || d.SampleCount != 1 || !s.Usage.HasFlag(TextureUse::CopySource) || !d.Usage.HasFlag(TextureUse::CopyDestination) || desc.SourceMipLevel >= s.MipLevels || desc.DestinationMipLevel >= d.MipLevels || !RangeFits(ArrayLayers(s), desc.SourceArrayLayer, desc.ArrayLayerCount) || !RangeFits(ArrayLayers(d), desc.DestinationArrayLayer, desc.ArrayLayerCount)) {
         Context->Reject("ResolveTexture", "resolve format, samples, usage, or subresources are invalid");
@@ -1501,10 +1662,10 @@ void CommandBufferValidation::ResolveTexture(const TextureResolveDescriptor& des
         return;
     }
 #ifdef RADRAY_ENABLE_D3D12
-    if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12) {
+    if (Context->D3D12Device) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
         support.Format = d3d12::MapType(s.Format);
-        const auto device = static_cast<d3d12::DeviceD3D12*>(Context->NativeDevice.get());
+        const auto device = Context->D3D12Device.Get();
         if (FAILED(device->Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE)) {
             Context->Reject("ResolveTexture", "D3D12 format does not support multisample resolve");
             return;
@@ -1514,16 +1675,16 @@ void CommandBufferValidation::ResolveTexture(const TextureResolveDescriptor& des
     auto converted = desc;
     converted.Source = src.Get();
     converted.Destination = dst.Get();
+    Real()->ResolveTexture(converted);
     Track(desc.Source);
     Track(desc.Destination);
-    Real()->ResolveTexture(converted);
 }
 
 bool CommandBufferValidation::ValidateQueryQueue(std::string_view operation, std::optional<QueryPipelineStage> stage) const noexcept {
     if (Context->NativeDevice->GetBackend() == GpuBackend::D3D12 && Allocator->Queue->GetQueueType() == QueueType::Copy)
         return Context->Reject(operation, "D3D12 regular timestamp heaps require a direct or compute command list");
 #ifdef RADRAY_ENABLE_VULKAN
-    if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan) {
+    if (Context->VulkanDevice) {
         const auto* queue = static_cast<vulkan::CommandBufferVulkan*>(Real())->CmdPool->Queue;
         if (stage) {
             if (!queue->TimestampValidBits || !vulkan::ArePipelineStagesSupportedVulkan(vulkan::MapType(*stage), queue->QueueFlags))
@@ -1547,30 +1708,31 @@ void CommandBufferValidation::ResetQueryPool(QueryPool* pool, uint32_t first, ui
         Context->Reject("ResetQueryPool", "query range is invalid");
         return;
     }
-    Track(pool);
     Real()->ResetQueryPool(native.Get(), first, count);
+    Track(pool);
 }
 
 void CommandBufferValidation::WriteTimestamp(const QueryTimestampDescriptor& desc) noexcept {
     if (!Recording("WriteTimestamp", false)) return;
     const auto pool = Lookup(*Context, desc.Pool, "WriteTimestamp");
     if (!pool) return;
-    if (desc.Index >= desc.Pool->GetCount() || !ValidEnum(desc.Stage)) {
+    if (uint64_t{desc.Index} + TimestampQueryWidth > desc.Pool->GetCount() || !ValidEnum(desc.Stage)) {
         Context->Reject("WriteTimestamp", "query index or stage is invalid");
         return;
     }
     if (!ValidateQueryQueue("WriteTimestamp", desc.Stage)) return;
     auto converted = desc;
     converted.Pool = pool.Get();
-    Track(desc.Pool);
     Real()->WriteTimestamp(converted);
+    Track(desc.Pool);
 }
 
 void CommandBufferValidation::ResolveQueryData(const QueryResolveDescriptor& desc) noexcept {
     if (!Recording("ResolveQueryData") || !ValidateQueryQueue("ResolveQueryData")) return;
     const auto pool = Lookup(*Context, desc.Pool, "ResolveQueryData");
+    if (!pool) return;
     const auto dst = Lookup(*Context, desc.Destination, "ResolveQueryData");
-    if (!pool || !dst) return;
+    if (!dst) return;
     const auto buffer = desc.Destination->GetDesc();
     if (!RangeFits(desc.Pool->GetCount(), desc.FirstIndex, desc.Count) || desc.DestinationOffset % 8 || !buffer.Usage.HasFlag(BufferUse::CopyDestination) || !RangeFits(buffer.Size, desc.DestinationOffset, uint64_t(desc.Count) * sizeof(uint64_t))) {
         Context->Reject("ResolveQueryData", "query range, destination usage, or destination range is invalid");
@@ -1579,9 +1741,9 @@ void CommandBufferValidation::ResolveQueryData(const QueryResolveDescriptor& des
     auto converted = desc;
     converted.Pool = pool.Get();
     converted.Destination = dst.Get();
+    Real()->ResolveQueryData(converted);
     Track(desc.Pool);
     Track(desc.Destination);
-    Real()->ResolveQueryData(converted);
 }
 
 Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<ValidationContext>& context, const TextureViewDescriptor& desc) noexcept {
@@ -1596,7 +1758,10 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
         return nullptr;
     }
     const auto normalized = NormalizeSubresourceRange(target, range);
-    if (!normalized || !ValidEnum(desc.Dim) || desc.Dim == TextureDimension::UNKNOWN || NativeDimension(desc.Dim) != NativeDimension(target.Dim) || !ValidEnum(desc.Format) || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Usage) || desc.Usage == TextureViewUsage::UNKNOWN) {
+    const bool input = desc.Usage == TextureViewUsage::PixelLocal;
+    if (!normalized || NativeDimension(desc.Dim) != NativeDimension(target.Dim) ||
+        (input && !context->NativeDevice->GetCapabilities().Features.SupportsNativeTiledPass) ||
+        (!input && desc.PixelLocalLayout != TextureLayout::Undefined)) {
         context->Reject("CreateTextureView", "invalid texture view dimension, format, usage, or range");
         return nullptr;
     }
@@ -1615,10 +1780,12 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
         context->Reject("CreateTextureView", "Vulkan cube views require a cube-compatible texture dimension");
         return nullptr;
     }
-    const auto usage = desc.Usage == TextureViewUsage::Resource ? TextureUse::Resource : desc.Usage == TextureViewUsage::RenderTarget ? TextureUse::RenderTarget
-                                                                                     : desc.Usage == TextureViewUsage::DepthRead      ? TextureUse::DepthStencilRead
-                                                                                     : IsDepthStencilViewUsage(desc.Usage)            ? TextureUse::DepthStencilWrite
-                                                                                                                                      : TextureUse::UnorderedAccess;
+    const auto usage = input                                          ? TextureUse::PixelLocal
+                       : desc.Usage == TextureViewUsage::Resource     ? TextureUse::Resource
+                       : desc.Usage == TextureViewUsage::RenderTarget ? TextureUse::RenderTarget
+                       : desc.Usage == TextureViewUsage::DepthRead    ? TextureUse::DepthStencilRead
+                       : IsDepthStencilViewUsage(desc.Usage)          ? TextureUse::DepthStencilWrite
+                                                                      : TextureUse::UnorderedAccess;
     const bool depth = IsDepthStencilViewUsage(desc.Usage);
     const bool mixed = desc.Usage == TextureViewUsage::DepthReadStencilWrite || desc.Usage == TextureViewUsage::DepthWriteStencilRead;
     if (mixed && (!GetTextureFormatAspects(target.Format).HasFlag(TextureAspect::Stencil) || !target.Usage.HasFlag(TextureUse::DepthStencilRead) || !target.Usage.HasFlag(TextureUse::DepthStencilWrite))) {
@@ -1632,17 +1799,15 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
     auto converted = desc;
     converted.Target = texture.Get()->Real();
     converted.Range = *normalized;
-    std::pair<bool, string> support{false, "texture view backend is unavailable"};
-#if defined(RADRAY_ENABLE_D3D12)
-    if (context->NativeDevice->GetBackend() == GpuBackend::D3D12)
-        support = static_cast<d3d12::DeviceD3D12*>(context->NativeDevice.get())->ValidateTextureView(converted);
+    std::string_view reason;
+#ifdef RADRAY_ENABLE_D3D12
+    if (context->D3D12Device) reason = d3d12::TextureViewError(*context->D3D12Device.Get(), converted);
 #endif
-#if defined(RADRAY_ENABLE_VULKAN)
-    if (context->NativeDevice->GetBackend() == GpuBackend::Vulkan)
-        support = static_cast<vulkan::DeviceVulkan*>(context->NativeDevice.get())->ValidateTextureView(converted);
+#ifdef RADRAY_ENABLE_VULKAN
+    if (context->VulkanDevice) reason = vulkan::TextureViewError(*context->VulkanDevice.Get(), converted);
 #endif
-    if (!support.first) {
-        context->Reject("CreateTextureView", support.second);
+    if (!reason.empty()) {
+        context->Reject("CreateTextureView", reason);
         return nullptr;
     }
     auto result = context->NativeDevice->CreateTextureView(converted);
@@ -1675,18 +1840,25 @@ public:
         Real()->Wait();
     }
     bool Submit(const CommandQueueSubmitDescriptor& desc) noexcept override {
+        return SubmitValidated(desc, {}, nullptr);
+    }
+
+private:
+    friend class VulkanExtensionValidation;
+    bool SubmitValidated(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan,
+                         Nullable<VulkanExtension*> extension) noexcept {
         if (!Ready("Submit") || Context->NativeDevice->IsDeviceLost()) return false;
         const auto validWait = [&](PipelineStages stages) {
             if (!AreWaitStagesSupported(GetQueueType(), stages))
                 return Context->Reject("Submit", "wait stages must be nonempty and supported by the queue");
 #ifdef RADRAY_ENABLE_VULKAN
-            if (Context->NativeDevice->GetBackend() == GpuBackend::Vulkan &&
+            if (Context->VulkanDevice &&
                 !vulkan::ArePipelineStagesSupportedVulkan(vulkan::PipelineStagesToVulkan(stages), static_cast<vulkan::QueueVulkan*>(Real())->QueueFlags))
                 return Context->Reject("Submit", "wait stages are unsupported by the Vulkan queue family");
 #endif
             return true;
         };
-        vector<CommandBuffer*> commands;
+        InlineVector<CommandBuffer*, 4> commands;
         for (auto* input : desc.CmdBuffers) {
             const auto wrapper = WrapperOf<CommandBufferValidation>(*Context, input, "Submit");
             if (!wrapper) return false;
@@ -1701,13 +1873,13 @@ public:
             if (!wrapper.Get()->ReferencesLive()) return Context->Reject("Submit", "recorded object has been destroyed");
             commands.push_back(wrapper.Get()->Real());
         }
-        vector<FenceWaitDescriptor> waits;
+        InlineVector<FenceWaitDescriptor, 4> waits;
         for (const auto& wait : desc.WaitFences) {
             const auto native = Lookup(*Context, wait.Target, "Submit");
             if (!native || !validWait(wait.DstStages)) return false;
             waits.push_back({native.Get(), wait.Value, wait.DstStages});
         }
-        vector<FenceSignalDescriptor> signals;
+        InlineVector<FenceSignalDescriptor, 4> signals;
         for (const auto& signal : desc.SignalFences) {
             const auto native = Lookup(*Context, signal.Target, "Submit");
             if (!native) return false;
@@ -1715,38 +1887,40 @@ public:
                 return Context->Reject("Submit", "fence signal values must increase and signal each fence once");
             signals.push_back({native.Get(), signal.Value});
         }
-        vector<VulkanBinarySemaphoreWaitDescriptor> nativeWaits;
-        vector<VulkanBinarySemaphore*> nativeSignals;
-        if ((!desc.VulkanWaitSemaphores.empty() || !desc.VulkanSignalSemaphores.empty()) && Context->NativeDevice->GetBackend() != GpuBackend::Vulkan)
-            return Context->Reject("Submit", "binary semaphores require a Vulkan device");
-        for (const auto& wait : desc.VulkanWaitSemaphores) {
+        InlineVector<VulkanBinarySemaphoreWaitDescriptor, 4> nativeWaits;
+        InlineVector<VulkanBinarySemaphore*, 4> nativeSignals;
+        for (const auto& wait : vulkan.WaitSemaphores) {
             const auto sem = Lookup(*Context, wait.Target, "Submit");
             if (!sem || !validWait(wait.DstStages)) return false;
+            if (std::ranges::find(nativeWaits, sem.Get(), &VulkanBinarySemaphoreWaitDescriptor::Target) != nativeWaits.end())
+                return Context->Reject("Submit", "a binary semaphore can only be waited on once per submission");
             nativeWaits.push_back({sem.Get(), wait.DstStages});
         }
-        for (auto* target : desc.VulkanSignalSemaphores) {
+        for (auto* target : vulkan.SignalSemaphores) {
             const auto sem = Lookup(*Context, target, "Submit");
             if (!sem) return false;
+            if (std::ranges::find(nativeSignals, sem.Get()) != nativeSignals.end())
+                return Context->Reject("Submit", "a binary semaphore can only be signaled once per submission");
             nativeSignals.push_back(sem.Get());
         }
         auto converted = desc;
         converted.CmdBuffers = commands;
         converted.WaitFences = waits;
         converted.SignalFences = signals;
-        converted.VulkanWaitSemaphores = nativeWaits;
-        converted.VulkanSignalSemaphores = nativeSignals;
-        vector<FenceValidation*> ordered;
+        InlineVector<FenceValidation*, 4> ordered;
         for (const auto& signal : desc.SignalFences) ordered.push_back(static_cast<FenceValidation*>(signal.Target));
         std::ranges::sort(ordered, {}, &ObjectRecord::ObjectId);
-        vector<std::unique_lock<std::mutex>> locks;
+        InlineVector<std::unique_lock<std::mutex>, 4> locks;
         for (auto* fence : ordered) locks.emplace_back(fence->SignalMutex);
         for (const auto& signal : desc.SignalFences) {
-            if (signal.Value <= static_cast<FenceValidation*>(signal.Target)->LastSignal) {
+            if (signal.Value <= static_cast<FenceValidation*>(signal.Target)->SignalFloor()) {
                 locks.clear();
                 return Context->Reject("Submit", "fence signal values must increase");
             }
         }
-        if (!Real()->Submit(converted)) return false;
+        const bool submitted = extension ? extension->Submit(Real(), converted, {nativeWaits, nativeSignals})
+                                         : Real()->Submit(converted);
+        if (!submitted) return false;
         for (const auto& signal : desc.SignalFences)
             static_cast<FenceValidation*>(signal.Target)->LastSignal = signal.Value;
         for (auto* input : desc.CmdBuffers) {
@@ -1756,7 +1930,90 @@ public:
         }
         return true;
     }
+};
 
+class TiledPassExtensionValidation final : public TiledPassExtension {
+public:
+    TiledPassExtensionValidation(Device& owner, const ValidationContext& context) noexcept : _owner(owner), _context(context) {}
+
+    Nullable<shared_ptr<const TiledPassLayout>> CreateTiledPassLayout(const TiledPassLayoutDesc& desc, std::string_view name) override {
+        if (!_owner.IsValid() || _owner.IsDeviceLost()) return nullptr;
+        if (!EnumContains(desc.Mode)) {
+            _context.Reject("CreateTiledPassLayout", "unknown tiled pass mode");
+            return nullptr;
+        }
+        // The native builder unwraps only for GPU work. The layout keeps the caller's device identity.
+#ifdef RADRAY_ENABLE_VULKAN
+        if (_owner.GetBackend() == GpuBackend::Vulkan && desc.Mode == TiledPassMode::Auto) {
+            // This portable flag has no equivalent on a Vulkan color or resolve reference.
+            for (const auto& stage : desc.Stages) {
+                if (stage.DepthStencilResolve.ReadOnly || std::ranges::any_of(stage.Colors, &TiledAttachmentReference::ReadOnly) ||
+                    std::ranges::any_of(stage.Resolves, &TiledAttachmentReference::ReadOnly)) {
+                    _context.Reject("CreateTiledPassLayout", "color and resolve attachments must be writable");
+                    return nullptr;
+                }
+            }
+            return vulkan::CreateTiledLayoutVulkan(_owner, desc, name);
+        }
+#endif
+        std::string_view reason;
+        auto layout = CreateLoweredLayout(_owner, desc, name, &reason);
+        if (!reason.empty()) _context.Reject("CreateTiledPassLayout", reason);
+        return layout;
+    }
+
+private:
+    Device& _owner;
+    const ValidationContext& _context;
+};
+
+class VulkanExtensionValidation final : public VulkanExtension {
+public:
+    VulkanExtensionValidation(shared_ptr<ValidationContext> context, VulkanExtension* native)
+        : _context(std::move(context)), _native(native) {}
+
+    Nullable<IntrusivePtr<RenderPassReservation>> PrepareRenderPass(const RenderPassBeginDescriptor& desc) noexcept override {
+        if (!_context->NativeDevice->IsValid() || _context->NativeDevice->IsDeviceLost()) return nullptr;
+        InlineVector<RenderPassColorAttachment, 8> colors;
+        auto converted = desc;
+        if (!ConvertRenderScope(*_context, "PrepareRenderPass", converted, colors)) return nullptr;
+        return _native->PrepareRenderPass(converted);
+    }
+
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(
+        CommandBuffer* command, const RenderPassBeginDescriptor& desc, RenderPassReservation& reservation) noexcept override {
+        auto wrapper = WrapperOf<CommandBufferValidation>(*_context, command, "BeginRenderPass");
+        if (!wrapper || _context->NativeDevice->IsDeviceLost()) return nullptr;
+        return wrapper->BeginValidatedRenderPass(desc, [&](const auto& scope, [[maybe_unused]] const AttachmentSignature& signature) -> Nullable<unique_ptr<GraphicsCommandEncoder>> {
+#ifdef RADRAY_ENABLE_VULKAN
+            if (_context->VulkanDevice && !vulkan::MatchesReservation(*_context->VulkanDevice.Get(), reservation, scope, signature)) {
+                _context->Reject("BeginRenderPass", "render pass reservation does not match the device cache or execution key");
+                return nullptr;
+            }
+#endif
+            return _native->BeginRenderPass(wrapper->Real(), scope, reservation);
+        });
+    }
+
+    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override {
+        if (!_context->NativeDevice->IsValid()) {
+            _context->Reject("CreateBinarySemaphore", "device is destroyed");
+            return nullptr;
+        }
+        if (_context->NativeDevice->IsDeviceLost()) return nullptr;
+        auto semaphore = _native->CreateBinarySemaphore();
+        if (!semaphore) return nullptr;
+        return make_unique<VulkanBinarySemaphoreValidation>(_context, semaphore.Release());
+    }
+
+    bool Submit(CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept override {
+        auto wrapper = WrapperOf<QueueValidation>(*_context, queue, "Submit");
+        return wrapper && wrapper->SubmitValidated(desc, vulkan, _native);
+    }
+
+private:
+    shared_ptr<ValidationContext> _context;
+    VulkanExtension* _native;
 };
 
 class SwapChainValidation final : public ValidatedObject<SwapChain> {
@@ -1765,22 +2022,22 @@ public:
         : ValidatedObject(std::move(context), std::move(native)) {}
     mutable vector<unique_ptr<TextureValidation>> Images;
     uint64_t LastPresentId{};
-    bool CanReleaseBackBuffers(std::string_view operation) const noexcept {
+    bool CanClearBackBufferCache(std::string_view operation) const noexcept {
         for (const auto& image : Images) {
-            if (image && !image->CanDestroy(operation)) {
+            if (image && !image->CanDestroy()) {
                 Context->Reject(operation, "a back buffer still has dependents");
                 return false;
             }
         }
         return true;
     }
-    bool ReleaseBackBuffers(std::string_view operation) noexcept {
-        if (!CanReleaseBackBuffers(operation)) return false;
+    bool ClearBackBufferCache(std::string_view operation) noexcept {
+        if (!CanClearBackBufferCache(operation)) return false;
         Images.clear();
         return true;
     }
     void Destroy() noexcept override {
-        if (ReleaseBackBuffers("Destroy")) ValidatedObject::Destroy();
+        if (ClearBackBufferCache("Destroy")) ValidatedObject::Destroy();
     }
     void SetDebugName(std::string_view name) noexcept override { ForwardDebugName(name); }
     uint32_t GetBackBufferCount() const noexcept override { return Real()->GetBackBufferCount(); }
@@ -1802,6 +2059,22 @@ public:
     }
     SwapChainAcquireResult Acquire(const SwapChainAcquireDescriptor& desc) noexcept override {
         if (!Ready("Acquire")) return {.Status = SwapChainResultCode::InvalidArgument};
+        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+        const auto isVulkan = Context->NativeDevice->GetBackend() == GpuBackend::Vulkan;
+        if (isVulkan != bool(desc.VulkanAcquireSemaphore)) {
+            Context->Reject("Acquire", "a binary acquire semaphore is required only on Vulkan");
+            return {.Status = SwapChainResultCode::InvalidArgument};
+        }
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Context->VulkanDevice) {
+            const auto* chain = static_cast<vulkan::SwapChainVulkan*>(Real());
+            if (chain->IsRetired()) return {.Status = SwapChainResultCode::OutOfDate};
+            if (chain->HasAcquiredImage()) {
+                Context->Reject("Acquire", "present or release the current back buffer first");
+                return {.Status = SwapChainResultCode::InvalidArgument};
+            }
+        }
+#endif
         auto converted = desc;
         if (desc.VulkanAcquireSemaphore) {
             converted.VulkanAcquireSemaphore = Lookup(*Context, desc.VulkanAcquireSemaphore.Get(), "Acquire");
@@ -1813,6 +2086,18 @@ public:
     }
     SwapChainPresentResult Present(const SwapChainPresentDescriptor& desc) noexcept override {
         if (!Ready("Present")) return {.Status = SwapChainResultCode::InvalidArgument};
+        if (Context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+        const bool isVulkan = Context->NativeDevice->GetBackend() == GpuBackend::Vulkan;
+        if ((isVulkan && desc.D3D12) || (!isVulkan && desc.Vulkan)) {
+            Context->Reject("Present", "present options do not match the device backend");
+            return {.Status = SwapChainResultCode::InvalidArgument};
+        }
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Context->VulkanDevice && !static_cast<vulkan::SwapChainVulkan*>(Real())->HasAcquiredImage()) {
+            Context->Reject("Present", "no back buffer has been acquired");
+            return {.Status = SwapChainResultCode::InvalidArgument};
+        }
+#endif
         const uint64_t id = desc.Vulkan ? desc.Vulkan->PresentId : 0;
         if (id && id <= LastPresentId) {
             Context->Reject("Present", "nonzero present IDs must increase for each swap chain");
@@ -1849,7 +2134,13 @@ public:
         if (_context->NativeDevice->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
         const auto queue = Lookup(*_context, desc.PresentQueue, "CreateSwapChain");
         if (!queue) return {.Status = SwapChainResultCode::InvalidArgument};
-        if (!IsSwapChainDescriptorValid(desc) || (_context->NativeDevice->GetBackend() == GpuBackend::D3D12 && queue->GetQueueType() != QueueType::Direct)) {
+        const bool dx = _context->NativeDevice->GetBackend() == GpuBackend::D3D12;
+        if (!IsSwapChainDescriptorValid(desc) || (dx && (desc.Vulkan || queue->GetQueueType() != QueueType::Direct)) ||
+            (!dx && desc.D3D12)
+#ifdef RADRAY_ENABLE_D3D12
+            || (dx && (desc.BackBufferCount < 2 || desc.BackBufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS))
+#endif
+        ) {
             _context->Reject("CreateSwapChain", "invalid swapchain descriptor or presentation queue");
             return {.Status = SwapChainResultCode::InvalidArgument};
         }
@@ -1857,7 +2148,16 @@ public:
         converted.PresentQueue = queue.Get();
         if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
             const auto old = WrapperOf<SwapChainValidation>(*_context, desc.Vulkan->OldSwapChain.Get(), "CreateSwapChain");
-            if (!old || !old->CanReleaseBackBuffers("CreateSwapChain")) return {.Status = SwapChainResultCode::InvalidArgument};
+            if (!old || !old->CanClearBackBufferCache("CreateSwapChain")) return {.Status = SwapChainResultCode::InvalidArgument};
+#ifdef RADRAY_ENABLE_VULKAN
+            if (_context->VulkanDevice) {
+                const auto* chain = static_cast<vulkan::SwapChainVulkan*>(old->Real());
+                if (chain->IsRetired() || chain->Desc.Surface != desc.Surface) {
+                    _context->Reject("CreateSwapChain", "old swap chain is retired or belongs to another surface");
+                    return {.Status = SwapChainResultCode::InvalidArgument};
+                }
+            }
+#endif
             converted.Vulkan->OldSwapChain = old->Real();
         }
         auto result = _native->CreateSwapChain(converted);
@@ -1874,51 +2174,121 @@ class ExternalResourceValidation final : public ExternalResourceExtension {
 public:
     ExternalResourceValidation(shared_ptr<ValidationContext> context, ExternalResourceExtension* native)
         : _context(std::move(context)), _native(native) {}
+    bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override {
+        return RecordOwnership(command, barriers, true);
+    }
+    bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept override {
+        return RecordOwnership(command, barriers, false);
+    }
     ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept override { return _native->GetDeviceIdentity(); }
     ExternalSupport QueryBufferSupport(const BufferDescriptor& d, const ExternalResourceDescriptor& e) const noexcept override { return _native->QueryBufferSupport(d, e); }
     ExternalSupport QueryTextureSupport(const TextureDescriptor& d, const ExternalTextureDescriptor& e) const noexcept override { return _native->QueryTextureSupport(d, e); }
     ExternalSupport QueryFenceSupport(ExternalFenceHandleType t) const noexcept override { return _native->QueryFenceSupport(t); }
     ExternalResult<unique_ptr<Buffer>> CreateExportableBuffer(const BufferDescriptor& d, const ExternalResourceDescriptor& e) noexcept override {
-        auto result = _native->CreateExportableBuffer(d, e);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Buffer>{make_unique<BufferValidation>(_context, std::get<unique_ptr<Buffer>>(std::move(result)))};
+        if (auto error = CheckBuffer("CreateExportableBuffer", d, e.HandleType)) return std::move(*error);
+        return Wrap<BufferValidation>(_native->CreateExportableBuffer(d, e));
     }
     ExternalResult<unique_ptr<Buffer>> ImportBuffer(BorrowedExternalHandle h, const ExternalBufferInfo& i) noexcept override {
-        auto result = _native->ImportBuffer(h, i);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Buffer>{make_unique<BufferValidation>(_context, std::get<unique_ptr<Buffer>>(std::move(result)))};
+        if (auto error = CheckBuffer("ImportBuffer", i.Descriptor, i.HandleType)) return std::move(*error);
+        return Wrap<BufferValidation>(_native->ImportBuffer(h, i));
     }
     ExternalResult<ExternalBufferExport> ExportBuffer(Buffer* object) noexcept override {
-        return _native->ExportBuffer(static_cast<BufferValidation*>(object)->Real());
+        const auto native = Lookup(*_context, object, "ExportBuffer");
+        if (!native) return ExternalError{"Expected a live buffer from this device"};
+        return _native->ExportBuffer(native.Get());
     }
     ExternalResult<unique_ptr<Texture>> CreateExportableTexture(const TextureDescriptor& d, const ExternalTextureDescriptor& e) noexcept override {
-        auto result = _native->CreateExportableTexture(d, e);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Texture>{make_unique<TextureValidation>(_context, std::get<unique_ptr<Texture>>(std::move(result)))};
+        if (auto error = CheckTexture("CreateExportableTexture", d, e.HandleType)) return std::move(*error);
+        return Wrap<TextureValidation>(_native->CreateExportableTexture(d, e));
     }
     ExternalResult<unique_ptr<Texture>> ImportTexture(BorrowedExternalHandle h, const ExternalTextureInfo& i) noexcept override {
-        auto result = _native->ImportTexture(h, i);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Texture>{make_unique<TextureValidation>(_context, std::get<unique_ptr<Texture>>(std::move(result)))};
+        if (auto error = CheckTexture("ImportTexture", i.Descriptor, i.HandleType)) return std::move(*error);
+        return Wrap<TextureValidation>(_native->ImportTexture(h, i));
     }
     ExternalResult<ExternalTextureExport> ExportTexture(Texture* object) noexcept override {
-        return _native->ExportTexture(static_cast<TextureValidation*>(object)->Real());
+        const auto native = Lookup(*_context, object, "ExportTexture");
+        if (!native) return ExternalError{"Expected a live texture from this device"};
+        return _native->ExportTexture(native.Get());
     }
     ExternalResult<unique_ptr<Fence>> CreateExportableFence(const ExternalFenceDescriptor& d) noexcept override {
-        auto result = _native->CreateExportableFence(d);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Fence>{make_unique<FenceValidation>(_context, std::get<unique_ptr<Fence>>(std::move(result)))};
+        if (!ValidEnum(d.HandleType) || d.InitialValue == std::numeric_limits<uint64_t>::max()) return Reject("CreateExportableFence", "invalid external fence descriptor");
+        return Wrap<FenceValidation>(_native->CreateExportableFence(d));
     }
     ExternalResult<unique_ptr<Fence>> ImportFence(BorrowedExternalHandle h, const ExternalFenceInfo& i) noexcept override {
-        auto result = _native->ImportFence(h, i);
-        if (auto* error = std::get_if<ExternalError>(&result)) return *error;
-        return unique_ptr<Fence>{make_unique<FenceValidation>(_context, std::get<unique_ptr<Fence>>(std::move(result)))};
+        if (!ValidEnum(i.HandleType)) return Reject("ImportFence", "invalid external fence descriptor");
+        return Wrap<FenceValidation>(_native->ImportFence(h, i));
     }
     ExternalResult<ExternalFenceExport> ExportFence(Fence* object) noexcept override {
-        return _native->ExportFence(static_cast<FenceValidation*>(object)->Real());
+        const auto native = Lookup(*_context, object, "ExportFence");
+        if (!native) return ExternalError{"Expected a live fence from this device"};
+        return _native->ExportFence(native.Get());
     }
 
 private:
+    template <class Wrapper, class T>
+    ExternalResult<unique_ptr<T>> Wrap(ExternalResult<unique_ptr<T>> result) const {
+        if (auto* error = std::get_if<ExternalError>(&result)) return std::move(*error);
+        auto* object = std::get_if<unique_ptr<T>>(&result);
+        if (!object || !*object) return ExternalError{"Native extension returned an empty object"};
+        if constexpr (std::is_same_v<T, Fence>)
+            return unique_ptr<T>{make_unique<Wrapper>(_context, std::move(*object), true)};
+        else
+            return unique_ptr<T>{make_unique<Wrapper>(_context, std::move(*object))};
+    }
+
+    ExternalError Reject(std::string_view operation, std::string_view reason) const noexcept {
+        _context->Reject(operation, reason);
+        return ExternalError{string{reason}};
+    }
+
+    std::optional<ExternalError> CheckBuffer(std::string_view operation, const BufferDescriptor& desc, ExternalMemoryHandleType type) const noexcept {
+        if (!ValidEnum(type) || desc.Memory != MemoryType::DeviceLocal ||
+            !IsValidBufferDescriptor(desc, _context->NativeDevice->GetCapabilities().Limits))
+            return Reject(operation, "invalid external buffer descriptor or handle type");
+        return std::nullopt;
+    }
+
+    std::optional<ExternalError> CheckTexture(std::string_view operation, const TextureDescriptor& desc, ExternalMemoryHandleType type) const noexcept {
+        if (!ValidEnum(type) || desc.Hints.HasFlag(ResourceHint::Memoryless))
+            return Reject(operation, "invalid handle type or memoryless external texture");
+        const auto [valid, reason] = ValidateTextureDescriptor(desc, _context->NativeDevice->GetCapabilities().Limits);
+        if (!valid) return Reject(operation, reason);
+        return std::nullopt;
+    }
+
+    bool RecordOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers, bool acquire) noexcept {
+        if (barriers.empty()) return true;
+        const auto operation = acquire ? "AcquireOwnership" : "ReleaseOwnership";
+        const auto cmd = WrapperOf<CommandBufferValidation>(*_context, command, operation);
+        if (!cmd || !cmd->Recording(operation) || _context->NativeDevice->IsDeviceLost()) return false;
+
+        InlineVector<ExternalResourceBarrier, 8> converted;
+        converted.reserve(barriers.size());
+        for (const auto& barrier : barriers) {
+            if (const auto* buffer = std::get_if<ExternalBufferBarrier>(&barrier)) {
+                const auto native = Lookup(*_context, buffer->Target, operation);
+                if (!native) return false;
+                if (!BufferRangeFits(native->GetDesc().Size, buffer->Range)) return _context->Reject(operation, "invalid buffer range");
+                converted.emplace_back(ExternalBufferBarrier{native.Get(), buffer->Range});
+            } else if (const auto* texture = std::get_if<ExternalTextureBarrier>(&barrier)) {
+                const auto native = Lookup(*_context, texture->Target, operation);
+                if (!native) return false;
+                const auto range = NormalizeExternalTextureRange(native->GetDesc(), texture->Range, _context->NativeDevice->GetCapabilities().Features);
+                if (!range) return _context->Reject(operation, "invalid texture subresource range or aspects");
+                converted.emplace_back(ExternalTextureBarrier{native.Get(), *range});
+            } else {
+                return _context->Reject(operation, "invalid external barrier");
+            }
+        }
+        const bool recorded = acquire ? _native->AcquireOwnership(cmd->Real(), converted) : _native->ReleaseOwnership(cmd->Real(), converted);
+        if (!recorded) return false;
+        for (const auto& barrier : barriers) {
+            if (const auto* buffer = std::get_if<ExternalBufferBarrier>(&barrier)) cmd->Track(buffer->Target);
+            if (const auto* texture = std::get_if<ExternalTextureBarrier>(&barrier)) cmd->Track(texture->Target);
+        }
+        return true;
+    }
+
     shared_ptr<ValidationContext> _context;
     ExternalResourceExtension* _native;
 };
@@ -1963,13 +2333,20 @@ void LowLatencyExtensionValidation::SetMarker(SwapChain* chain, uint64_t frameId
 }
 size_t LowLatencyExtensionValidation::GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept {
     auto native = Chain(chain);
-    return native ? _native->GetTimings(native.Get(), out) : 0;
+    return native && !out.empty() ? _native->GetTimings(native.Get(), out) : 0;
 }
 
 class DeviceValidation final : public Device {
 public:
+    void Report(std::string_view operation, std::string_view reason) const noexcept { _context->Reject(operation, reason); }
     Device* NativeDevice() const noexcept { return _context->NativeDevice.get(); }
-    explicit DeviceValidation(shared_ptr<ValidationContext> context) : _context(std::move(context)) {}
+    explicit DeviceValidation(shared_ptr<ValidationContext> context)
+        : _context(std::move(context)), _capabilities(_context->NativeDevice->GetCapabilities()) {
+        _capabilities.CanRetainParameterBindings = false;
+#ifdef RADRAY_ENABLE_VULKAN
+        _context->PublicDevice = this;
+#endif
+    }
     ~DeviceValidation() noexcept override {
         if (LiveChildren()) _context->Fatal("device destructor", "destroy all device objects before their device");
     }
@@ -1986,6 +2363,8 @@ public:
         }
         _lowLatency.reset();
         _swapChainExtension.reset();
+        _vulkanExtension.reset();
+        _tiledPassExtension.reset();
         _externalResourceExtension.reset();
         _samplers.clear();
         _queues.clear();
@@ -2004,11 +2383,18 @@ public:
         if (name == LowLatencyExtension::ExtensionName()) return GetWrappedExtension<LowLatencyExtension>(_lowLatency);
         if (name == SwapChainExtension::ExtensionName())
             return GetWrappedExtension<SwapChainExtension>(_swapChainExtension);
+        if (name == VulkanExtension::ExtensionName()) return GetWrappedExtension<VulkanExtension>(_vulkanExtension);
+        if (name == TiledPassExtension::ExtensionName()) {
+            std::lock_guard lock{_cacheMutex};
+            if (!_tiledPassExtension && _context->NativeDevice->GetExtension<TiledPassExtension>())
+                _tiledPassExtension = make_unique<TiledPassExtensionValidation>(*this, *_context);
+            return _tiledPassExtension.get();
+        }
         return _context->NativeDevice->QueryExtension(name);
     }
     const GpuDeviceCapabilities& GetCapabilities() const noexcept override {
         if (!Ready("GetCapabilities")) _context->Fatal("GetCapabilities", "cannot query a destroyed device");
-        return _context->NativeDevice->GetCapabilities();
+        return _capabilities;
     }
     GpuMemoryBudget QueryMemoryBudget() const noexcept override {
         return Ready("QueryMemoryBudget") ? _context->NativeDevice->QueryMemoryBudget() : GpuMemoryBudget{};
@@ -2073,17 +2459,9 @@ public:
         if (!result) return nullptr;
         return make_unique<QueryPoolValidation>(_context, result.Release());
     }
-    Nullable<unique_ptr<VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override {
-        if (!Ready("CreateVulkanBinarySemaphore")) return nullptr;
-        auto semaphore = _context->NativeDevice->CreateVulkanBinarySemaphore();
-        if (!semaphore) return nullptr;
-        return make_unique<VulkanBinarySemaphoreValidation>(_context, semaphore.Release());
-    }
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override {
         if (!Ready("CreateBuffer")) return nullptr;
-        if (!desc.Size || !ValidEnum(desc.Memory) || !IsBufferMemoryUsageValid(desc) || !desc.Usage ||
-            (desc.Usage.value() & ~((uint32_t(BufferUse::Indirect) << 1) - 1)) ||
-            (GetCapabilities().Limits.MaxBufferSize && desc.Size > GetCapabilities().Limits.MaxBufferSize)) {
+        if (!IsValidBufferDescriptor(desc, GetCapabilities().Limits)) {
             _context->Reject("CreateBuffer", "invalid buffer size, memory, usage or hints");
             return nullptr;
         }
@@ -2093,7 +2471,7 @@ public:
     }
     Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept override {
         if (!Ready("CreateTexture")) return nullptr;
-        const auto [valid, reason] = ValidateTextureDescriptor(desc, *this);
+        const auto [valid, reason] = ValidateTextureDescriptor(desc, *_context->NativeDevice);
         if (!valid) {
             _context->Reject("CreateTexture", reason);
             return nullptr;
@@ -2127,6 +2505,13 @@ public:
                 return nullptr;
             }
             if (!dx) {
+#ifdef RADRAY_ENABLE_VULKAN
+                if (binding.Vulkan->InputAttachmentIndex && _context->VulkanDevice &&
+                    *binding.Vulkan->InputAttachmentIndex >= _context->VulkanDevice->Properties.limits.maxPerStageDescriptorInputAttachments) {
+                    _context->Reject("CreateBindingGroupLayout", "input attachment index exceeds the device limit");
+                    return nullptr;
+                }
+#endif
                 if (vkSet && *vkSet != binding.Vulkan->Set) {
                     _context->Reject("CreateBindingGroupLayout", "group must occupy one Vulkan set");
                     return nullptr;
@@ -2151,7 +2536,7 @@ public:
         result->Descriptors.assign(desc.Bindings.begin(), desc.Bindings.end());
         for (const auto& binding : desc.Bindings) result->Bindings.push_back({binding.BindingId, binding.Count, binding.Kind,
                                                                               dx ? binding.D3D12->Placement == D3D12BufferPlacement::RootDescriptor : binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic,
-                                                                              binding.ImmutableSampler.has_value()});
+                                                                              binding.ImmutableSampler.has_value(), dx ? std::nullopt : binding.Vulkan->InputAttachmentIndex});
         return result;
     }
     Nullable<unique_ptr<PipelineLayout>> CreatePipelineLayout(const PipelineLayoutDescriptor& desc) noexcept override {
@@ -2182,7 +2567,18 @@ public:
             return nullptr;
         }
 #ifdef RADRAY_ENABLE_VULKAN
-        if (!dx && !ValidateLayoutLimitsVulkan(*_context, *static_cast<vulkan::DeviceVulkan*>(_context->NativeDevice.get()), desc)) return nullptr;
+        if (_context->VulkanDevice) {
+            if (const auto reason = vulkan::ValidateLayoutLimits(*_context->VulkanDevice.Get(), desc)) {
+                _context->Reject("CreatePipelineLayout", *reason);
+                return nullptr;
+            }
+        }
+#endif
+#ifdef RADRAY_ENABLE_D3D12
+        if (dx && !d3d12::ValidRootMappings(desc)) {
+            _context->Reject("CreatePipelineLayout", "overlapping root signature registers or push constants");
+            return nullptr;
+        }
 #endif
         auto native = _context->NativeDevice->CreatePipelineLayout({converted, desc.PushConstants});
         if (!native) return nullptr;
@@ -2208,9 +2604,35 @@ public:
     }
 
     Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept override {
+#ifdef RADRAY_ENABLE_VULKAN
+        return CreateGraphicsPipelineState(desc, nullptr);
+    }
+
+    Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(
+        const GraphicsPipelineStateDescriptor& desc, Nullable<const vulkan::SubpassTargetVulkan*> subpass) noexcept {
+        if (subpass && (!_context->VulkanDevice || !subpass->Layout || &subpass->Layout->GetOwner() != this)) {
+            _context->Reject("CreateGraphicsPipelineState", "Vulkan subpasses require a Vulkan device");
+            return nullptr;
+        }
+        const bool allowUnusedTargets = bool(subpass);
+#else
+        constexpr bool allowUnusedTargets = false;
+#endif
         if (!Ready("CreateGraphicsPipelineState")) return nullptr;
         const auto layout = WrapperOf<PipelineLayoutValidation>(*_context, desc.PipelineLayout, "CreateGraphicsPipelineState");
         if (!layout) return nullptr;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (_context->VulkanDevice && !vulkan::FitsVertexInputLimits(*_context->VulkanDevice.Get(), desc.VertexInput)) {
+            _context->Reject("CreateGraphicsPipelineState", "vertex input exceeds Vulkan attribute or binding limits");
+            return nullptr;
+        }
+#endif
+#ifdef RADRAY_ENABLE_D3D12
+        if (GetBackend() == GpuBackend::D3D12 && !d3d12::FitsVertexInputLimits(desc.VertexInput)) {
+            _context->Reject("CreateGraphicsPipelineState", "vertex input exceeds D3D12 element or stride limits");
+            return nullptr;
+        }
+#endif
         for (const auto& attribute : desc.VertexInput.Attributes)
             if (!ValidEnum(attribute.Format)) {
                 _context->Reject("CreateGraphicsPipelineState", "invalid vertex attribute format");
@@ -2229,7 +2651,7 @@ public:
             _context->Reject("CreateGraphicsPipelineState", "invalid line rasterization mode");
             return nullptr;
         }
-        if (desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !GetCapabilities().Features.NarrowQuadrilateralLines) {
+        if (GetBackend() == GpuBackend::D3D12 && desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !GetCapabilities().Features.NarrowQuadrilateralLines) {
             _context->Reject("CreateGraphicsPipelineState", "narrow quadrilateral line rasterization is unsupported");
             return nullptr;
         }
@@ -2285,7 +2707,7 @@ public:
                 return nullptr;
             }
         for (const auto& target : desc.ColorTargets)
-            if (!ValidEnum(target.Format) || target.Format == TextureFormat::UNKNOWN || IsDepthStencilFormat(target.Format) || (target.WriteMask.value() & ~uint32_t(ColorWrite::All))) {
+            if (!ValidEnum(target.Format) || (target.Format == TextureFormat::UNKNOWN && !allowUnusedTargets) || IsDepthStencilFormat(target.Format) || (target.WriteMask.value() & ~uint32_t(ColorWrite::All))) {
                 _context->Reject("CreateGraphicsPipelineState", "invalid color target format or write mask");
                 return nullptr;
             }
@@ -2293,23 +2715,34 @@ public:
             _context->Reject("CreateGraphicsPipelineState", "depth attachment requires a depth format");
             return nullptr;
         }
+        Nullable<unique_ptr<GraphicsPipelineState>> result = nullptr;
 #ifdef RADRAY_ENABLE_VULKAN
         if (auto native = _context->VulkanDevice) {
-            if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->EnabledFeatures, native->ExtProperties.ConservativeRasterization.has_value(), native->Properties.limits.strictLines)) {
-                _context->Reject("CreateGraphicsPipelineState", *unsupported);
+            if (!vulkan::ValidateSubpassPipelineVulkan(converted, subpass, *native.Get())) {
+                _context->Reject("CreateGraphicsPipelineState", "input bindings or attachment signature do not match the selected Vulkan subpass");
                 return nullptr;
             }
-        }
+            std::string_view unsupported;
+            result = native->CreateGraphicsPipelineState(converted, subpass, &unsupported);
+            if (!unsupported.empty()) _context->Reject("CreateGraphicsPipelineState", unsupported);
+        } else
 #endif
-        auto result = _context->NativeDevice->CreateGraphicsPipelineState(converted);
+        {
+            result = _context->NativeDevice->CreateGraphicsPipelineState(converted);
+        }
         if (!result) return nullptr;
-        return make_unique<GraphicsPipelineValidation>(_context, result.Release(), layout.Get(), desc);
+        auto pipeline = make_unique<GraphicsPipelineValidation>(_context, result.Release(), layout.Get(), desc);
+#ifdef RADRAY_ENABLE_VULKAN
+        if (subpass) pipeline->Target = *subpass.Get();
+#endif
+        return pipeline;
     }
     Nullable<unique_ptr<ComputePipelineState>> CreateComputePipelineState(const ComputePipelineStateDescriptor& desc) noexcept override {
         if (!Ready("CreateComputePipelineState")) return nullptr;
         const auto layout = WrapperOf<PipelineLayoutValidation>(*_context, desc.PipelineLayout, "CreateComputePipelineState");
+        if (!layout) return nullptr;
         const auto shader = Lookup(*_context, desc.CS.Target, "CreateComputePipelineState");
-        if (!layout || !shader) return nullptr;
+        if (!shader) return nullptr;
         if (desc.CS.EntryPoint.empty() || !desc.CS.Target->GetStages().HasFlag(ShaderStage::Compute)) {
             _context->Reject("CreateComputePipelineState", "compute shader name or stage is invalid");
             return nullptr;
@@ -2373,34 +2806,23 @@ private:
     }
 
     shared_ptr<ValidationContext> _context;
+    GpuDeviceCapabilities _capabilities;
     std::mutex _cacheMutex;
     unique_ptr<ExternalResourceValidation> _externalResourceExtension;
     unique_ptr<LowLatencyExtensionValidation> _lowLatency;
     unique_ptr<SwapChainExtensionValidation> _swapChainExtension;
+    unique_ptr<VulkanExtensionValidation> _vulkanExtension;
+    unique_ptr<TiledPassExtensionValidation> _tiledPassExtension;
     unordered_map<CommandQueue*, unique_ptr<QueueValidation>> _queues;
     unordered_map<Sampler*, unique_ptr<SamplerValidation>> _samplers;
 };
-
-template <class Wrapper>
-Nullable<GpuObject*> UnwrapFinalWrapper(GpuObject* object) noexcept {
-    static_assert(std::is_final_v<Wrapper>);
-    if (typeid(*object) != typeid(Wrapper)) return object;
-    auto* wrapper = static_cast<Wrapper*>(object);
-    return wrapper->Ready("UnwrapValidationObject") ? wrapper->Native : nullptr;
-}
 
 }  // namespace
 
 Nullable<GpuObject*> UnwrapValidationObject(GpuObject* object) noexcept {
     if (!object) return nullptr;
-    const auto tag = object->GetTag();
-    if (tag == GpuObjectTag::SwapChain) return UnwrapFinalWrapper<SwapChainValidation>(object);
-    if (tag == GpuObjectTag::VulkanBinarySemaphore) return UnwrapFinalWrapper<VulkanBinarySemaphoreValidation>(object);
-    if (tag == GpuObjectTag::Device) {
-        if (typeid(*object) != typeid(DeviceValidation)) return object;
-        auto* device = static_cast<DeviceValidation*>(object);
+    if (auto* device = dynamic_cast<DeviceValidation*>(object))
         return device->IsValid() ? device->NativeDevice() : nullptr;
-    }
     // ObjectRecord is a sibling base shared by all validation wrappers.
     if (auto* record = dynamic_cast<ObjectRecord*>(object))
         return record->Ready("UnwrapValidationObject") ? record->Native : nullptr;
@@ -2410,18 +2832,66 @@ Nullable<GpuObject*> UnwrapValidationObject(GpuObject* object) noexcept {
 bool ReleaseValidationSwapChainBackBuffers(SwapChain* chain, std::string_view operation) noexcept {
     if (!chain || typeid(*chain) != typeid(SwapChainValidation)) return true;
     auto* validated = static_cast<SwapChainValidation*>(chain);
-    return validated->Ready(operation) && validated->ReleaseBackBuffers(operation);
+    return validated->Ready(operation) && validated->ClearBackBufferCache(operation);
 }
 
 Nullable<shared_ptr<Device>> CreateValidationDevice(shared_ptr<Device> device, const GpuValidationOptions& options) {
     auto context = make_shared<ValidationContext>();
+#ifdef RADRAY_ENABLE_D3D12
+    context->D3D12Device = dynamic_cast<d3d12::DeviceD3D12*>(device.get());
+#endif
 #ifdef RADRAY_ENABLE_VULKAN
-    if (auto* native = device.get(); native && typeid(*native) == typeid(vulkan::DeviceVulkan))
-        context->VulkanDevice = static_cast<vulkan::DeviceVulkan*>(native);
+    context->VulkanDevice = dynamic_cast<vulkan::DeviceVulkan*>(device.get());
 #endif
     context->NativeDevice = std::move(device);
     context->Options = options;
     return make_shared<DeviceValidation>(std::move(context));
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+bool ReportRenderPassError(Device& device, std::string_view operation, std::string_view reason) noexcept {
+    auto* wrapper = dynamic_cast<DeviceValidation*>(&device);
+    if (!wrapper) return false;
+    wrapper->Report(operation, reason);
+    return true;
+}
+
+Nullable<unique_ptr<GraphicsPipelineState>> CreateValidationSubpassPipeline(
+    Device& device, const GraphicsPipelineStateDescriptor& desc, const vulkan::SubpassTargetVulkan& target) noexcept {
+    if (auto* wrapped = dynamic_cast<DeviceValidation*>(&device)) return wrapped->CreateGraphicsPipelineState(desc, &target);
+    return nullptr;
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> BeginValidationRenderPass(
+    CommandBuffer& command, const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept {
+    if (auto* wrapped = dynamic_cast<CommandBufferValidation*>(&command)) return wrapped->BeginRenderPass(desc, instance);
+    return nullptr;
+}
+
+bool IsValidationSubpassValid(GraphicsCommandEncoder& encoder, std::optional<uint32_t> index) noexcept {
+    const auto* wrapped = dynamic_cast<GraphicsEncoderValidation*>(&encoder);
+    return wrapped && wrapped->Open && !wrapped->StageFailed && wrapped->Target.Layout && (!index || wrapped->Target.Index == *index);
+}
+
+bool RecordValidationSubpassCommand(GraphicsCommandEncoder& encoder, Nullable<const vulkan::SubpassDependencyVulkan*> barrier) noexcept {
+    auto* wrapped = dynamic_cast<GraphicsEncoderValidation*>(&encoder);
+    const auto operation = barrier ? "SubpassBarrier" : "NextSubpass";
+    if (!wrapped || wrapped->StageFailed || !wrapped->Active(operation)) return false;
+    auto& target = wrapped->Target;
+    if (!target.Layout) return wrapped->Context->Reject(operation, "no active Vulkan subpass");
+    auto* native = static_cast<vulkan::SimulateCommandEncoderVulkan*>(wrapped->Real());
+    if (barrier) {
+        if (barrier->Source != target.Index || barrier->Destination != target.Index || !target.Layout->CoversDependency(*barrier.Get()))
+            return wrapped->CheckStage(wrapped->Context->Reject(operation, "barrier exceeds the active self-dependency"));
+        return wrapped->CheckStage(native->SubpassBarrier(*barrier.Get()));
+    }
+    if (target.Index + 1 >= target.Layout->GetDesc().Subpasses.size())
+        return wrapped->CheckStage(wrapped->Context->Reject(operation, "no next Vulkan subpass"));
+    if (!wrapped->CheckStage(native->NextSubpass())) return false;
+    ++target.Index;
+    wrapped->EnterSubpass();
+    return true;
+}
+#endif
 
 }  // namespace radray::gpu::detail

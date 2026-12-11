@@ -5,6 +5,7 @@
 #include <utility>
 
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu/types.h>
 #include <radray/profiler.h>
 #include <radray/runtime/frame_scheduler.h>
@@ -130,15 +131,19 @@ public:
     uint64_t Value{};
 };
 
-class BenchFakeVkDevice final : public test::FakeDevice {
+class BenchFakeVkDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
 public:
     explicit BenchFakeVkDevice(FakeVkProbe& probe) : _ext(probe) { EnableTextures = true; }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<BenchFakeFence>(); }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+        if (name == gpu::VulkanExtension::ExtensionName()) return this;
         return name == gpu::SwapChainExtension::ExtensionName() ? &_ext : nullptr;
     }
-    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateVulkanBinarySemaphore() noexcept override {
+    bool Submit(gpu::CommandQueue* queue, const gpu::CommandQueueSubmitDescriptor& desc, const gpu::VulkanSubmitDescriptor&) noexcept override {
+        return queue == &Queue && queue->Submit(desc);
+    }
+    Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override {
         ++_semId;
         return make_unique<vk::VulkanBinarySemaphoreVulkan>(
             make_unique<vk::LegacySemaphoreVulkan>(&_ext.Native, reinterpret_cast<VkSemaphore>(uintptr_t{_semId})));
@@ -182,8 +187,9 @@ void BM_RawAcquirePresent(benchmark::State& state) {
         .BackBufferCount = 3,
         .Vsync = false,
     }).Value.Release();
-    auto acq = dev->CreateVulkanBinarySemaphore().Release();
-    auto rel = dev->CreateVulkanBinarySemaphore().Release();
+    auto vulkan = dev->GetExtension<gpu::VulkanExtension>();
+    auto acq = vulkan->CreateBinarySemaphore().Release();
+    auto rel = vulkan->CreateBinarySemaphore().Release();
     for (int i = 0; i < 64; ++i) {
         (void)chain->Acquire({.TimeoutMs = 100, .VulkanAcquireSemaphore = acq.get()});
         (void)chain->Present({.Vulkan = gpu::VulkanPresentOptions{.WaitSemaphore = rel.get()}});

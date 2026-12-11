@@ -5,6 +5,7 @@
 #include <radray/nullable.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/types.h>
+#include <radray/gpu/bootstrap.h>
 #include <radray/gpu/types.h>
 
 namespace radray::gpu {
