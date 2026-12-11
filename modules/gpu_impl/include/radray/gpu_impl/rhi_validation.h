@@ -6,7 +6,28 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
+#ifdef RADRAY_ENABLE_VULKAN
+namespace radray::gpu::vulkan {
+struct SubpassTargetVulkan;
+struct RenderPassInstanceVulkan;
+struct SubpassDependencyVulkan;
+struct TextureBarrierVulkan;
+}  // namespace radray::gpu::vulkan
+#endif
+
 namespace radray::gpu::detail {
+
+#ifdef RADRAY_ENABLE_VULKAN
+bool RecordValidationTextureBarrier(CommandBuffer& command, const vulkan::TextureBarrierVulkan& barrier) noexcept;
+Nullable<unique_ptr<Texture>> CreateValidationTextureVulkan(Device& device, const TextureDescriptor& desc, uint32_t extraUsage) noexcept;
+Nullable<unique_ptr<TextureView>> CreateValidationInputView(Device& device, const TextureViewDescriptor& desc, uint32_t layout) noexcept;
+Nullable<unique_ptr<GraphicsPipelineState>> CreateValidationSubpassPipeline(
+    Device& device, const GraphicsPipelineStateDescriptor& desc, const vulkan::SubpassTargetVulkan& target) noexcept;
+Nullable<unique_ptr<GraphicsCommandEncoder>> BeginValidationRenderPass(
+    CommandBuffer& command, const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept;
+// A null barrier advances the validation encoder and its attachment scope.
+bool RecordValidationSubpassCommand(GraphicsCommandEncoder& encoder, Nullable<const vulkan::SubpassDependencyVulkan*> barrier) noexcept;
+#endif
 
 // 返回可借用的原生对象，已销毁的校验对象返回空。
 Nullable<GpuObject*> UnwrapValidationObject(GpuObject* object) noexcept;

@@ -21,6 +21,10 @@ std::pair<bool, std::string_view> ValidateTextureReadbackRegion(const TextureDes
 std::pair<bool, std::string_view> ValidateTextureReadbackRegion(
     const TextureDescriptor& source, const BufferDescriptor& destination,
     const TextureBufferCopyRegion& region, const DeviceLimits& limits);
+// Backends validate any additional native usage before checking allocation limits.
+bool AreTexturePropertiesCompatible(const TextureSupportQuery& query) noexcept;
+std::pair<bool, string> ValidateTextureAllocation(
+    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support);
 bool IsValidTextureSupportQuery(const TextureSupportQuery& query) noexcept;
 bool BufferRangeFits(uint64_t bufferSize, BufferRange range) noexcept;
 bool IsBufferMemoryUsageValid(const BufferDescriptor& desc) noexcept;

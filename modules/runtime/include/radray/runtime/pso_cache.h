@@ -12,6 +12,12 @@
 
 namespace radray {
 
+#ifdef RADRAY_ENABLE_VULKAN
+namespace gpu::vulkan {
+struct SubpassTargetVulkan;
+}
+#endif
+
 class FrameSlot;
 class PipelineLayoutRegistry;
 class ShaderAsset;
@@ -45,6 +51,9 @@ public:
     PsoCache(const PsoCache&) = delete;
     PsoCache& operator=(const PsoCache&) = delete;
     Nullable<gpu::GraphicsPipelineState*> AcquireGraphics(const GraphicsPsoKey& key);
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<gpu::GraphicsPipelineState*> AcquireGraphics(const GraphicsPsoKey& key, const gpu::vulkan::SubpassTargetVulkan& target);
+#endif
     Nullable<gpu::ComputePipelineState*> AcquireCompute(const ComputePsoKey& key);
     // The slot must complete after the last GPU use of each invalidated version.
     void RetireInvalidated(FrameSlot& slot);

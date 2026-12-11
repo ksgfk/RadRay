@@ -17,6 +17,7 @@ struct RecordIssue {
     std::string_view Reason;
 };
 
+bool HasSpirvInputAttachment(std::span<const byte> module) noexcept;
 bool IsArtifactName(const ShaderArtifactView& artifact, WireBlobRange range) noexcept;
 std::optional<RecordIssue> ValidateTypes(const ShaderArtifactView& artifact);
 std::optional<RecordIssue> ValidateTypes(std::span<const ShaderTypeRecord> types);

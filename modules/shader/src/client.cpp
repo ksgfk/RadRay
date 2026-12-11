@@ -17,6 +17,7 @@
 #include "worker_process.h"
 #endif
 #include "worker_protocol.h"
+#include "record_validation.h"
 
 namespace radray::shader {
 namespace {
@@ -48,6 +49,7 @@ bool ReadLane(BinaryReader& reader, CompileTargetLane& lane) {
             record.InterfaceSize > bytecode.size() - record.InterfaceOffset) return false;
         auto name = metadata.subspan(record.Name.Offset, record.Name.Size);
         auto bytes = bytecode.subspan(record.InterfaceOffset, record.InterfaceSize);
+        if (env.SchemaVersion == 10 && lane.Target == ShaderTarget::SPIRV && detail::HasSpirvInputAttachment(bytes)) return false;
         lane.Stages.push_back({static_cast<ShaderStage>(record.Stage),
                                string{reinterpret_cast<const char*>(name.data()), name.size()},
                                vector<byte>{bytes.begin(), bytes.end()}});
@@ -122,6 +124,7 @@ void Client::Initialize(const ClientOptions& options) {
     const auto name = PathToUtf8(library);
     if (!name) return;
     auto backend = std::make_unique<Backend>(*name);
+    _schema = backend->Compiler.GetMetadataSchema();
     _toolchainIdentity = backend->Compiler.GetToolchainIdentity();
     if (_toolchainIdentity) _backend = std::move(backend);
 #else
@@ -135,8 +138,9 @@ void Client::Initialize(const ClientOptions& options) {
     BinaryReader reader{reply};
     uint32_t abi, schema, major, minor;
     std::span<const byte> identity;
-    if (!reader.U32(abi) || abi != kShaderCompilerAbiVersion || !reader.U32(schema) || schema != kShaderMetadataSchemaVersion ||
+    if (!reader.U32(abi) || abi != kShaderCompilerAbiVersion || !reader.U32(schema) || (schema != 10 && schema != kShaderMetadataSchemaVersion) ||
         !reader.U32(major) || major != 1 || !reader.U32(minor) || minor != 10 || !reader.Bytes(16, identity) || !reader.AtEnd()) return;
+    _schema = schema;
     _toolchainIdentity.emplace();
     std::memcpy(_toolchainIdentity->Bytes.data(), identity.data(), identity.size());
     _backend = std::make_unique<Backend>(std::move(process));
@@ -144,6 +148,8 @@ void Client::Initialize(const ClientOptions& options) {
 }
 
 Client::~Client() noexcept = default;
+
+bool Client::SupportsInputAttachments() const noexcept { return _schema >= 11; }
 
 bool Client::IsAvailable() const noexcept {
     std::lock_guard lock{_mutex};

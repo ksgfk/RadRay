@@ -15,7 +15,9 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
+#ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
+#endif
 #include <vulkan/vulkan.h>
 #include <volk.h>
 #if defined(RADRAY_COMPILER_CLANG)
@@ -64,6 +66,7 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan FillModeNonSolid{};
     FeatureRequirementVulkan IndependentBlend{};
     FeatureRequirementVulkan DualSrcBlend{};
+    FeatureRequirementVulkan SampleRateShading{};
     FeatureRequirementVulkan MultiDrawIndirect{};
     FeatureRequirementVulkan DrawIndirectFirstInstance{};
     FeatureRequirementVulkan SamplerAnisotropy{};
@@ -73,6 +76,7 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan TimelineSemaphore{};
     FeatureRequirementVulkan SamplerMirrorClampToEdge{};
     FeatureRequirementVulkan SamplerFilterMinmax{};
+    FeatureRequirementVulkan Multiview{};
     FeatureRequirementVulkan ImagelessFramebuffer{};
     FeatureRequirementVulkan SeparateDepthStencilLayouts{};
     FeatureRequirementVulkan RectangularLines{};
@@ -118,6 +122,7 @@ bool IsBufferImageTransferSupported(const TextureDescriptor& texture, const Text
                                     VkQueueFlags flags, VkExtent3D granularity) noexcept;
 TextureFormatBlockInfo GetTextureCopyBlockInfoVulkan(TextureFormat format, TextureAspects aspects) noexcept;
 VkPipelineStageFlags ResolveShaderPipelineStagesVulkan(VkPipelineStageFlags stages, ShaderStages shaders, VkQueueFlags queueFlags) noexcept;
+bool AreAccessFlagsSupportedVulkan(VkPipelineStageFlags stages, VkAccessFlags access) noexcept;
 bool ArePipelineStagesSupportedVulkan(VkPipelineStageFlags stages, VkQueueFlags queueFlags) noexcept;
 VkPipelineStageFlagBits MapType(QueryPipelineStage stage) noexcept;
 

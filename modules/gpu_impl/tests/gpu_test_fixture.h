@@ -44,6 +44,8 @@ protected:
     Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true,
                                  uint32_t d3d12CopyQueueCount = 0);
 
+    bool FailOnNativeWarnings{false};
+    bool DisableSeparateDepthStencilLayouts{false};
     uint32_t TakeRhiValidationErrors() noexcept { return _rhiErrors.exchange(0); }
 
 private:

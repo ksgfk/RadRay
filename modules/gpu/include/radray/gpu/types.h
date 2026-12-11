@@ -355,7 +355,7 @@ enum class TextureUse : uint32_t {
     RenderTarget = Resource << 1,
     DepthStencilRead = RenderTarget << 1,
     DepthStencilWrite = DepthStencilRead << 1,
-    UnorderedAccess = DepthStencilWrite << 1,
+    UnorderedAccess = DepthStencilWrite << 1
 };
 
 enum class BufferState : uint32_t {
@@ -1055,9 +1055,18 @@ struct D3D12BindingDescriptor {
 };
 
 struct VulkanBindingDescriptor {
+    enum class InputAttachmentType : uint32_t {
+        Float = 1,
+        Sint = 2,
+        Uint = 3
+    };
+
     uint32_t Set{0};
     uint32_t Binding{0};
     VulkanBufferDescriptorPlacement Placement{VulkanBufferDescriptorPlacement::Regular};
+    std::optional<uint32_t> InputAttachmentIndex{};
+    InputAttachmentType InputType{InputAttachmentType::Float};
+    bool MultisampledInput{};
 
     friend bool operator==(const VulkanBindingDescriptor&, const VulkanBindingDescriptor&) noexcept = default;
 };
@@ -1327,6 +1336,7 @@ struct DeviceFeatures {
     bool IndirectDispatch{false};
     bool SubresourceBarriers{false};
     bool IndependentDepthStencilTransitions{false};
+    bool SampleRateShading{false};
     bool UavMemoryBarrier{false};
     ShaderStages UavWriteStages{ShaderStage::UNKNOWN};
     bool SamplerAnisotropy{false}, SamplerMirrorClampToEdge{false}, SamplerFilterMinmax{false};

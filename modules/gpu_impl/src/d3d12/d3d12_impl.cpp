@@ -973,6 +973,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
         .IndirectDispatch = true,
         .SubresourceBarriers = true,
         .IndependentDepthStencilTransitions = true,
+        .SampleRateShading = true,
         .UavMemoryBarrier = true,
         .UavWriteStages = gpu::ShaderStage::Pixel | gpu::ShaderStage::Compute,
         .IsLayeredRenderingFromVertexShaderSupported = layeredRenderingFromVS};
@@ -1293,7 +1294,8 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
 // == Device: texture 与 texture view ==
 
 Nullable<unique_ptr<Texture>> DeviceD3D12::CreateTexture(const TextureDescriptor& desc_) noexcept {
-    if (IsDeviceLost() || desc_.Memory != MemoryType::DeviceLocal) return nullptr;
+    if (IsDeviceLost() || desc_.Memory != MemoryType::DeviceLocal ||
+        !IsValidTextureSupportQuery({desc_.Dim, desc_.Format, desc_.Usage})) return nullptr;
     TextureDescriptor desc = desc_;
     DXGI_FORMAT rawFormat = MapType(desc.Format);
     D3D12_RESOURCE_DESC resDesc{};
@@ -1431,7 +1433,7 @@ Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureVi
 }
 
 Nullable<unique_ptr<TextureView>> DeviceD3D12::CreateTextureView(const TextureViewDescriptor& desc, uint32_t volumeSlices) noexcept {
-    if (IsDeviceLost()) return nullptr;
+    if (IsDeviceLost() || desc.Usage == TextureViewUsage::UNKNOWN || desc.Usage > TextureViewUsage::DepthWriteStencilRead) return nullptr;
     // https://learn.microsoft.com/zh-cn/windows/win32/direct3d12/subresources
     // 三种 slice: mip 横向, array 纵向, plane 看起来更像是通道
     auto tex = CastD3D12Object(desc.Target);
@@ -2955,6 +2957,12 @@ void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> ba
                     raw.Transition.StateBefore = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->Before, aspect)), tb->BeforeStages, Type);
                     raw.Transition.StateAfter = ResolveShaderResourceStatesD3D12(MapType(TextureStateForAspect(tb->After, aspect)), tb->AfterStages, Type);
                     if (raw.Transition.StateBefore == raw.Transition.StateAfter) continue;
+                    if (planes == 1 && range.BaseMipLevel == 0 && range.MipLevelCount == tex->RawDesc.MipLevels &&
+                        range.BaseArrayLayer == 0 && range.ArrayLayerCount == layers) {
+                        raw.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        rawBarriers.push_back(raw);
+                        continue;
+                    }
                     for (uint32_t layer = range.BaseArrayLayer; layer < range.BaseArrayLayer + range.ArrayLayerCount; ++layer) {
                         for (uint32_t mip = range.BaseMipLevel; mip < range.BaseMipLevel + range.MipLevelCount; ++mip) {
                             raw.Transition.Subresource = D3D12CalcSubresource(mip, layer, plane, tex->RawDesc.MipLevels, layers);

@@ -2,6 +2,7 @@
 #include <radray/gpu_impl/factory.h>
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
 #endif
 
 #include <radray/logger.h>
@@ -225,6 +226,13 @@ GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, [[maybe_unused]]
     }
     const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, directQueueCount}};
     const VulkanDeviceDescriptor desc{.PhysicalDeviceIndex = adapter, .Queues = queues};
+    if (DisableSeparateDepthStencilLayouts) {
+        auto features = vulkan::GetRhiFeatureRequestsVulkan();
+        features.SeparateDepthStencilLayouts = vulkan::FeatureRequirementVulkan::Disabled;
+        auto native = vulkan::CreateDeviceVulkan(desc, features);
+        if (!native) return OpenStatus::Failed;
+        return AddDevice(detail::CreateValidationDevice(native.Release(), {.IsEnabled = true, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
+    }
     return AddDevice(CreateDevice(desc, {.IsEnabled = enableRhiValidation, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
 #else
     reason = "Vulkan backend is not built";
@@ -246,7 +254,7 @@ GpuTest::OpenStatus GpuTest::AddDevice(Nullable<shared_ptr<Device>> device, stri
 }
 
 void GpuTest::OnNativeMessage(LogLevel level, std::string_view message, void* userData) {
-    if (level != LogLevel::Err && level != LogLevel::Critical) return;
+    if (level != LogLevel::Err && level != LogLevel::Critical && !(level == LogLevel::Warn && static_cast<GpuTest*>(userData)->FailOnNativeWarnings)) return;
     static_cast<GpuTest*>(userData)->_nativeErrors.fetch_add(1, std::memory_order_relaxed);
     RADRAY_ERR_LOG("native validation: {}", message);
 }

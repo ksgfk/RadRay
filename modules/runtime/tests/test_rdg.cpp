@@ -1,3 +1,11 @@
+// Compile the ordinary graph and pipeline API before any test fixtures or backend headers.
+#include <radray/runtime/rdg.h>
+#include <radray/runtime/pso_cache.h>
+
+#if defined(VK_VERSION_1_0) || defined(VK_NO_PROTOTYPES) || defined(VOLK_H_) || defined(AMD_VULKAN_MEMORY_ALLOCATOR_H)
+#error "The public RDG and PSO cache headers must not include Vulkan SDK, Volk or VMA headers"
+#endif
+
 #include <gtest/gtest.h>
 
 #include <radray/logger.h>
@@ -6,7 +14,6 @@
 #include <cstring>
 #include <cstdio>
 
-#include <radray/runtime/rdg.h>
 #include <radray/runtime/render_graph_pipeline.h>
 #include <radray/runtime/scene.h>
 #include <radray/runtime/gpu_resource.h>
@@ -65,6 +72,7 @@ struct Probe {
     unordered_map<Texture*, size_t> LiveViews;
     uint32_t Maps{0}, Flushes{0};
     uint32_t Copies{0};
+    vector<TextureCopyDescriptor> SnapshotCopies;
     RDGBufferSlice LastBufferCopySource{};
     BufferToTextureCopyDescriptor LastTextureCopy{};
     vector<TextureRegion2D> TextureCopies;
@@ -158,6 +166,10 @@ public:
         ++_probe.Copies;
         _probe.LastBufferCopySource = {src, srcOffset, size};
         std::memcpy(static_cast<ByteBuffer*>(dst)->Bytes.data() + dstOffset, static_cast<ByteBuffer*>(src)->Bytes.data() + srcOffset, size);
+    }
+    void CopyTextureToTexture(const TextureCopyDescriptor& copy) noexcept override {
+        EXPECT_EQ(_probe.OpenEncoders, 0u);
+        _probe.SnapshotCopies.push_back(copy);
     }
     bool CopyBufferToTextureRegion(const BufferToTextureCopyDescriptor& desc) noexcept override {
         EXPECT_EQ(_probe.OpenEncoders, 0u);
@@ -537,6 +549,37 @@ TEST(RDG, RejectsInvalidOrderEdgesAndBarrierRegistrations) {
             case 5: graph.AddOrderBarrier(last); graph.AddOrderBarrier(last); break;
         }
         EXPECT_FALSE(graph.Compile()) << scenario;
+    }
+}
+
+TEST(RDG, OrderHandlesCheckGraphAndGenerationIncludingUploads) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    const auto upload = [](RDGBuilder& graph) {
+        const auto dst = graph.CreateBuffer({.Size = 4, .Usage = BufferUse::CopyDestination});
+        const array<byte, 4> bytes{};
+        return graph.UploadBuffer(dst, 0, RDGUploadSource::SnapshotBytes(bytes));
+    };
+    RDGBuilder foreign{slot};
+    const auto other = upload(foreign);
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        RDGBuilder graph{slot};
+        const auto current = upload(graph);
+        ASSERT_TRUE(current.IsValid());
+        ASSERT_NE(current, other);
+        auto stale = current;
+        ++stale.Generation;
+        if (scenario == 0 || scenario == 1)
+            graph.AddOrderBarrier(scenario ? stale : other);
+        else {
+            graph.AddOrderBarrier(current);
+            auto end = graph.AddComputePass("end", 0, +[](const int&, RDGComputePassContext&) noexcept { return true; });
+            graph.AddOrderDependency(scenario == 2 ? other : scenario == 3 ? stale
+                                                                           : current,
+                                     end.NeverCull().GetHandle());
+        }
+        EXPECT_EQ(bool(graph.Compile()), scenario == 4) << scenario;
     }
 }
 
@@ -1589,7 +1632,7 @@ TEST_F(RDGExecutionTest, ClearAndDiscardSeparateRasterScopes) {
             {
                 struct PassData {};
                 auto pass = graph.AddRasterPass("raster", PassData{}, +[](const PassData&, RDGRasterPassContext&) noexcept { return true; });
-                pass.WriteColor(0, color, i == 2 ? LoadAction::Load : LoadAction::Clear, i == 1 ? StoreAction::Discard : StoreAction::Store).NeverCull();
+                pass.WriteColor(0, color, LoadAction::Clear, i == 1 ? StoreAction::Discard : StoreAction::Store).NeverCull();
             };
         }
     };
@@ -1597,6 +1640,318 @@ TEST_F(RDGExecutionTest, ClearAndDiscardSeparateRasterScopes) {
     EXPECT_EQ(_trace.RasterScopes.size(), 3);
     ASSERT_EQ(_trace.Barriers.size(), 3);
     EXPECT_EQ(std::get<BarrierTextureDescriptor>(_trace.Barriers[1]).Before, TextureStates{TextureState::RenderTarget});
+}
+
+TEST(RDG, ImportedPixelLocalStateRangesAndCopyUsageAreValidated) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 3;
+    desc.MipLevels = 2;
+    desc.Usage = TextureUse::Resource | TextureUse::RenderTarget;
+    ProbeTexture image{desc};
+    TextureStateTable states{desc};
+    const TextureSubresourceState sampled{TextureState::ShaderRead, ShaderStage::Pixel, true};
+    const SubresourceRange middle{1, 1, 0, 2, TextureAspect::Color};
+    ASSERT_TRUE(states.SetRange(middle, sampled));
+    ASSERT_FALSE(states.IsUniform());
+    EXPECT_EQ(states.Get(1, 1, TextureAspect::Color), sampled);
+    ASSERT_TRUE(states.SetRange(middle, {}));
+    EXPECT_TRUE(states.IsUniform());
+    EXPECT_FALSE(states.Get(0, 3, TextureAspect::Color));
+    states.SetAll(sampled);
+    RDGBuilder missingUsage{slot};
+    const auto noCopy = missingUsage.ImportTexture({.Target = &image, .Subresources = &states});
+    auto pass = missingUsage.AddRasterPass("snapshot", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    const auto token = pass.ReadPixelLocalSnapshot(noCopy);
+    pass.WriteColor(0, token).NeverCull();
+    EXPECT_FALSE(missingUsage.Compile());
+    ASSERT_TRUE(states.SetRange(middle, {TextureState::CopySource, {}, true}));
+    RDGBuilder invalidBoundary{slot};
+    invalidBoundary.ImportTexture({.Target = &image, .Subresources = &states});
+    EXPECT_FALSE(invalidBoundary.Compile());
+}
+
+TEST(RDG, ReadyPixelLocalConsumerFollowsItsProducer) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    RDGBuilder graph{scheduler->BeginFrame()};
+    const auto source = graph.CreateTexture(ColorDescriptor()), output = graph.CreateTexture(ColorDescriptor());
+    const auto producer = graph.AddClearColor(source, {});
+    const auto copy = graph.AddCopyPass("independent copy", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).NeverCull().GetHandle();
+    graph.AddOrderDependency(producer, copy);
+    auto consumer = graph.AddRasterPass("consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    consumer.ReadPixelLocal(source);
+    consumer.WriteColor(0, output, LoadAction::Clear, StoreAction::Store);
+    graph.MarkOutput(output);
+    const auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    EXPECT_EQ(compiled->GetRecordedPassNames(), (vector<string>{"ClearColor", "consumer", "independent copy"}));
+}
+
+TEST(RDG, PixelLocalRejectsInvalidDependencies) {
+    FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    for (uint32_t scenario = 0; scenario < 9; ++scenario) {
+        SCOPED_TRACE(scenario);
+        RDGBuilder graph{slot};
+        const auto source = graph.CreateTexture(ColorDescriptor());
+        auto desc = ColorDescriptor();
+        if (scenario == 1) desc.Width *= 2;
+        if (scenario == 2) desc.SampleCount = 4;
+        if (scenario != 3) {
+            graph.AddRasterPass("initialize", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, source, LoadAction::Clear, (scenario == 4 || scenario >= 7) ? StoreAction::Discard : StoreAction::Store);
+        }
+        const auto output = graph.CreateTexture(desc);
+        auto pass = graph.AddRasterPass("consume", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        if (scenario == 7) {
+            pass.WriteColor(0, source, LoadAction::Load, StoreAction::Store);
+        } else if (scenario == 5 || scenario == 6 || scenario == 8) {
+            const auto snapshot = pass.ReadPixelLocalSnapshot(source);
+            if (scenario == 8)
+                pass.WriteColor(0, snapshot, LoadAction::Clear);
+            else if (scenario == 5)
+                pass.WriteColor(0, snapshot, LoadAction::DontCare);
+            else
+                pass.WriteColor(0, output, LoadAction::Clear, StoreAction::Store);
+        } else {
+            pass.ReadPixelLocal(source);
+            pass.WriteColor(0, scenario == 0 ? source : output, LoadAction::Clear, StoreAction::Store);
+        }
+        EXPECT_FALSE(graph.Compile());
+    }
+}
+
+TEST_F(RDGExecutionTest, PixelLocalCopiesSelectedArraySliceBeforeClearAndPreservesViewDimension) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 4;
+    desc.MipLevels = 2;
+    const RDGAttachmentSlice slice{1, 2, 1};
+    RDGPixelLocalToken foreign;
+    _setup = [&](RDGBuilder& graph) {
+        const auto source = graph.CreateTexture(desc);
+        graph.AddClearColor(source, {}, slice);
+        const auto unused = graph.CreateTexture(desc);
+        graph.AddClearColor(unused, {}, slice);
+        auto dead = graph.AddRasterPass("culled consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        // Both the unused snapshot and its copy node must be culled.
+        foreign = dead.ReadPixelLocalSnapshot(unused, slice);
+        dead.WriteColor(0, foreign, LoadAction::Clear);
+        struct Data {
+            RDGPixelLocalToken Own, Foreign;
+        };
+        graph.AddRasterPass("overwrite", Data{{}, foreign}, [&](RDGRasterPassBuilder& p, Data& d) {
+            d.Own = p.ReadPixelLocalSnapshot(source, {slice.MipLevel, slice.BaseArrayLayer});
+            p.WriteColor(0, d.Own, LoadAction::Clear).NeverCull(); }, +[](const Data& d, RDGRasterPassContext& ctx) noexcept {
+            EXPECT_FALSE(ctx.ResolvePixelLocal(d.Foreign));
+            const auto view = ctx.ResolvePixelLocal(d.Own);
+            if (!view) return false;
+            EXPECT_EQ(view->GetDesc().Dim, TextureDimension::Dim2DArray);
+            EXPECT_EQ(view->GetDesc().Range, (SubresourceRange{0, 1, 0, 1, TextureAspect::Color}));
+            return true; });
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.SnapshotCopies.size(), 1u);
+    const auto& copy = _trace.SnapshotCopies.front();
+    EXPECT_EQ(copy.SourceMipLevel, 1u);
+    EXPECT_EQ(copy.SourceArrayLayer, 2u);
+    EXPECT_EQ(copy.Width, desc.Width / 2);
+    EXPECT_EQ(_trace.RasterScopes.back().Colors.front().Load, LoadAction::Clear);
+    EXPECT_TRUE(std::ranges::any_of(_trace.Barriers, [&](const auto& b) {
+        auto* t = std::get_if<BarrierTextureDescriptor>(&b);
+        return t && t->Target == copy.Destination && t->Before == TextureState::CopyDestination &&
+               t->After == TextureState::ShaderRead && t->AfterStages == ShaderStage::Pixel;
+    }));
+}
+
+TEST_F(RDGExecutionTest, ExplicitViewsSelectSnapshotAndCoupledDepthSlice) {
+    _device->Capabilities.Features.IndependentDepthStencilTransitions = false;
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 3;
+    desc.MipLevels = 2;
+    ProbeTexture color{desc};
+    desc.Format = TextureFormat::D24_UNORM_S8_UINT;
+    desc.Usage = TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite | TextureUse::Resource;
+    ProbeTexture depth{desc};
+    const RDGAttachmentSlice slice{1, 2, 1};
+    ProbeView rtv{{&color, desc.Dim, color.Desc.Format, slice.ToSubresourceRange(), TextureViewUsage::RenderTarget}};
+    ProbeView dsv{{&depth, desc.Dim, depth.Desc.Format, slice.ToSubresourceRange(), TextureViewUsage::DepthReadStencilWrite}};
+    _setup = [&](RDGBuilder& graph) {
+        const auto c = graph.ImportTexture(&color, TextureState::Common);
+        const auto d = graph.ImportTexture(&depth, TextureState::Common);
+        auto pass = graph.AddRasterPass("explicit slice", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        pass.ReadPixelLocalSnapshot(c, slice);
+        pass.ReadPixelLocal(d, slice);
+        pass.WriteColor(0, c, LoadAction::Clear, StoreAction::Store, {}, &rtv);
+        pass.SetDepthStencil(d, TextureState::DepthReadStencilWrite, LoadAction::Load, StoreAction::Store,
+                             LoadAction::Clear, StoreAction::Store, {}, &dsv).NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.SnapshotCopies.size(), 1u);
+    EXPECT_EQ(_trace.SnapshotCopies.front().SourceMipLevel, slice.MipLevel);
+    EXPECT_EQ(_trace.SnapshotCopies.front().SourceArrayLayer, slice.BaseArrayLayer);
+    size_t depthBarriers = 0;
+    for (const auto& barrier : _trace.Barriers) {
+        const auto* t = std::get_if<BarrierTextureDescriptor>(&barrier);
+        if (!t || t->Target != &depth) continue;
+        ++depthBarriers;
+        EXPECT_EQ(t->Range, slice.ToSubresourceRange(TextureAspect::Depth | TextureAspect::Stencil));
+        EXPECT_EQ(t->After, TextureState::DepthReadStencilWrite | TextureState::ShaderRead);
+    }
+    EXPECT_EQ(depthBarriers, 1u);
+}
+
+TEST_F(RDGExecutionTest, CoalescesMipLayerRectanglesForAcquireTransitionAndRelease) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    desc.MipLevels = 3;
+    ProbeTexture texture{desc};
+    _setup = [&](RDGBuilder& graph) {
+        const auto input = graph.ImportTexture({.Target = &texture, .InitialState = TextureState::Common,
+                                               .FinalState = TextureState::ShaderRead, .Ownership = {true, true}});
+        graph.AddCopyPass("read array", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; })
+            .ReadTexture(input).NeverCull();
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    ASSERT_EQ(_trace.Barriers.size(), 3u);
+    const ExternalOwnershipTransfer transfers[]{ExternalOwnershipTransfer::Acquire, ExternalOwnershipTransfer::None,
+                                              ExternalOwnershipTransfer::Release};
+    for (size_t i = 0; i < _trace.Barriers.size(); ++i) {
+        const auto& transition = std::get<BarrierTextureDescriptor>(_trace.Barriers[i]);
+        EXPECT_EQ(transition.Target, &texture);
+        EXPECT_EQ(transition.Range, (SubresourceRange{0, 6, 0, 3, TextureAspect::Color}));
+        EXPECT_EQ(transition.ExternalTransfer, transfers[i]);
+    }
+}
+
+TEST_F(RDGExecutionTest, ReleaseBarriersKeepDistinctShaderStagesWithoutCoveringHoles) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 4;
+    desc.MipLevels = 3;
+    ProbeTexture texture{desc};
+    TextureStateTable states{desc};
+    states.SetAll({TextureState::ShaderRead, ShaderStage::Pixel, true});
+    ASSERT_TRUE(states.SetRange({2, 1, 1, 1}, {TextureState::ShaderRead, ShaderStage::Vertex, true}));
+    _setup = [&](RDGBuilder& graph) {
+        graph.MarkOutput(graph.ImportTexture({.Target = &texture, .Ownership = {.Release = true}, .Subresources = &states}));
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    array<array<unsigned, 3>, 4> covered{};
+    for (const auto& barrier : _trace.Barriers) {
+        const auto& t = std::get<BarrierTextureDescriptor>(barrier);
+        EXPECT_EQ(t.ExternalTransfer, ExternalOwnershipTransfer::Release);
+        EXPECT_EQ(t.Before, TextureStates{TextureState::ShaderRead});
+        EXPECT_EQ(t.After, t.Before);
+        EXPECT_EQ(t.AfterStages, t.BeforeStages);
+        for (uint32_t layer = t.Range.BaseArrayLayer; layer < t.Range.BaseArrayLayer + t.Range.ArrayLayerCount; ++layer) {
+            for (uint32_t mip = t.Range.BaseMipLevel; mip < t.Range.BaseMipLevel + t.Range.MipLevelCount; ++mip) {
+                ASSERT_LT(layer, covered.size());
+                ASSERT_LT(mip, covered[layer].size());
+                EXPECT_EQ(t.BeforeStages, ShaderStages{layer == 2 && mip == 1 ? ShaderStage::Vertex : ShaderStage::Pixel});
+                ++covered[layer][mip];
+            }
+        }
+    }
+    for (const auto& layer : covered) {
+        for (const auto count : layer) EXPECT_EQ(count, 1u);
+    }
+}
+
+TEST(RDG, WholeTextureStateMustBeRepresentableAcrossAllPlanesAndSlices) {
+    auto desc = ColorDescriptor();
+    desc.Format = TextureFormat::D32_FLOAT;
+    TextureStateTable depth{desc};
+    const auto sampled = TextureState::DepthRead | TextureState::ShaderRead;
+    depth.SetAll({sampled, ShaderStage::Pixel, true});
+    EXPECT_EQ(depth.UniformState(), TextureState::UNKNOWN);
+    EXPECT_EQ(depth.Get(0, 0, TextureAspect::Depth)->State, sampled);
+
+    desc.Format = TextureFormat::D24_UNORM_S8_UINT;
+    desc.MipLevels = 3;
+    TextureStateTable ds{desc};
+    for (const auto mixed : {TextureState::DepthReadStencilWrite, TextureState::DepthWriteStencilRead}) {
+        ds.SetAll({mixed});
+        EXPECT_EQ(ds.UniformState(), mixed);
+        for (const auto aspect : {TextureAspect::Depth, TextureAspect::Stencil}) {
+            ASSERT_TRUE(ds.SetRange({0, 1, 0, 3, aspect}, {TextureStateForAspect(mixed, aspect)}));
+        }
+        EXPECT_EQ(ds.UniformState(), mixed);
+        ASSERT_TRUE(ds.SetRange({0, 1, 1, 1, TextureAspect::Stencil}, {TextureState::CopySource}));
+        EXPECT_EQ(ds.UniformState(), TextureState::UNKNOWN);
+    }
+}
+
+TEST_F(RDGExecutionTest, ReusedPoolSliceRequiresInitializationAndKeepsPhysicalBeforeState) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    const RDGAttachmentSlice slice{0, 4, 1};
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.CreateTexture(desc);
+        graph.AddClearColor(image, {}, slice);
+        auto pass = graph.AddRasterPass("consumer", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        pass.ReadPixelLocal(image, slice);
+        pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, RDGAttachmentSlice{0, 3, 1}).NeverCull();
+    };
+    RunGraph();
+    const auto allocations = _trace.TextureAllocations.size();
+    auto& slot = _scheduler->BeginFrame();
+    RDGBuilder invalid{slot};
+    const auto stale = invalid.CreateTexture(desc);
+    auto reader = invalid.AddRasterPass("read without initialization", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+    reader.ReadPixelLocal(stale, slice);
+    reader.WriteColor(0, stale, LoadAction::Clear, StoreAction::Store, {}, RDGAttachmentSlice{0, 3, 1}).NeverCull();
+    EXPECT_FALSE(invalid.Compile());
+    _trace.Barriers.clear();
+    RunGraph();
+    EXPECT_EQ(allocations, _trace.TextureAllocations.size());
+    EXPECT_TRUE(std::ranges::any_of(_trace.Barriers, [](const auto& barrier) {
+        const auto* t = std::get_if<BarrierTextureDescriptor>(&barrier);
+        return t && t->Range.BaseArrayLayer == 4 && t->Before == TextureState::ShaderRead &&
+               t->BeforeStages == ShaderStage::Pixel && t->After == TextureState::RenderTarget;
+    }));
+}
+
+TEST_F(RDGExecutionTest, PixelLocalHandoffPublishesOnlySubmittedCells) {
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 6;
+    ProbeTexture texture{desc};
+    TextureStateTable states{desc};
+    uint32_t frame = 0;
+    _setup = [&](RDGBuilder& graph) {
+        const auto image = graph.ImportTexture({.Target = &texture, .Subresources = &states});
+        const RDGAttachmentSlice source{0, 4, 1}, destination{0, 5, 1};
+        if (!frame)
+            graph.AddClearColor(image, {}, source);
+        else {
+            auto pass = graph.AddRasterPass("copy slice", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+            pass.ReadPixelLocal(image, source);
+            pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, destination);
+        }
+        graph.MarkOutput(image);
+    };
+    _afterRecord = [&] { EXPECT_FALSE(states.Entries()[5].Defined); };
+    RunGraph();
+    ASSERT_TRUE(states.Entries()[4].Defined);
+    EXPECT_FALSE(states.Entries()[5].Defined);
+    ++frame;
+    RunGraph();
+    EXPECT_EQ(states.Entries()[4].State, TextureStates{TextureState::ShaderRead});
+    EXPECT_EQ(states.Entries()[4].Stages, ShaderStages{ShaderStage::Pixel});
+    EXPECT_EQ(states.Entries()[5].State, TextureStates{TextureState::RenderTarget});
+    EXPECT_FALSE(states.Entries()[0].Defined);
 }
 
 TEST_F(RDGExecutionTest, DepthStateChangeSeparatesOtherwiseMatchingAttachments) {
@@ -2543,6 +2898,36 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
     RunGraph();
 }
 
+TEST_F(RDGExecutionTest, SampledReadOnlyDepthWaitsForDeclaredShaderStagesAndDepthTests) {
+    PlanFence fence;
+    auto desc = ColorDescriptor();
+    desc.Format = TextureFormat::D32_FLOAT;
+    desc.Usage = TextureUse::DepthStencilRead | TextureUse::Resource;
+    ProbeTexture texture{desc};
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        SCOPED_TRACE(scenario);
+        _setup = [&](RDGBuilder& graph) {
+            const auto depth = graph.ImportTexture({.Target = &texture, .InitialState = TextureState::Common, .WaitFence = RDGFenceSync{&fence, 1}});
+            auto pass = graph.AddRasterPass("sample depth", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+            if (scenario == 2) pass.ReadTexture(depth);
+            if (scenario == 0) pass.ReadPixelLocal(depth);
+            pass.SetDepthStencil(depth, TextureState::DepthRead, LoadAction::Load, StoreAction::Store);
+            if (scenario == 1) pass.ReadPixelLocal(depth);
+            if (scenario == 1 || scenario == 3) pass.ReadTexture(depth);
+            pass.NeverCull();
+        };
+        _inspectPlan = [&](RDGSubmitPlan& plan) {
+            const auto waits = plan.Build().WaitFences;
+            ASSERT_EQ(waits.size(), 1u);
+            auto expected = PipelineStage::PixelShader | PipelineStage::DepthStencil;
+            if (scenario != 0) expected |= PipelineStage::VertexShader;
+            EXPECT_EQ(waits[0].DstStages, expected);
+        };
+        RunGraph();
+        ASSERT_TRUE(_recorded);
+    }
+}
+
 TEST_F(RDGExecutionTest, FenceWaitsMergeLiveFirstUsesAfterEmptyUpload) {
     PlanFence producer, unused, completion;
     FakeBuffer vertices{64, BufferUse::Vertex | BufferUse::Indirect | BufferUse::CopyDestination};
@@ -3130,6 +3515,43 @@ TEST(RDGPersistentState, AbandonedRecordingKeepsCreationStateUntilLaterSubmissio
         EXPECT_EQ(texture->GetSubmittedState(), submit ? TextureState::ShaderRead : TextureState::Undefined);
         scheduler->WaitIdle();
     }
+}
+
+TEST(RDGPersistentState, RetryAfterRejectedSubmitRetainsSliceStateAndRejectsOldToken) {
+    Probe trace;
+    auto device = make_shared<ProbeDevice>(trace);
+    DeviceContext context{device, &device->Queue};
+    auto desc = ColorDescriptor();
+    desc.Dim = TextureDimension::Dim2DArray;
+    desc.DepthOrArraySize = 2;
+    ProbeTexture native{desc};
+    TextureStateTable states{desc};
+    const RDGAttachmentSlice source{0, 0, 1}, target{0, 1, 1};
+    ASSERT_TRUE(states.SetRange(source.ToSubresourceRange(), {TextureState::ShaderRead, ShaderStage::Pixel, true}));
+    struct Data {
+        RDGPixelLocalToken Previous, Current;
+    };
+    RDGPixelLocalToken previous;
+    auto pipeline = make_unique<LossTestPipeline>(context);
+    pipeline->Setup = [&](RDGBuilder& graph) {
+        auto image = graph.ImportTexture({.Target = &native, .Subresources = &states});
+        graph.AddRasterPass("copy layer", Data{previous}, [&](RDGRasterPassBuilder& pass, Data& data) {
+            previous = data.Current = pass.ReadPixelLocal(image, source);
+            pass.WriteColor(0, image, LoadAction::Clear, StoreAction::Store, {}, target).NeverCull(); }, +[](const Data& data, RDGRasterPassContext& ctx) noexcept {
+            EXPECT_FALSE(ctx.ResolvePixelLocal(data.Previous));
+            return bool(ctx.ResolvePixelLocal(data.Current)); });
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    device->Queue.OnSubmit = [&] { device->Lost = true; return false; };
+    EXPECT_EQ(scheduler->RunFrame(), FrameRunResult::DeviceLost);
+    scheduler->WaitIdle();
+    ASSERT_FALSE(states.Get(0, 1, TextureAspect::Color)->Defined);
+    device->Lost = false;
+    device->Queue.OnSubmit = {};
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_TRUE(states.Get(0, 1, TextureAspect::Color)->Defined);
+    EXPECT_EQ(states.Get(0, 1, TextureAspect::Color)->State, TextureStates{TextureState::RenderTarget});
 }
 
 TEST(RDGTransientPool, OnlySubmittedGraphsPublishPoolAndPageStates) {

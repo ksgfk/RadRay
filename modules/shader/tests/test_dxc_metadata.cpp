@@ -51,7 +51,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
         const auto artifact = DecodeLane(result, lane.Target);
         ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
         EXPECT_EQ(artifact.Value->Envelope().Contract, discovery.Value->Hash);
-        EXPECT_EQ(artifact.Value->Envelope().ToolchainIdentity, shader::kShaderToolchainIdentity);
+        EXPECT_EQ(artifact.Value->Envelope().ToolchainIdentity, shader::ShaderToolchainIdentityForSchema(artifact.Value->Envelope().SchemaVersion));
         EXPECT_TRUE(std::ranges::equal(artifact.Value->Bytecode(), lane.Bytecode));
     }
 }

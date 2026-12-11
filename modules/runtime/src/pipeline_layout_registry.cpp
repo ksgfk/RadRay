@@ -47,6 +47,12 @@ size_t HashBindings(std::span<const gpu::BindingDescriptor> bindings) {
             hash.Add(b.Vulkan->Set);
             hash.Add(b.Vulkan->Binding);
             hash.Add(b.Vulkan->Placement);
+            hash.Add(b.Vulkan->InputAttachmentIndex.has_value());
+            if (b.Vulkan->InputAttachmentIndex) {
+                hash.Add(*b.Vulkan->InputAttachmentIndex);
+                hash.Add(b.Vulkan->InputType);
+                hash.Add(b.Vulkan->MultisampledInput);
+            }
         }
         hash.Add(b.ImmutableSampler.has_value());
         if (b.ImmutableSampler) HashSampler(hash, *b.ImmutableSampler);

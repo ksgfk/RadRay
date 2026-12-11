@@ -136,7 +136,8 @@ bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexc
     }
     if (backend == GpuBackend::Vulkan && b.Vulkan) {
         const auto& v = *b.Vulkan;
-        return EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
+        return (!v.InputAttachmentIndex || (b.Kind == BindingKind::Texture && b.Count == 1 && b.Stages == ShaderStage::Pixel && EnumContains(v.InputType))) &&
+               EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
                (v.Placement != VulkanBufferDescriptorPlacement::Dynamic || singleRootBuffer);
     }
     return false;

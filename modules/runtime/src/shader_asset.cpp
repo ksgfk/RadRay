@@ -114,7 +114,7 @@ shader::DiagnosticResult<ShaderAsset> ShaderAsset::Compile(
         const std::span<const byte> metadata{lane.Metadata};
         if (metadata.size() < sizeof(envelope) || !shader::DecodeShaderMetadataEnvelope(metadata.first(sizeof(envelope)), envelope))
             return failure("invalid compiler metadata envelope");
-        shader::ShaderArtifactDecodeOptions options{target, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
+        shader::ShaderArtifactDecodeOptions options{target, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
         shader::ShaderVariantArtifacts reflected{variant.Name};
         if (dxil) {
             auto result = shader::DecodeDxilShaderArtifact(metadata, options);

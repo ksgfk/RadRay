@@ -1,6 +1,10 @@
 #include "gpu_test_fixture.h"
 
+#include <algorithm>
 #include <magic_enum/magic_enum.hpp>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#endif
 
 namespace radray::gpu {
 namespace {
@@ -84,6 +88,342 @@ protected:
         return test::FromBytes<uint32_t>(test::ReadTexture(GetDevice(), texture, TextureState::RenderTarget));
     }
 };
+
+#ifdef RADRAY_ENABLE_VULKAN
+TEST_P(RenderPassTest, ReportsInputAttachmentSupportOnlyForVulkan) {
+    auto& device = GetDevice();
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const auto support = vulkan::QueryTextureSupportVulkan(device, {TextureDimension::Dim2D, format, {}}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    EXPECT_EQ(support.Supported, device.GetBackend() == GpuBackend::Vulkan);
+    if (device.GetBackend() == GpuBackend::D3D12) {
+        EXPECT_FALSE(vulkan::QueryTextureSupportVulkan(device, {TextureDimension::Dim2D, format, TextureUse::RenderTarget}, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT).Supported);
+        EXPECT_EQ(vulkan::RenderPassLayoutVulkan::QuerySupport(device, {.Subpasses = {{}}}).Status, vulkan::RenderPassStatusVulkan::Unsupported);
+        auto recording = test::BeginRecording(device);
+        EXPECT_FALSE(vulkan::BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, {}));
+        EXPECT_FALSE(vulkan::CreateGraphicsPipelineStateVulkan(device, {}, {}));
+        EXPECT_EQ(TakeRhiValidationErrors(), 2u);
+        recording.Commands->End();
+    }
+}
+
+class VulkanRenderPassTest : public test::GpuTest {};
+
+TEST_F(VulkanRenderPassTest, CompilesAndOwnsDependenciesPreserveAndCompatibilityKeys) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    RenderPassDescriptionVulkan desc;
+    const AttachmentVulkan attachment{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear};
+    desc.Attachments.assign(4, attachment);
+    desc.Subpasses = {
+        {.Colors = {{0}, {1}}},
+        {.Colors = {{2}}, .Inputs = {{1}}},
+        {.Colors = {{3}}, .Inputs = {{0}, {}, {2}}}};
+    desc.Subpasses[2].Inputs[1].StencilLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Release();
+    ASSERT_TRUE(layout);
+    auto manual = layout->GetDesc();
+    EXPECT_FALSE(manual.Subpasses[2].Inputs[1].StencilLayout);
+    EXPECT_EQ(manual.Subpasses[1].Preserve, vector<uint32_t>{0});
+    EXPECT_EQ(manual.Subpasses[2].Inputs[1].Attachment, VK_ATTACHMENT_UNUSED);
+    EXPECT_EQ(layout->GetSignature(0).Colors.size(), 2u);
+    EXPECT_TRUE(std::ranges::any_of(manual.Dependencies, [](const auto& d) {
+        return d.Source == 0 && d.Destination == 2 && (d.DstAccess & VK_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+    }));
+    manual.Mode = DependencyModeVulkan::Manual;
+    auto same = RenderPassLayoutVulkan::Create(*device, manual).Release();
+    ASSERT_TRUE(same);
+    EXPECT_EQ(&same->GetPass(), &layout->GetPass());
+    auto broken = manual;
+    broken.Subpasses[1].Preserve.clear();
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, broken).Status, RenderPassStatusVulkan::Invalid);
+    broken = manual;
+    broken.Dependencies.clear();
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, broken).Status, RenderPassStatusVulkan::Invalid);
+    broken = manual;
+    broken.Subpasses[2].Inputs[0].Attachment = 4;
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, broken).Status, RenderPassStatusVulkan::Invalid);
+    broken = manual;
+    broken.Subpasses[0].Preserve.push_back(0);
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, broken).Status, RenderPassStatusVulkan::Invalid);
+    desc.Attachments[0].Store = StoreAction::Discard;
+    auto compatible = RenderPassLayoutVulkan::Create(*device, desc).Release();
+    ASSERT_TRUE(compatible);
+    EXPECT_NE(&compatible->GetPass(), &layout->GetPass());
+    EXPECT_EQ(compatible->GetCompatibilityKey(), layout->GetCompatibilityKey());
+    EXPECT_EQ((SubpassTargetVulkan{layout, 0}), (SubpassTargetVulkan{compatible, 0}));
+    EXPECT_NE((SubpassTargetVulkan{layout, 0}), (SubpassTargetVulkan{layout, 1}));
+    desc.Subpasses.clear();
+    EXPECT_EQ(layout->GetDesc().Subpasses.size(), 3u);
+}
+
+TEST_F(VulkanRenderPassTest, PipelineTargetsPreserveReadOnlyPermissionsAndInputAspects) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = TextureFormat::D32_FLOAT_S8_UINT, .Load = LoadAction::Load, .StencilLoad = LoadAction::Load, .Initial = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, .Final = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}},
+        .Subpasses = {{.DepthStencil = {0}}}};
+    const auto write = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    desc.Subpasses[0].DepthStencil.Layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const auto read = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_EQ(write->GetCompatibilityKey(), read->GetCompatibilityKey());
+    EXPECT_NE((SubpassTargetVulkan{write, 0}), (SubpassTargetVulkan{read, 0}));
+
+    desc.Subpasses = {{.Inputs = {{.Attachment = 0, .Aspects = TextureAspect::Depth}}}};
+    const auto depth = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    desc.Subpasses[0].Inputs[0].Aspects = TextureAspect::Stencil;
+    const auto stencil = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_EQ(depth->GetCompatibilityKey(), stencil->GetCompatibilityKey());
+    EXPECT_NE((SubpassTargetVulkan{depth, 0}), (SubpassTargetVulkan{stencil, 0}));
+}
+
+TEST_F(VulkanRenderPassTest, ValidatesInputsTransientUsageAndExplicitDependencyScopes) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const TextureDescriptor inputOnly{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = {}};
+    auto image = CreateTextureVulkan(*device, inputOnly, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+    EXPECT_FALSE(image->GetDesc().Usage);
+    EXPECT_EQ(GetTextureUsageVulkan(*image), VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    auto view = CreateInputAttachmentViewVulkan(*device, {image.get(), inputOnly.Dim, format, {0, 1, 0, 1}}, VK_IMAGE_LAYOUT_GENERAL).Unwrap();
+    EXPECT_EQ(GetViewUsageVulkan(*view), VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    EXPECT_EQ(GetInputLayoutVulkan(*view), VK_IMAGE_LAYOUT_GENERAL);
+    EXPECT_EQ(view->GetDesc().Usage, TextureViewUsage::UNKNOWN);
+    const auto usage = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    EXPECT_TRUE(QueryTextureSupportVulkan(*device, {TextureDimension::Dim2D, format, TextureUse::RenderTarget}, usage).Supported);
+    EXPECT_FALSE(QueryTextureSupportVulkan(*device, {TextureDimension::Dim2D, format, TextureUse::RenderTarget | TextureUse::CopySource}, usage).Supported);
+    EXPECT_FALSE(QueryTextureSupportVulkan(*device, {TextureDimension::Dim2D, format, {}}, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT).Supported);
+    EXPECT_FALSE(QueryTextureSupportVulkan(*device, {TextureDimension::Dim2D, format, {}}, VK_IMAGE_USAGE_SAMPLED_BIT).Supported);
+    const auto status = [&](const RenderPassDescriptionVulkan& desc) { return RenderPassLayoutVulkan::QuerySupport(*device, desc).Status; };
+    RenderPassDescriptionVulkan input{.Attachments = {{.Format = format}}, .Subpasses = {{.Inputs = {{0}}}}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Attachments[0].Load = LoadAction::Load;
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Attachments[0].Initial = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Supported);
+    input.Subpasses.front().Inputs.front().Aspects = TextureAspect::Depth;
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Subpasses = {{.Preserve = {0}}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Subpasses = {{.Colors = {{}, {0}}}, {.Inputs = {{0}}}};
+    input.Dependencies = {{0, 1, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Dependencies = {{0, 1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Dependencies = {{1, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Dependencies = {{0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT}};
+    EXPECT_EQ(status(input), RenderPassStatusVulkan::Invalid);
+    input.Dependencies = {{0, 1, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT}};
+    const auto layout = RenderPassLayoutVulkan::Create(*device, input).Unwrap();
+    EXPECT_TRUE(layout->CoversDependency(input.Dependencies[0]));
+    EXPECT_EQ(layout->GetSignature(0).Colors[0], TextureFormat::UNKNOWN);
+    EXPECT_EQ(layout->GetSignature(0).Colors[1], format);
+}
+
+TEST_F(VulkanRenderPassTest, TransfersAnInputOnlyDepthImageWithoutDepthTargetUsage) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::D32_FLOAT;
+    const auto usage = TextureUse::CopyDestination | TextureUse::CopySource;
+    if (!QueryTextureSupportVulkan(*device, {TextureDimension::Dim2D, format, usage}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Supported) GTEST_SKIP() << "no input-only depth images";
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Load = LoadAction::Load, .Initial = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}},
+        .Subpasses = {{.Inputs = {{0}}}}};
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    const auto& input = layout->GetDesc().Subpasses[0].Inputs[0];
+    EXPECT_EQ(input.Layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_TRUE(layout->GetAttachmentUse(0).Input);
+    auto image = CreateTextureVulkan(*device, {.Dim = TextureDimension::Dim2D, .Width = Size, .Height = Size, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = usage}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+    auto view = CreateInputAttachmentViewVulkan(*device, {image.get(), TextureDimension::Dim2D, format, {0, 1, 0, 1}}, InputViewLayoutVulkan(input)).Unwrap();
+    const vector<float> values(Size * Size, 0.375f);
+    test::UploadTexture(*device, *image, TextureState::Undefined, std::as_bytes(std::span{values}));
+    const BoundAttachmentVulkan bound{view.get()};
+    const RenderPassInstanceVulkan instance{layout, {&bound, 1}};
+    auto recording = test::BeginRecording(*device);
+    auto pass = BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, instance).Unwrap();
+    recording.Commands->EndRenderPass(std::move(pass));
+    test::SubmitAndWait(*device, recording);
+    EXPECT_EQ(test::FromBytes<float>(test::ReadTexture(*device, *image, TextureState::CopySource)), values);
+}
+
+TEST_F(VulkanRenderPassTest, MultiviewClearsEachLayerOnFirstUseAndAcceptsOnlyDeclaredSelfBarriers) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc;
+    desc.Attachments = {{.Format = format, .Load = LoadAction::Clear}};
+    desc.Subpasses = {{.Colors = {{0}}, .ViewMask = 3}, {.Colors = {{0}}, .ViewMask = 6}};
+    desc.CorrelatedViewMasks = {7};
+    const SubpassDependencyVulkan barrier{0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT};
+    desc.Dependencies = {barrier};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "multiview unavailable";
+    auto invalid = desc;
+    invalid.Dependencies[0].ViewOffset = 1;
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, invalid).Status, RenderPassStatusVulkan::Invalid);
+    invalid = desc;
+    invalid.CorrelatedViewMasks = {3, 1};
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, invalid).Status, RenderPassStatusVulkan::Invalid);
+    invalid = desc;
+    invalid.Subpasses[1] = {.Inputs = {{0}}, .ViewMask = 6};
+    EXPECT_EQ(RenderPassLayoutVulkan::QuerySupport(*device, invalid).Status, RenderPassStatusVulkan::Invalid);
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Release();
+    ASSERT_TRUE(layout);
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = Size, .Height = Size, .DepthOrArraySize = 3, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
+    auto view = device->CreateTextureView({image.get(), TextureDimension::Dim2DArray, format, {0, 3, 0, 1}, TextureViewUsage::RenderTarget}).Unwrap();
+    const BoundAttachmentVulkan bound{view.get(), {.color = {.float32 = {1, 0, 0, 1}}}};
+    const RenderPassInstanceVulkan pass{layout, {&bound, 1}};
+    auto recording = test::BeginRecording(*device);
+    auto encoder = BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, pass).Unwrap();
+    if (device->GetCapabilities().Features.TimestampQueries && test::DirectQueue(*device).GetTimestampValidBits()) {
+        auto one = device->CreateQueryPool({.Count = 1}).Unwrap();
+        recording.Commands->WriteTimestamp({one.get(), QueryPipelineStage::Top, 0});
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    }
+    EXPECT_TRUE(SubpassBarrierVulkan(*encoder, barrier));
+    auto wrong = barrier;
+    wrong.DstAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    EXPECT_FALSE(SubpassBarrierVulkan(*encoder, wrong));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_TRUE(NextSubpassVulkan(*encoder));
+    EXPECT_FALSE(NextSubpassVulkan(*encoder));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    recording.Commands->EndRenderPass(std::move(encoder));
+    test::SubmitAndWait(*device, recording);
+    for (uint32_t layer = 0; layer < 3; ++layer) {
+        const auto pixels = test::FromBytes<uint32_t>(test::ReadTexture(*device, *image, TextureState::RenderTarget, layer));
+        EXPECT_EQ(pixels, vector<uint32_t>(Size * Size, 0xff0000ffu));
+    }
+}
+
+TEST_F(VulkanRenderPassTest, ResolvesColorAndDepthAndReusesTheResolvedColor) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto color = TextureFormat::RGBA8_UNORM;
+    const auto depth = TextureFormat::D32_FLOAT;
+    RenderPassDescriptionVulkan desc;
+    desc.Attachments = {
+        {.Format = color, .Samples = 4, .Load = LoadAction::Clear, .Store = StoreAction::Discard},
+        {.Format = color, .Load = LoadAction::DontCare},
+        {.Format = depth, .Samples = 4, .Load = LoadAction::Clear, .Store = StoreAction::Discard, .Final = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL},
+        {.Format = depth, .Final = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
+    desc.Subpasses = {
+        {.Colors = {{0}}, .Resolves = {{1}}, .DepthStencil = {2}, .DepthStencilResolve = {3}, .DepthResolve = ResolveMode::SampleZero},
+        {.Colors = {{1}}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "4x depth resolve unavailable";
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Release();
+    ASSERT_TRUE(layout);
+    array<Target, 4> images;
+    vector<BoundAttachmentVulkan> bindings;
+    for (uint32_t i = 0; i < images.size(); ++i) {
+        const auto& a = desc.Attachments[i];
+        const auto usage = i < 2 ? TextureUse::RenderTarget : TextureUse::DepthStencilWrite;
+        images[i].Image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = Size, .Height = Size, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = a.Samples, .Format = a.Format, .Usage = a.Samples > 1 ? TextureUses{usage} : usage | TextureUse::CopySource}).Unwrap();
+        images[i].View = device->CreateTextureView({images[i].Image.get(), TextureDimension::Dim2D, a.Format, {0, 1, 0, 1}, i < 2 ? TextureViewUsage::RenderTarget : TextureViewUsage::DepthWrite}).Unwrap();
+        bindings.push_back({images[i].View.get()});
+    }
+    bindings[0].Clear.color = {.float32 = {0, 1, 0, 1}};
+    bindings[2].Clear.depthStencil = {0.5f, 0};
+    const RenderPassInstanceVulkan pass{layout, bindings};
+    auto recording = test::BeginRecording(*device);
+    auto encoder = BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, pass).Unwrap();
+    EXPECT_TRUE(NextSubpassVulkan(*encoder));
+    recording.Commands->EndRenderPass(std::move(encoder));
+    test::SubmitAndWait(*device, recording);
+    EXPECT_EQ(test::FromBytes<uint32_t>(test::ReadTexture(*device, *images[1].Image, TextureState::RenderTarget)),
+              vector<uint32_t>(Size * Size, 0xff00ff00u));
+    EXPECT_EQ(test::FromBytes<float>(test::ReadTexture(*device, *images[3].Image, TextureState::DepthWrite)),
+              vector<float>(Size * Size, 0.5f));
+}
+
+class VulkanRenderPassBindingTest : public test::GpuTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(VulkanRenderPassBindingTest, VerifiesFramebufferIdentityAtTheDestinationSlotBeforeDrawing) {
+    using namespace vulkan;
+    const bool validation = GetParam();
+    auto device = OpenDevice(GpuBackend::Vulkan, 1, validation);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc;
+    desc.Attachments.assign(3, AttachmentVulkan{.Format = format, .Load = LoadAction::Clear});
+    desc.Subpasses = {{.Colors = {{0}, {1}}}, {.Colors = {{2}}, .Inputs = {{1}, {0}}}};
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Release();
+    ASSERT_TRUE(layout);
+    const array bindings{
+        BindingDescriptor{.BindingId = 5, .Kind = BindingKind::Texture, .Stages = ShaderStage::Pixel, .Vulkan = VulkanBindingDescriptor{.Binding = 3, .InputAttachmentIndex = 1}},
+        BindingDescriptor{.BindingId = 6, .Kind = BindingKind::Texture, .Stages = ShaderStage::Pixel, .Vulkan = VulkanBindingDescriptor{.Binding = 7, .InputAttachmentIndex = 0}}};
+    auto group = device->CreateBindingGroupLayout({bindings}).Unwrap();
+    const PipelineLayoutGroupDescriptor grp{0, group.get()};
+    const PushConstantDescriptor push{.PushId = DrawPushId, .Size = sizeof(DrawData), .Stages = ShaderStage::Graphics, .Vulkan = PushConstantDescriptor::VulkanLocation{0}};
+    auto pipelineLayout = device->CreatePipelineLayout({{&grp, 1}, {&push, 1}}).Unwrap();
+    auto vs = test::LoadShader(*device, "graphics", "FullscreenVS", ShaderStage::Vertex).Unwrap();
+    auto ps = test::LoadShader(*device, "graphics", "SolidPS", ShaderStage::Pixel).Unwrap();
+    const auto color = ColorTargetState::Default(format);
+    const SubpassTargetVulkan target{layout, 1};
+    auto primitive = PrimitiveState::Default();
+    primitive.UnclippedDepth = false;
+    auto pso = CreateGraphicsPipelineStateVulkan(*device, {.PipelineLayout = pipelineLayout.get(), .VS = ShaderEntry{vs.get(), "FullscreenVS"}, .PS = ShaderEntry{ps.get(), "SolidPS"}, .Primitive = primitive, .MultiSample = MultiSampleState::Default(), .ColorTargets = {&color, 1}}, target).Unwrap();
+    EXPECT_EQ(pso->GetLayout().Get(), pipelineLayout.get());
+    array<Target, 3> attachments;
+    vector<BoundAttachmentVulkan> bound;
+    array<unique_ptr<TextureView>, 2> inputs;
+    for (uint32_t i = 0; i < 3; ++i) {
+        attachments[i].Image = CreateTextureVulkan(*device, {.Dim = TextureDimension::Dim2DArray, .Width = Size, .Height = Size, .DepthOrArraySize = 2, .MipLevels = 2, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+        attachments[i].View = device->CreateTextureView({attachments[i].Image.get(), TextureDimension::Dim2DArray, format, {0, 1, 0, 1}, TextureViewUsage::RenderTarget}).Unwrap();
+        bound.push_back({attachments[i].View.get()});
+        if (i < 2) inputs[i] = CreateInputAttachmentViewVulkan(*device, {attachments[i].Image.get(), TextureDimension::Dim2DArray, format, {0, 1, 0, 1}}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).Unwrap();
+    }
+    auto mip = CreateInputAttachmentViewVulkan(*device, {attachments[0].Image.get(), TextureDimension::Dim2DArray, format, {0, 1, 1, 1}}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).Unwrap();
+    auto layer = CreateInputAttachmentViewVulkan(*device, {attachments[0].Image.get(), TextureDimension::Dim2DArray, format, {1, 1, 0, 1}}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL).Unwrap();
+    auto general = CreateInputAttachmentViewVulkan(*device, {attachments[0].Image.get(), TextureDimension::Dim2DArray, format, {0, 1, 0, 1}}, VK_IMAGE_LAYOUT_GENERAL).Unwrap();
+    const RenderPassInstanceVulkan pass{layout, bound};
+    enum class Case { Valid,
+                      Swapped,
+                      Stage,
+                      Mip,
+                      Layer,
+                      Layout,
+                      Missing };
+    for (auto scenario : {Case::Valid, Case::Swapped, Case::Stage, Case::Mip, Case::Layer, Case::Layout, Case::Missing}) {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        auto set = device->CreateShaderParameterSet({group.get()}).Unwrap();
+        auto* first = scenario == Case::Swapped ? inputs[1].get() : scenario == Case::Mip  ? mip.get()
+                                                                : scenario == Case::Layer  ? layer.get()
+                                                                : scenario == Case::Layout ? general.get()
+                                                                                           : inputs[0].get();
+        ASSERT_TRUE(set->Set(5, 0, first));
+        ASSERT_TRUE(set->Set(6, 0, inputs[scenario == Case::Swapped ? 0 : 1].get()));
+        auto recording = test::BeginRecording(*device);
+        auto encoder = BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, pass).Unwrap();
+        if (scenario != Case::Stage) EXPECT_TRUE(NextSubpassVulkan(*encoder));
+        encoder->BindGraphicsPipelineState(pso.get());
+        if (scenario == Case::Missing)
+            encoder->Draw(3, 1, 0, 0);
+        else if (scenario != Case::Stage)
+            encoder->BindShaderParameterSet(0, set.get());
+        EXPECT_EQ(IsSubpassValidVulkan(*encoder), scenario == Case::Valid);
+        EXPECT_EQ(TakeRhiValidationErrors(), validation && scenario != Case::Valid ? 1u : 0u);
+        recording.Commands->EndRenderPass(std::move(encoder));
+        recording.Commands->End();
+    }
+}
+INSTANTIATE_TEST_SUITE_P(Validation, VulkanRenderPassBindingTest, testing::Bool());
+#endif
 
 TEST_P(RenderPassTest, RejectsAttachmentViewFromAnotherDevice) {
     auto target = CreateColorTarget();

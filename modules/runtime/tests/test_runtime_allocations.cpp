@@ -231,6 +231,57 @@ TEST(RuntimeAllocationsTest, O1SteadyStateRdgBuildAndInlineGeneratorZeroGlobalAl
     scheduler->WaitIdle();
 }
 
+TEST(RuntimeAllocationsTest, PixelLocalAcrossSixSlicesIncludingRecordAndPublish) {
+    auto device = make_shared<AllocFakeDevice>();
+    DeviceContext context{device, &device->Queue};
+    auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena uploads{*device};
+    class RasterCommands final : public test::FakeCommandBuffer {
+    public:
+        Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(const gpu::RenderPassBeginDescriptor&) noexcept override {
+            return std::move(Encoder);
+        }
+        void EndRenderPass(unique_ptr<gpu::GraphicsCommandEncoder> encoder) noexcept override {
+            auto& trace = static_cast<test::RecordingEncoder&>(*encoder);
+            trace.Stencils.clear();
+            trace.Order.clear();
+            Encoder = std::move(encoder);
+        }
+        unique_ptr<gpu::GraphicsCommandEncoder> Encoder = make_unique<test::RecordingEncoder>();
+    } commands;
+    uint32_t layer = 0;
+    const auto frame = [&] {
+        auto& slot = scheduler->BeginFrame();
+        pool.BeginFrame();
+        staging.BeginFrame();
+        uploads.BeginFrame();
+        RDGBuilder graph{slot};
+        const auto target = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2DArray, .Width = 8, .Height = 4, .DepthOrArraySize = 6, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::RGBA8_UNORM, .Usage = gpu::TextureUse::RenderTarget | gpu::TextureUse::Resource});
+        const RDGAttachmentSlice slice{0, layer++ % 6, 1};
+        graph.AddClearColor(target, {}, slice);
+        graph.AddRasterPass("snapshot", RDGPixelLocalToken{}, [&](RDGRasterPassBuilder& pass, RDGPixelLocalToken& token) {
+            token = pass.ReadPixelLocalSnapshot(target, slice);
+            pass.WriteColor(0, token).NeverCull(); }, +[](const RDGPixelLocalToken& token, RDGRasterPassContext& ctx) noexcept { return bool(ctx.ResolvePixelLocal(token)); });
+        auto compiled = graph.Compile();
+        ASSERT_TRUE(compiled);
+        ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
+        commands.Begin();
+        ASSERT_TRUE(compiled->Record(commands));
+        commands.End();
+        gpu::CommandBuffer* raw = &commands;
+        ASSERT_TRUE(slot.GetQueue().Submit(compiled->CreateSubmitPlan({&raw, 1}).Build()));
+        compiled->CommitSubmittedStates();
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    };
+    for (int i = 0; i < 12; ++i) frame();
+    const auto counts = allocation_probe::Measure([&] { for (int i = 0; i < 12; ++i) frame(); });
+    EXPECT_EQ(counts.Allocations, 0u);
+    EXPECT_EQ(counts.Deallocations, 0u);
+    scheduler->WaitIdle();
+}
+
 TEST(RuntimeAllocationsTest, SteadyStateReadbackReusesRequestsAndStagingAcrossFrames) {
     auto device = make_shared<AllocFakeDevice>();
     device->Capabilities.Detail.GpuName.assign(64, 'G');

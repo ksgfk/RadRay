@@ -16,6 +16,11 @@
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/gpu_device.h>
 #include <radray/gpu_impl/validation.h>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/runtime/rdg_vulkan.h>
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
+#endif
 
 #include <radray/logger.h>
 #include <radray/profiler.h>
@@ -24,6 +29,7 @@ namespace radray {
 namespace detail {
 
 enum class RDGPassKind { Raster,
+                         VulkanRenderPass,
                          Compute,
                          Copy,
                          Upload,
@@ -51,6 +57,65 @@ struct RDGDepthAttachment {
     gpu::SubresourceRange Range{0, gpu::SubresourceRange::All, 0, 1};
 };
 
+struct PixelLocalBinding {
+    RDGTextureHandle Source, Input;
+    gpu::SubresourceRange Range;
+    RDGTextureViewDescriptor View;
+    std::optional<uint32_t> CopyPass;
+};
+
+struct SnapshotCopy {
+    RDGTextureHandle Source, Destination;
+    gpu::SubresourceRange Range;
+};
+
+#ifdef RADRAY_ENABLE_VULKAN
+struct RDGVulkanView {
+    RDGTextureHandle Texture;
+    RDGTextureViewDescriptor Request;
+};
+
+struct RDGVulkanStage {
+    std::pmr::string Name;
+    RDGAccessTable Accesses;
+    void* Callback;
+    bool (*Record)(const void*, RDGRasterPassContext&) noexcept;
+    bool (*Prepare)(void*, RDGPrepareContext&) noexcept;
+    std::pmr::vector<Nullable<gpu::TextureView*>> Inputs;
+    std::pmr::vector<RDGVulkanView> Views;
+    std::pmr::vector<gpu::TextureAspects> FullOverwrites;
+};
+
+struct RDGVulkanAttachment {
+    RDGTextureHandle Texture{};
+    gpu::SubresourceRange Range{};
+    VkClearValue Clear{};
+    Nullable<gpu::TextureView*> View{nullptr};
+    gpu::TextureViewUsage ViewUsage{gpu::TextureViewUsage::UNKNOWN};
+};
+
+enum class ContentEffect { Preserve,
+                           Define,
+                           Invalidate };
+
+struct RDGVulkanBoundary {
+    RDGVulkanTextureState Entry, Exit;
+    ContentEffect Effect{ContentEffect::Preserve};
+    bool TransitionOnly{};
+};
+
+struct RDGVulkanPass {
+    shared_ptr<const gpu::vulkan::RenderPassLayoutVulkan> Layout;
+    std::pmr::vector<RDGVulkanAttachment> Attachments;
+    std::pmr::vector<RDGVulkanStage> Stages;
+    std::pmr::vector<gpu::vulkan::BoundAttachmentVulkan> Bound;
+    std::pmr::vector<RDGVulkanBoundary> Boundaries;
+    shared_ptr<const gpu::vulkan::RenderPassLayoutVulkan> ExecutionLayout;
+    std::optional<uint32_t> ActiveStage{};
+    bool ExplicitExtent{}, Closed{};
+};
+#endif
+
 struct RDGUserPass {
     std::pmr::string Name;
     RDGAccessTable AccessTable;
@@ -64,6 +129,11 @@ struct RDGUserPass {
     Nullable<bool (*)(void*, RDGPrepareContext&) noexcept> Prepare{nullptr};
     uint32_t Width{1}, Height{1}, Layers{1};
     std::optional<Rect> RenderArea{};
+    std::pmr::vector<PixelLocalBinding> LocalInputs;
+    std::optional<SnapshotCopy> Snapshot{};
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<RDGVulkanPass*> Vulkan{nullptr};
+#endif
 };
 
 struct RDGScatterRange {
@@ -115,12 +185,22 @@ struct RDGTexture {
     Nullable<gpu::Texture*> Imported{nullptr};
     gpu::TextureState InitialState{gpu::TextureState::Undefined};
     std::optional<gpu::TextureState> FinalState{};
-    std::optional<uint32_t> LastWriter{};
-    std::pmr::vector<uint32_t> Readers;
     RDGExternalOwnership Ownership{};
     std::optional<uint32_t> Sync{};
     Nullable<GpuTexture*> Persistent{nullptr};
     IntrusivePtr<GpuTexture> Owner{};
+    size_t CellOffset{};
+    Nullable<TextureStateTable*> Published{nullptr};
+    // A single entry represents a uniform imported table.
+    std::span<const TextureSubresourceState> InitialCells{};
+#ifdef RADRAY_ENABLE_VULKAN
+    VkImageUsageFlags ExtraUsage{};
+    std::span<const RDGVulkanTextureState> NativeInitial{};
+    Nullable<RDGVulkanTextureStateTable*> NativePublished{nullptr};
+    std::optional<VkImageLayout> NativeFinal{}, StencilFinal{};
+    bool NativeBoundary{};
+    std::span<RDGVulkanTextureState> NativeCurrent{};
+#endif
     bool Output{false};
     bool Alive{false};
 };
@@ -150,6 +230,9 @@ struct RDGExecutionGroup {
     std::pmr::vector<gpu::RenderPassColorAttachment> Colors;
     std::optional<gpu::RenderPassDepthStencilAttachment> Depth{};
     bool Uav{false};
+#ifdef RADRAY_ENABLE_VULKAN
+    size_t NativeBegin{}, NativeCount{};
+#endif
 };
 
 struct RDGData {
@@ -160,6 +243,12 @@ struct RDGData {
     std::pmr::memory_resource& ScratchResource;
     RDGDeviceConstraints Constraints;
     RDGCompileOptions Options;
+    uint64_t Generation{};
+    bool SeparatePlanes{};
+#ifdef RADRAY_ENABLE_VULKAN
+    VkQueueFlags QueueFlags{};
+#endif
+    size_t TextureCells{};
     std::pmr::vector<RDGTexture> Textures{&MemoryResource};
     std::pmr::vector<RDGBuffer> Buffers{&MemoryResource};
     std::pmr::unordered_map<gpu::Texture*, uint32_t> TextureImports{&MemoryResource};
@@ -192,20 +281,40 @@ class RDGStateTracker {
 public:
     explicit RDGStateTracker(RDGData& data) noexcept : _data(data) {}
     void Initialize();
-    void BindTexture(uint32_t index, gpu::Texture* texture, gpu::TextureState initialState) noexcept;
+    void BindTexture(uint32_t index, gpu::Texture* texture, gpu::TextureState initialState, std::span<const TextureSubresourceState> states) noexcept;
+    std::span<const TextureSubresourceState> TextureCells(uint32_t index) const noexcept;
     void BindBuffer(uint32_t index, gpu::Buffer* buffer, gpu::BufferStates initialState) noexcept;
     const RDGPhysicalResource<gpu::Texture, gpu::TextureState>& GetTexture(uint32_t index) const noexcept { return _textures[index]; }
     const RDGPhysicalResource<gpu::Buffer, gpu::BufferStates>& GetBuffer(uint32_t index) const noexcept { return _buffers[index]; }
     void PrepareHostWrite(uint32_t index) noexcept;
     void PrepareBarriers(StagingBufferPool& staging, DynamicBufferArena& dynamic, std::span<RDGPreparedUpload> preparedUploads, std::span<const uint32_t> uploadCounts);
+#ifdef RADRAY_ENABLE_VULKAN
+    std::span<const gpu::vulkan::TextureBarrierVulkan> GetNativeFinalBarriers() const noexcept;
+    std::span<const gpu::vulkan::TextureBarrierVulkan> NativeGroupBarriers(const RDGExecutionGroup& group) const noexcept;
+    RDGVulkanTextureState NativeState(uint32_t index, uint32_t cell) const noexcept;
+#endif
     std::span<const gpu::ResourceBarrierDescriptor> GetBeginBarriers() const noexcept { return _beginBarriers; }
     std::span<const gpu::ResourceBarrierDescriptor> GetFinalBarriers() const noexcept { return _finalBarriers; }
     std::span<const gpu::ResourceBarrierDescriptor> GetReleaseBarriers() const noexcept { return _releaseBarriers; }
 
 private:
-    void TransitionTexture(uint32_t index, gpu::TextureState next, bool write, std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept;
-    void TransitionBuffer(uint32_t index, gpu::BufferStates next, bool write, std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept;
+    void TransitionTexture(uint32_t index, uint32_t cell, gpu::TextureStates next, gpu::ShaderStages stages, bool write,
+                           std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept;
     RDGData& _data;
+    struct CellFlags {
+        bool Write{}, Acquire{}, Wait{};
+#ifdef RADRAY_ENABLE_VULKAN
+        bool Native{};
+#endif
+    };
+#ifdef RADRAY_ENABLE_VULKAN
+    void NativeTransition(uint32_t index, uint32_t cell, RDGVulkanTextureState next, gpu::ExternalOwnershipTransfer ownership = gpu::ExternalOwnershipTransfer::None);
+    std::pmr::vector<gpu::vulkan::TextureBarrierVulkan> _nativeBarriers{&_data.MemoryResource};
+    size_t _firstFinal{};
+#endif
+    std::pmr::vector<TextureSubresourceState> _states{&_data.MemoryResource};
+    std::pmr::vector<CellFlags> _flags{&_data.MemoryResource};
+    void TransitionBuffer(uint32_t index, gpu::BufferStates next, bool write, std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept;
     std::pmr::vector<RDGPhysicalResource<gpu::Texture, gpu::TextureState>> _textures{&_data.MemoryResource};
     std::pmr::vector<RDGPhysicalResource<gpu::Buffer, gpu::BufferStates>> _buffers{&_data.MemoryResource};
     std::pmr::vector<gpu::ResourceBarrierDescriptor> _beginBarriers{&_data.MemoryResource};
@@ -213,10 +322,43 @@ private:
     std::pmr::vector<gpu::ResourceBarrierDescriptor> _releaseBarriers{&_data.MemoryResource};
 };
 
+// Different subpasses can read the same subresource with different descriptor layouts.
+// Keep the distinction in the graph's private view caches, never on a shared view.
+struct RDGViewKey {
+    gpu::TextureViewDescriptor Desc;
+#ifdef RADRAY_ENABLE_VULKAN
+    VkImageLayout InputLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+#endif
+
+    bool IsOrdinaryView() const noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+        return InputLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+#else
+        return true;
+#endif
+    }
+
+    Nullable<unique_ptr<gpu::TextureView>> Create(gpu::Device& device) const noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+        if (!IsOrdinaryView()) return gpu::vulkan::CreateInputAttachmentViewVulkan(device, {Desc.Target, Desc.Dim, Desc.Format, Desc.Range}, InputLayout);
+#endif
+        return device.CreateTextureView(Desc);
+    }
+
+    bool operator==(const RDGViewKey& other) const noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+        if (InputLayout != other.InputLayout) return false;
+#endif
+        const auto& b = other.Desc;
+        return Desc.Target == b.Target && Desc.Dim == b.Dim && Desc.Format == b.Format && Desc.Range == b.Range && Desc.Usage == b.Usage;
+    }
+};
+
 struct RDGExecution {
+    Nullable<gpu::TextureView*> ResolveView(RDGTextureHandle handle, const RDGViewKey& key, bool create);
     struct FrameView {
         RDGTextureHandle Texture;
-        gpu::TextureViewDescriptor Descriptor;
+        RDGViewKey Key;
         gpu::TextureView* View;
     };
     RDGData& Data;
@@ -227,6 +369,9 @@ struct RDGExecution {
     Nullable<gpu::CommandBuffer*> Command{nullptr};
     RDGStateTracker States{Data};
     Nullable<const RDGPass*> Pass{nullptr};
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<const RDGVulkanStage*> Stage{nullptr};
+#endif
     std::pmr::vector<FrameView> Views{&Data.MemoryResource};
     std::pmr::vector<unique_ptr<gpu::TextureView>> ViewOwners{&Data.MemoryResource};
     std::pmr::vector<RDGBufferSlice> Slices{&Data.MemoryResource};
@@ -281,10 +426,6 @@ bool SameDescriptor(const gpu::TextureDescriptor& a, const gpu::TextureDescripto
            a.MipLevels == b.MipLevels && a.SampleCount == b.SampleCount && a.Format == b.Format && a.Memory == b.Memory && a.Usage == b.Usage && a.Hints == b.Hints;
 }
 
-bool SameDescriptor(const gpu::TextureViewDescriptor& a, const gpu::TextureViewDescriptor& b) noexcept {
-    return a.Target == b.Target && a.Dim == b.Dim && a.Format == b.Format && a.Range == b.Range && a.Usage == b.Usage;
-}
-
 gpu::TextureViewUsage DepthUsage(gpu::TextureState state) noexcept {
     switch (state) {
         case gpu::TextureState::DepthRead: return gpu::TextureViewUsage::DepthRead;
@@ -295,10 +436,9 @@ gpu::TextureViewUsage DepthUsage(gpu::TextureState state) noexcept {
     }
 }
 
-bool IsWriteState(gpu::TextureState state) noexcept {
-    return state == gpu::TextureState::RenderTarget || state == gpu::TextureState::DepthWrite ||
-           state == gpu::TextureState::DepthReadStencilWrite || state == gpu::TextureState::DepthWriteStencilRead ||
-           state == gpu::TextureState::UnorderedAccess || state == gpu::TextureState::CopyDestination;
+bool IsWriteState(gpu::TextureStates state) noexcept {
+    return bool(state & (gpu::TextureState::RenderTarget | gpu::TextureState::DepthWrite | gpu::TextureState::DepthReadStencilWrite |
+                         gpu::TextureState::DepthWriteStencilRead | gpu::TextureState::UnorderedAccess | gpu::TextureState::CopyDestination));
 }
 
 bool IsWriteState(gpu::BufferStates state) noexcept {
@@ -347,8 +487,11 @@ bool ValidTextureState(const gpu::TextureDescriptor& desc, gpu::TextureState sta
         case Undefined:
         case Common:
         case Present: return true;
+        case ResolveSource:
         case CopySource: return desc.Usage.HasFlag(gpu::TextureUse::CopySource);
+        case ResolveDestination:
         case CopyDestination: return desc.Usage.HasFlag(gpu::TextureUse::CopyDestination);
+        case AttachmentResolveDestination: return bool(desc.Usage & (gpu::TextureUse::RenderTarget | gpu::TextureUse::DepthStencilWrite));
         case ShaderRead: return desc.Usage.HasFlag(gpu::TextureUse::Resource);
         case RenderTarget: return desc.Usage.HasFlag(gpu::TextureUse::RenderTarget) && !gpu::IsDepthStencilFormat(desc.Format);
         case DepthRead: return desc.Usage.HasFlag(gpu::TextureUse::DepthStencilRead) && gpu::IsDepthStencilFormat(desc.Format);
@@ -358,6 +501,23 @@ bool ValidTextureState(const gpu::TextureDescriptor& desc, gpu::TextureState sta
         case UnorderedAccess: return desc.Usage.HasFlag(gpu::TextureUse::UnorderedAccess);
         default: return false;
     }
+}
+
+bool ValidImportedCell(const gpu::TextureDescriptor& desc, const TextureSubresourceState& cell) noexcept {
+    using enum gpu::TextureState;
+    if (cell.Stages.value() & ~gpu::ShaderStages{gpu::ShaderStage::Graphics | gpu::ShaderStage::Compute}.value()) return false;
+    if (cell.Defined && cell.State == Undefined) return false;
+    auto state = cell.State;
+    if (state.HasFlag(ShaderRead) && state != ShaderRead) {
+        if (!desc.Usage.HasFlag(gpu::TextureUse::Resource)) return false;
+        state &= ~gpu::TextureStates{ShaderRead};
+        if (state != DepthRead && state != DepthReadStencilWrite && state != DepthWriteStencilRead) return false;
+    }
+    return ValidTextureState(desc, static_cast<gpu::TextureState>(state.value()));
+}
+
+bool UsesCoupledDepthStencilLayouts(const RDGData& data, const gpu::TextureDescriptor& desc) noexcept {
+    return !data.SeparatePlanes && gpu::GetTextureFormatAspects(desc.Format).HasFlag(gpu::TextureAspect::Depth | gpu::TextureAspect::Stencil);
 }
 
 bool ValidAccess(const RDGData& data, const RDGPass& pass, const RDGAccess& access) noexcept;
@@ -371,6 +531,27 @@ void AddAccess(RDGData& data, uint32_t passIndex, RDGAccess access) {
     auto& pass = data.Passes[passIndex];
     const auto [existing, inserted] = User(data, pass).AccessTable.FindOrEmplace(access);
     if (inserted) return;
+    const auto combined = gpu::TextureStates{access.State | existing->State};
+    const bool sampledDepth = combined == (gpu::TextureState::DepthRead | gpu::TextureState::ShaderRead);
+    if (access.Texture && (access.Local || existing->Local || sampledDepth)) {
+        if (access.Write || existing->Write ||
+            (combined != gpu::TextureState::ShaderRead && !sampledDepth)) {
+            Fail(data, "sampled input overlaps a writable or incompatible subresource");
+            return;
+        }
+        // An unrestricted shader declaration broadens the shader visibility.
+        if ((!access.Local && access.State == uint32_t(gpu::TextureState::ShaderRead)) ||
+            (!existing->Local && existing->State == uint32_t(gpu::TextureState::ShaderRead))) existing->WholeShaderView = true;
+        if (existing->WholeShaderView)
+            existing->Stages = {};
+        else
+            existing->Stages |= access.Stages;
+        existing->State = combined.value();
+        existing->Read = true;
+        existing->Preserve |= access.Preserve;
+        existing->Local |= access.Local;
+        return;
+    }
     if (existing->State != access.State) {
         if (!access.Texture && !existing->Write && !access.Write &&
             IsReadOnlyBufferState(gpu::BufferStates{existing->State}) && IsReadOnlyBufferState(gpu::BufferStates{access.State})) {
@@ -380,20 +561,42 @@ void AddAccess(RDGData& data, uint32_t passIndex, RDGAccess access) {
                 return;
             }
         }
-        Fail(data, "conflicting whole-resource states in a pass");
+        Fail(data, "conflicting states on an overlapping resource range");
         return;
     }
     existing->Read |= access.Read;
     existing->Write |= access.Write;
     existing->Preserve |= access.Preserve;
+    existing->Discard |= access.Discard;
 }
 
 void BufferAccess(RDGData& data, uint32_t pass, RDGBufferHandle buffer, gpu::BufferStates state, bool read, bool write) {
     AddAccess(data, pass, {false, buffer.Index, state.value(), read, write, write});
 }
 
+template <class F>
+bool ForTextureCells(const gpu::TextureDescriptor& desc, gpu::SubresourceRange requested, F&& process) {
+    const auto range = gpu::NormalizeSubresourceRange(desc, requested);
+    if (!range || TextureSubresourceCount(desc) > std::numeric_limits<uint32_t>::max()) return false;
+    for (const auto aspect : {gpu::TextureAspect::Color, gpu::TextureAspect::Depth, gpu::TextureAspect::Stencil}) {
+        if (!range->Aspects.HasFlag(aspect)) continue;
+        for (uint32_t layer = 0; layer < range->ArrayLayerCount; ++layer) {
+            const auto first = TextureSubresourceIndex(desc, range->BaseMipLevel, range->BaseArrayLayer + layer, aspect);
+            for (uint32_t mip = 0; mip < range->MipLevelCount; ++mip) process(static_cast<uint32_t>(first + mip), aspect);
+        }
+    }
+    return true;
+}
+
+void AddTextureRange(RDGData& data, uint32_t pass, RDGAccess access, gpu::SubresourceRange range) {
+    if (access.Index >= data.Textures.size() || !ForTextureCells(data.Textures[access.Index].Desc, range, [&](uint32_t cell, gpu::TextureAspect) {
+            access.Cell = cell;
+            AddAccess(data, pass, access);
+        })) Fail(data, "invalid texture access range");
+}
+
 void TextureAccess(RDGData& data, uint32_t pass, RDGTextureHandle texture, gpu::TextureState state, bool read, bool write) {
-    AddAccess(data, pass, {true, texture.Index, static_cast<uint32_t>(state), read, write, write});
+    AddTextureRange(data, pass, {true, texture.Index, static_cast<uint32_t>(state), read, write, write}, gpu::SubresourceRange::AllSub());
 }
 
 uint32_t AddNode(RDGData& data, RDGPassKind kind, uint32_t payload) {
@@ -412,7 +615,8 @@ uint32_t AddPass(RDGData& data, std::string_view name, RDGPassKind kind) {
     data.UserPasses.push_back(RDGUserPass{.Name = std::move(passName),
                                           .AccessTable = RDGAccessTable{&data.MemoryResource},
                                           .MeshPasses = std::pmr::vector<MeshPassId>{&data.MemoryResource},
-                                          .Colors = std::pmr::vector<RDGColorAttachment>{&data.MemoryResource}});
+                                          .Colors = std::pmr::vector<RDGColorAttachment>{&data.MemoryResource},
+                                          .LocalInputs = std::pmr::vector<PixelLocalBinding>{&data.MemoryResource}});
     AddNode(data, kind, payload);
     return index;
 }
@@ -459,12 +663,10 @@ void ValidateAttachments(RDGData& data, RDGPass& pass) {
             Fail(data, "render area exceeds attachment subresource");
             return;
         }
-        const auto totalLayers = desc.Dim == gpu::TextureDimension::Dim3D ? 1u : desc.DepthOrArraySize;
-        if (area.Width != current[0] || area.Height != current[1] || range.MipLevelCount != desc.MipLevels ||
-            range.BaseArrayLayer || range.ArrayLayerCount != totalLayers) {
-            if (const auto access = raster.AccessTable.Find(true, handle.Index)) {
-                access->Preserve = true;
-            }
+        if (area.Width != current[0] || area.Height != current[1]) {
+            ForTextureCells(desc, range, [&](uint32_t cell, gpu::TextureAspect) {
+                if (auto access = raster.AccessTable.Find(true, handle.Index, cell)) access->Preserve = true;
+            });
         }
     };
     for (uint32_t slot = 0; slot < User(data, pass).Colors.size(); ++slot) {
@@ -482,6 +684,17 @@ void ValidateAttachments(RDGData& data, RDGPass& pass) {
             (stencil && gpu::IsStencilReadOnly(usage) && (depth.StencilLoad != gpu::LoadAction::Load || depth.StencilStore != gpu::StoreAction::Store))) Fail(data, "read-only depth/stencil aspects require Load and Store");
         validate(depth.Texture, depth.View, depth.Range, usage);
     }
+    for (const auto& binding : raster.LocalInputs) {
+        const auto& desc = data.Textures[binding.Source.Index].Desc;
+        const auto mip = binding.Range.BaseMipLevel;
+        if (!shape || (*shape)[0] != std::max(1u, desc.Width >> mip) ||
+            (*shape)[1] != std::max(1u, desc.Height >> mip) || (*shape)[2] != 1 || (*shape)[3] != desc.SampleCount)
+            Fail(data, "pixel-local input must match raster attachment dimensions and samples");
+        if (binding.CopyPass && std::none_of(raster.Colors.begin(), raster.Colors.end(), [&](const auto& target) {
+                return target.Texture == binding.Source && target.Range == binding.Range &&
+                       (target.Load == gpu::LoadAction::Clear || target.Load == gpu::LoadAction::Load);
+            })) Fail(data, "snapshot requires a matching color attachment with Load or Clear");
+    }
     if (shape) {
         User(data, pass).Width = (*shape)[0];
         User(data, pass).Height = (*shape)[1];
@@ -491,12 +704,24 @@ void ValidateAttachments(RDGData& data, RDGPass& pass) {
 
 bool ValidAccess(const RDGData& data, const RDGPass& pass, const RDGAccess& access) noexcept {
     if (access.Texture) {
+        const auto& desc = data.Textures[access.Index].Desc;
+        if (access.RenderAttachment) return pass.Kind == RDGPassKind::VulkanRenderPass;
+        if (pass.Kind == RDGPassKind::Copy && User(data, pass).Snapshot && access.Read &&
+            !data.Textures[access.Index].Imported && access.State == uint32_t(gpu::TextureState::CopySource)) return true;
+        if (gpu::TextureStates{access.State} == (gpu::TextureState::ShaderRead | gpu::TextureState::DepthRead)) {
+            if (pass.Kind != RDGPassKind::Raster || access.Write || !desc.Usage.HasFlag(gpu::TextureUse::DepthStencilRead | gpu::TextureUse::Resource)) return false;
+            const auto& depth = User(data, pass).Depth;
+            const auto cell = TextureSubresourceAt(desc, access.Cell);
+            return depth && depth->Texture.Index == access.Index && depth->Range.BaseMipLevel == cell.BaseMipLevel &&
+                   cell.BaseArrayLayer >= depth->Range.BaseArrayLayer && cell.BaseArrayLayer - depth->Range.BaseArrayLayer < depth->Range.ArrayLayerCount &&
+                   gpu::TextureStateForAspect(depth->State, static_cast<gpu::TextureAspect>(cell.Aspects.value())) == gpu::TextureState::DepthRead;
+        }
         const auto state = static_cast<gpu::TextureState>(access.State);
-        if (!ValidTextureState(data.Textures[access.Index].Desc, state)) return false;
-        if (pass.Kind == RDGPassKind::Compute && state != gpu::TextureState::ShaderRead && state != gpu::TextureState::UnorderedAccess) return false;
+        if (!ValidTextureState(desc, state)) return false;
+        if ((pass.Kind == RDGPassKind::Compute || pass.Kind == RDGPassKind::VulkanRenderPass) && state != gpu::TextureState::ShaderRead && state != gpu::TextureState::UnorderedAccess) return false;
         if (pass.Kind == RDGPassKind::Raster && state != gpu::TextureState::ShaderRead && state != gpu::TextureState::UnorderedAccess) {
             const bool color = state == gpu::TextureState::RenderTarget && std::any_of(User(data, pass).Colors.begin(), User(data, pass).Colors.end(), [&](const auto& attachment) { return attachment.Texture.Index == access.Index; });
-            const bool depth = User(data, pass).Depth && User(data, pass).Depth->Texture.Index == access.Index && User(data, pass).Depth->State == state;
+            const bool depth = User(data, pass).Depth && User(data, pass).Depth->Texture.Index == access.Index && gpu::TextureStateForAspect(User(data, pass).Depth->State, static_cast<gpu::TextureAspect>(TextureSubresourceAt(desc, access.Cell).Aspects.value())) == state;
             if (!color && !depth) return false;
         }
         if (access.Write) {
@@ -509,10 +734,10 @@ bool ValidAccess(const RDGData& data, const RDGPass& pass, const RDGAccess& acce
     }
     const auto state = gpu::BufferStates{access.State};
     if (!ValidBufferState(data.Buffers[access.Index].Desc, state)) return false;
-    if (pass.Kind == RDGPassKind::Raster || pass.Kind == RDGPassKind::Compute) {
+    if (pass.Kind == RDGPassKind::Raster || pass.Kind == RDGPassKind::VulkanRenderPass || pass.Kind == RDGPassKind::Compute) {
         if (state == gpu::BufferState::UnorderedAccess) return true;
         auto allowed = gpu::BufferState::CBuffer | gpu::BufferState::ShaderRead | gpu::BufferState::Indirect;
-        if (pass.Kind == RDGPassKind::Raster) allowed |= gpu::BufferState::Vertex | gpu::BufferState::Index;
+        if (pass.Kind != RDGPassKind::Compute) allowed |= gpu::BufferState::Vertex | gpu::BufferState::Index;
         return !access.Write && state && !(state & ~allowed);
     }
     if (access.Write) return state == gpu::BufferState::CopyDestination ||
@@ -535,25 +760,9 @@ RDGBufferSlice ResolveBuffer(const RDGExecution& execution, RDGBufferHandle hand
     return execution.Slices[handle.Index];
 }
 
-Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextureHandle handle, const RDGTextureViewDescriptor& request, bool create) noexcept {
+Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextureHandle handle, const RDGTextureViewDescriptor& request, bool create, bool attachmentTable = false) noexcept {
     const auto usage = request.Usage;
     if (handle.Index >= execution.Data.Textures.size() || !execution.States.GetTexture(handle.Index).Resource) return nullptr;
-    if (execution.Pass) {
-        Nullable<const RDGAccess*> found{nullptr};
-        if (IsUpload(*execution.Pass)) {
-            const auto& access = Upload(execution.Data, *execution.Pass).Access;
-            if (access.Texture && access.Index == handle.Index) found = &access;
-        } else {
-            found = User(execution.Data, *execution.Pass).AccessTable.Find(true, handle.Index);
-        }
-        if (!found) return nullptr;
-        const auto state = static_cast<gpu::TextureState>(found->State);
-        const bool compatible = (usage == gpu::TextureViewUsage::Resource && state == gpu::TextureState::ShaderRead) ||
-                                (usage == gpu::TextureViewUsage::UnorderedAccess && state == gpu::TextureState::UnorderedAccess) ||
-                                (usage == gpu::TextureViewUsage::RenderTarget && state == gpu::TextureState::RenderTarget) ||
-                                (usage != gpu::TextureViewUsage::UNKNOWN && usage == DepthUsage(state));
-        if (!compatible) return nullptr;
-    }
     auto& texture = ResolveTexture(execution, handle);
     const auto desc = texture.GetDesc();
     auto dim = request.Dim == gpu::TextureDimension::UNKNOWN ? desc.Dim : request.Dim;
@@ -564,30 +773,38 @@ Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextu
     if (range.ArrayLayerCount == gpu::SubresourceRange::All && (dim == gpu::TextureDimension::Dim1D || dim == gpu::TextureDimension::Dim2D || dim == gpu::TextureDimension::Dim3D)) range.ArrayLayerCount = 1;
     const auto normalized = gpu::NormalizeSubresourceRange(desc, range);
     if (!normalized) return nullptr;
+    if (!attachmentTable && execution.Pass && !IsUpload(*execution.Pass)) {
+        const auto& user = User(execution.Data, *execution.Pass);
+        bool compatible = true;
+        ForTextureCells(desc, *normalized, [&](uint32_t cell, gpu::TextureAspect aspect) {
+#ifdef RADRAY_ENABLE_VULKAN
+            const auto access = execution.Stage ? execution.Stage.Get()->Accesses.Find(true, handle.Index, cell) : user.AccessTable.Find(true, handle.Index, cell);
+#else
+            const auto access = user.AccessTable.Find(true, handle.Index, cell);
+#endif
+            if (!access) {
+                compatible = false;
+                return;
+            }
+            if (access->RenderAttachment) {
+                compatible = false;
+                return;
+            }
+            const gpu::TextureStates states{access->State};
+            if (usage == gpu::TextureViewUsage::Resource)
+                compatible &= states.HasFlag(gpu::TextureState::ShaderRead);
+            else if (usage == gpu::TextureViewUsage::UnorderedAccess)
+                compatible &= states == gpu::TextureState::UnorderedAccess;
+            else if (usage == gpu::TextureViewUsage::RenderTarget)
+                compatible &= states == gpu::TextureState::RenderTarget;
+            else
+                compatible &= user.Depth && user.Depth->Texture == handle && DepthUsage(user.Depth->State) == usage &&
+                              states.HasFlag(static_cast<gpu::TextureState>(gpu::TextureStateForAspect(user.Depth->State, aspect).value()));
+        });
+        if (!compatible) return nullptr;
+    }
     const gpu::TextureViewDescriptor descriptor{&texture, dim, request.Format == gpu::TextureFormat::UNKNOWN ? desc.Format : request.Format, *normalized, usage};
-    for (const auto& entry : execution.Views) {
-        if (entry.Texture == handle && SameDescriptor(entry.Descriptor, descriptor)) return entry.View;
-    }
-    const auto& resource = execution.Data.Textures[handle.Index];
-    const auto imported = resource.Sync ? execution.Data.ImportSync[*resource.Sync].BackBufferImport : std::nullopt;
-    const auto* back = imported ? &execution.Data.BackBufferImports[*imported] : nullptr;
-    Nullable<gpu::TextureView*> view;
-    if (back && back->ResolveCachedView) {
-        view = back->ResolveCachedView.Get()(back->ViewCacheContext, descriptor);
-    } else if (!create) {
-        return nullptr;
-    } else if (resource.Persistent) {
-        view = resource.Persistent->GetOrCreateView(execution.Slot.GetDevice(), {dim, descriptor.Format, *normalized, usage});
-    } else if (resource.Imported) {
-        auto owner = execution.Slot.GetDevice().CreateTextureView(descriptor);
-        if (!owner) return nullptr;
-        view = owner.Get();
-        execution.ViewOwners.push_back(owner.Release());
-    } else {
-        view = execution.Pool.AcquireTextureView(descriptor);
-    }
-    if (view) execution.Views.push_back({handle, descriptor, view.Get()});
-    return view;
+    return execution.ResolveView(handle, {descriptor}, create);
 }
 
 Nullable<gpu::TextureView*> ResolveTextureView(RDGExecution& execution, RDGTextureHandle handle, gpu::TextureViewUsage usage) noexcept {
@@ -606,7 +823,7 @@ struct GroupAccess {
 };
 
 size_t AccessIndex(const RDGData& data, const RDGAccess& access) noexcept {
-    return access.Texture ? access.Index : data.Textures.size() + access.Index;
+    return access.Texture ? data.Textures[access.Index].CellOffset + access.Cell : data.TextureCells + access.Index;
 }
 
 bool CanMerge(const RDGData& data, const RDGPass& candidate, std::span<const GroupAccess> accesses) noexcept {
@@ -640,7 +857,7 @@ bool CanMerge(const RDGData& data, const RDGPass& candidate, std::span<const Gro
         const auto& entry = accesses[AccessIndex(data, access)];
         if (entry.Group != data.Groups.size() - 1) continue;
         const auto& old = entry.Access;
-        if (old.State != access.State) return false;
+        if (old.State != access.State || old.Stages != access.Stages) return false;
         if (candidate.Kind == RDGPassKind::Raster && access.Texture) {
             if (User(data, candidate).Depth && User(data, candidate).Depth->Texture.Index == access.Index && access.State == static_cast<uint32_t>(User(data, candidate).Depth->State)) continue;
             if (access.State == static_cast<uint32_t>(gpu::TextureState::RenderTarget) &&
@@ -683,13 +900,17 @@ bool SchedulePasses(RDGData& data) {
         add(pass.OrderDependencies);
         if (!inDegree[index]) enqueue(index);
     }
-    std::pmr::vector<GroupAccess> accesses(data.Textures.size() + data.Buffers.size(), &data.ScratchResource);
+    std::pmr::vector<GroupAccess> accesses(data.TextureCells + data.Buffers.size(), &data.ScratchResource);
     data.ScheduledPasses.reserve(aliveCount);
+    std::optional<uint32_t> nextLocal;
     while (!readyHost.empty() || !readyUpload.empty() || !readyOther.empty()) {
         uint32_t index;
         if (!readyHost.empty()) {
             index = *readyHost.begin();
             readyHost.erase(readyHost.begin());
+        } else if (nextLocal) {
+            index = *nextLocal;
+            (data.Passes[index].Kind == RDGPassKind::Copy ? readyUpload : readyOther).erase(index);
         } else {
             auto merge = readyOther.end();
             if (!data.Groups.empty() && data.Groups.back().Kind != RDGPassKind::Upload && data.Groups.back().Kind != RDGPassKind::Copy) {
@@ -722,8 +943,22 @@ bool SchedulePasses(RDGData& data) {
                     entry.Access.Write |= access.Write;
             }
         }
+        nextLocal.reset();
         for (const auto next : dependents[index]) {
-            if (--inDegree[next] == 0) enqueue(next);
+            if (--inDegree[next] != 0) continue;
+            enqueue(next);
+            const auto& candidate = data.Passes[next];
+            if (nextLocal || IsUpload(candidate)) continue;
+            const auto& user = User(data, candidate);
+            if (user.LocalInputs.empty() && !user.Snapshot) continue;
+            for (const auto& output : Accesses(data, pass)) {
+                if (!output.Texture || !output.Write) continue;
+                const auto input = user.AccessTable.Find(true, output.Index, output.Cell);
+                if (input && input->Read && (input->Local || user.Snapshot)) {
+                    nextLocal = next;
+                    break;
+                }
+            }
         }
     }
     if (data.ScheduledPasses.size() != aliveCount) Fail(data, "cannot schedule all live passes");
@@ -810,8 +1045,9 @@ namespace detail {
 
 namespace {
 
-uint32_t HashRDGAccessKey(bool texture, uint32_t index) noexcept {
+uint32_t HashRDGAccessKey(bool texture, uint32_t index, uint32_t cell) noexcept {
     uint64_t key = (uint64_t{index} << 1) | uint64_t{texture ? 1u : 0u};
+    key ^= uint64_t{cell} * 0x9e3779b97f4a7c15ULL;
     key ^= key >> 30;
     key *= 0xbf58476d1ce4e5b9ULL;
     key ^= key >> 27;
@@ -825,38 +1061,38 @@ uint32_t HashRDGAccessKey(bool texture, uint32_t index) noexcept {
 RDGAccessTable::RDGAccessTable(std::pmr::memory_resource* memory) noexcept
     : Accesses(memory), AccessBuckets(memory) {}
 
-Nullable<RDGAccess*> RDGAccessTable::Find(bool texture, uint32_t index) noexcept {
+Nullable<RDGAccess*> RDGAccessTable::Find(bool texture, uint32_t index, uint32_t cell) noexcept {
     if (AccessBuckets.empty()) {
         for (auto& entry : Accesses) {
-            if (entry.Texture == texture && entry.Index == index) return &entry;
+            if (entry.Texture == texture && entry.Index == index && entry.Cell == cell) return &entry;
         }
         return nullptr;
     }
     const size_t mask = AccessBuckets.size() - 1;
-    size_t bucket = HashRDGAccessKey(texture, index) & mask;
+    size_t bucket = HashRDGAccessKey(texture, index, cell) & mask;
     while (true) {
         const uint32_t slot = AccessBuckets[bucket];
         if (slot == kRDGInvalidAccessSlot) return nullptr;
         auto& entry = Accesses[slot];
-        if (entry.Texture == texture && entry.Index == index) return &entry;
+        if (entry.Texture == texture && entry.Index == index && entry.Cell == cell) return &entry;
         bucket = (bucket + 1) & mask;
     }
 }
 
-Nullable<const RDGAccess*> RDGAccessTable::Find(bool texture, uint32_t index) const noexcept {
+Nullable<const RDGAccess*> RDGAccessTable::Find(bool texture, uint32_t index, uint32_t cell) const noexcept {
     if (AccessBuckets.empty()) {
         for (const auto& entry : Accesses) {
-            if (entry.Texture == texture && entry.Index == index) return &entry;
+            if (entry.Texture == texture && entry.Index == index && entry.Cell == cell) return &entry;
         }
         return nullptr;
     }
     const size_t mask = AccessBuckets.size() - 1;
-    size_t bucket = HashRDGAccessKey(texture, index) & mask;
+    size_t bucket = HashRDGAccessKey(texture, index, cell) & mask;
     while (true) {
         const uint32_t slot = AccessBuckets[bucket];
         if (slot == kRDGInvalidAccessSlot) return nullptr;
         const auto& entry = Accesses[slot];
-        if (entry.Texture == texture && entry.Index == index) return &entry;
+        if (entry.Texture == texture && entry.Index == index && entry.Cell == cell) return &entry;
         bucket = (bucket + 1) & mask;
     }
 }
@@ -864,19 +1100,19 @@ Nullable<const RDGAccess*> RDGAccessTable::Find(bool texture, uint32_t index) co
 std::pair<RDGAccess*, bool> RDGAccessTable::FindOrEmplace(const RDGAccess& access) {
     if (AccessBuckets.empty()) {
         for (auto& entry : Accesses) {
-            if (entry.Texture == access.Texture && entry.Index == access.Index) return {&entry, false};
+            if (entry.Texture == access.Texture && entry.Index == access.Index && entry.Cell == access.Cell) return {&entry, false};
         }
         Accesses.push_back(access);
         if (Accesses.size() > kRDGLinearAccessThreshold) Rehash(64);
         return {&Accesses.back(), true};
     }
     const size_t mask = AccessBuckets.size() - 1;
-    size_t bucket = HashRDGAccessKey(access.Texture, access.Index) & mask;
+    size_t bucket = HashRDGAccessKey(access.Texture, access.Index, access.Cell) & mask;
     while (true) {
         const uint32_t slot = AccessBuckets[bucket];
         if (slot == kRDGInvalidAccessSlot) break;
         auto& entry = Accesses[slot];
-        if (entry.Texture == access.Texture && entry.Index == access.Index) return {&entry, false};
+        if (entry.Texture == access.Texture && entry.Index == access.Index && entry.Cell == access.Cell) return {&entry, false};
         bucket = (bucket + 1) & mask;
     }
     const uint32_t newSlot = static_cast<uint32_t>(Accesses.size());
@@ -895,7 +1131,7 @@ void RDGAccessTable::Rehash(size_t bucketCount) {
     const size_t mask = bucketCount - 1;
     for (uint32_t slot = 0; slot < static_cast<uint32_t>(Accesses.size()); ++slot) {
         const auto& entry = Accesses[slot];
-        size_t bucket = HashRDGAccessKey(entry.Texture, entry.Index) & mask;
+        size_t bucket = HashRDGAccessKey(entry.Texture, entry.Index, entry.Cell) & mask;
         while (AccessBuckets[bucket] != kRDGInvalidAccessSlot) {
             bucket = (bucket + 1) & mask;
         }
@@ -940,17 +1176,53 @@ RDGDeviceConstraints QueryRDGDeviceConstraints(const gpu::Device& device) noexce
 }
 
 void RDGStateTracker::Initialize() {
+    _states.resize(_data.TextureCells);
+    _flags.resize(_data.TextureCells);
     _textures.resize(_data.Textures.size());
     _buffers.resize(_data.Buffers.size());
 }
 
-void RDGStateTracker::BindTexture(uint32_t index, gpu::Texture* texture, gpu::TextureState initialState) noexcept {
+std::span<const TextureSubresourceState> RDGStateTracker::TextureCells(uint32_t index) const noexcept {
     const auto& resource = _data.Textures[index];
+    return std::span{_states}.subspan(resource.CellOffset, TextureSubresourceCount(resource.Desc));
+}
+
+void RDGStateTracker::BindTexture(uint32_t index, gpu::Texture* texture, gpu::TextureState initialState,
+                                  std::span<const TextureSubresourceState> states) noexcept {
+    auto& resource = _data.Textures[index];
+#ifdef RADRAY_ENABLE_VULKAN
+    if (resource.NativeBoundary) {
+        std::pmr::polymorphic_allocator<RDGVulkanTextureState> alloc{&_data.MemoryResource};
+        const auto count = TextureSubresourceCount(resource.Desc);
+        auto* statesNative = alloc.allocate(count);
+        std::uninitialized_value_construct_n(statesNative, count);
+        resource.NativeCurrent = {statesNative, count};
+    }
+#endif
     auto& current = _textures[index];
     current = {texture, initialState, IsWriteState(initialState), resource.Ownership.Acquire, resource.Ownership.Release};
     if (resource.Sync) {
         const auto& sync = _data.ImportSync[*resource.Sync];
         current.PendingQueueWait = sync.Wait.has_value() || sync.Acquire;
+    }
+    const auto count = TextureSubresourceCount(resource.Desc);
+    for (size_t cell = 0; cell < count; ++cell) {
+        const auto i = resource.CellOffset + cell;
+        _states[i] = states.empty() ? TextureSubresourceState{initialState, {}, initialState != gpu::TextureState::Undefined} : states[states.size() == 1 ? 0 : cell];
+        if (_data.SeparatePlanes && gpu::IsDepthStencilFormat(resource.Desc.Format)) {
+            const auto plane = TextureSubresourceAt(resource.Desc, cell).Aspects;
+            _states[i].State = gpu::TextureStateForAspect(_states[i].State, static_cast<gpu::TextureAspect>(plane.value()));
+        }
+        if (!resource.Imported) _states[i].Defined = false;
+        _flags[i] = {IsWriteState(_states[i].State), current.PendingExternalAcquire, current.PendingQueueWait};
+#ifdef RADRAY_ENABLE_VULKAN
+        if (!resource.NativeInitial.empty()) {
+            auto& native = resource.NativeCurrent[cell];
+            native = resource.NativeInitial[cell];
+            _states[i].Defined = resource.Imported && native.Defined;
+            _flags[i].Native = true;
+        }
+#endif
     }
 }
 
@@ -961,20 +1233,154 @@ void RDGStateTracker::BindBuffer(uint32_t index, gpu::Buffer* buffer, gpu::Buffe
     current.PendingQueueWait = resource.Sync && _data.ImportSync[*resource.Sync].Wait;
 }
 
-void RDGStateTracker::TransitionTexture(uint32_t index, gpu::TextureState next, bool write, std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept {
-    auto& current = _textures[index];
-    const auto before = current.CurrentState;
-    const bool afterWait = std::exchange(current.PendingQueueWait, false);
-    if (current.PendingExternalAcquire) {
-        barriers.emplace_back(gpu::BarrierTextureDescriptor{.Target = current.Resource.Get(), .Before = before, .After = next, .ExternalTransfer = gpu::ExternalOwnershipTransfer::Acquire});
-        current.PendingExternalAcquire = false;
-    } else if (before == gpu::TextureState::UnorderedAccess && next == before && (current.PendingWrite || write)) {
-        barriers.emplace_back(gpu::BarrierUavDescriptor{current.Resource.Get()});
-    } else if (before != next || current.PendingWrite || (afterWait && next == gpu::TextureState::ShaderRead)) {
-        barriers.emplace_back(gpu::BarrierTextureDescriptor{.Target = current.Resource.Get(), .Before = before, .After = next, .AfterQueueWait = afterWait});
+namespace {
+
+bool MergeTextureBarrier(gpu::ResourceBarrierDescriptor& barrier, const gpu::BarrierTextureDescriptor& next) noexcept {
+    auto* previous = std::get_if<gpu::BarrierTextureDescriptor>(&barrier);
+    if (!previous || previous->Target != next.Target || previous->Before != next.Before || previous->After != next.After ||
+        previous->BeforeStages != next.BeforeStages || previous->AfterStages != next.AfterStages ||
+        previous->ExternalTransfer != next.ExternalTransfer || previous->AfterQueueWait != next.AfterQueueWait ||
+        previous->Range.Aspects != next.Range.Aspects) return false;
+
+    auto& a = previous->Range;
+    const auto& b = next.Range;
+    if (a.BaseArrayLayer == b.BaseArrayLayer && a.ArrayLayerCount == b.ArrayLayerCount && a.BaseMipLevel + a.MipLevelCount == b.BaseMipLevel) {
+        a.MipLevelCount += b.MipLevelCount;
+        return true;
     }
-    current.CurrentState = next;
-    current.PendingWrite = write;
+    if (a.BaseMipLevel == b.BaseMipLevel && a.MipLevelCount == b.MipLevelCount && a.BaseArrayLayer + a.ArrayLayerCount == b.BaseArrayLayer) {
+        a.ArrayLayerCount += b.ArrayLayerCount;
+        return true;
+    }
+    return false;
+}
+
+void AppendTextureBarrier(std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers, const gpu::BarrierTextureDescriptor& next) {
+    if (barriers.empty() || !MergeTextureBarrier(barriers.back(), next)) {
+        barriers.emplace_back(next);
+        return;
+    }
+    // Completing a mip run can make its entire layer range adjacent to the preceding rectangle.
+    while (barriers.size() >= 2 && MergeTextureBarrier(barriers[barriers.size() - 2], std::get<gpu::BarrierTextureDescriptor>(barriers.back()))) {
+        barriers.pop_back();
+    }
+}
+
+}  // namespace
+
+#ifdef RADRAY_ENABLE_VULKAN
+namespace {
+RDGVulkanTextureState VulkanState(const RDGData& data, const gpu::TextureDescriptor& desc, gpu::TextureAspect aspect,
+                                  const TextureSubresourceState& state, bool source) noexcept {
+    using namespace gpu::vulkan;
+    const auto stages = ResolveShaderPipelineStagesVulkan(TextureStateToPipelineStageFlags(state.State, source), state.Stages, data.QueueFlags);
+    return {TextureStateToLayout(state.State, desc.Format, aspect, data.SeparatePlanes),
+            stages ? stages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, TextureStateToAccessFlags(state.State), state.Defined};
+}
+
+gpu::TextureState SharedLayout(const RDGData& data, const gpu::TextureDescriptor& desc, gpu::TextureAspect aspect, VkImageLayout layout) noexcept {
+    using enum gpu::TextureState;
+    for (auto state : {RenderTarget, DepthRead, DepthWrite, ShaderRead, CopySource, CopyDestination, DepthReadStencilWrite,
+                       DepthWriteStencilRead, Present, Common}) {
+        if (ValidTextureState(desc, state) && gpu::vulkan::TextureStateToLayout(state, desc.Format, aspect, data.SeparatePlanes) == layout)
+            return state;
+    }
+    return UNKNOWN;
+}
+
+const RDGVulkanBoundary& BoundaryFor(const RDGData& data, const RDGPass& pass, const RDGAccess& access) noexcept {
+    const auto& user = User(data, pass);
+    return user.Vulkan.Get()->Boundaries[&access - user.AccessTable.Accesses.data()];
+}
+
+bool IsDefinedAfter(const RDGData& data, const RDGPass& pass, const RDGAccess& access, bool before) noexcept {
+    if (!access.RenderAttachment) return !access.Discard;
+    const auto effect = BoundaryFor(data, pass, access).Effect;
+    return effect == ContentEffect::Preserve ? before : effect == ContentEffect::Define;
+}
+}  // namespace
+
+std::span<const gpu::vulkan::TextureBarrierVulkan> RDGStateTracker::GetNativeFinalBarriers() const noexcept {
+    return std::span{_nativeBarriers}.subspan(_firstFinal);
+}
+
+std::span<const gpu::vulkan::TextureBarrierVulkan> RDGStateTracker::NativeGroupBarriers(const RDGExecutionGroup& group) const noexcept {
+    return std::span{_nativeBarriers}.subspan(group.NativeBegin, group.NativeCount);
+}
+
+RDGVulkanTextureState RDGStateTracker::NativeState(uint32_t index, uint32_t cell) const noexcept {
+    const auto& r = _data.Textures[index];
+    const auto& state = _states[r.CellOffset + cell];
+    if (_flags[r.CellOffset + cell].Native) {
+        auto value = r.NativeCurrent[cell];
+        value.Defined = state.Defined;
+        return value;
+    }
+    const auto aspect = static_cast<gpu::TextureAspect>(TextureSubresourceAt(r.Desc, cell).Aspects.value());
+    return VulkanState(_data, r.Desc, aspect, state, true);
+}
+
+void RDGStateTracker::NativeTransition(uint32_t index, uint32_t cell, RDGVulkanTextureState next, gpu::ExternalOwnershipTransfer ownership) {
+    const auto& r = _data.Textures[index];
+    const auto before = NativeState(index, cell);
+    auto range = TextureSubresourceAt(r.Desc, cell);
+    if (UsesCoupledDepthStencilLayouts(_data, r.Desc)) range.Aspects = gpu::TextureAspect::Depth | gpu::TextureAspect::Stencil;
+    auto& flags = _flags[r.CellOffset + cell];
+    auto* texture = _textures[index].Resource.Get();
+    if (flags.Acquire) {
+        _nativeBarriers.push_back({texture, range, before.Layout, before.Layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, gpu::ExternalOwnershipTransfer::Acquire});
+    }
+    // UNDEFINED is an instruction to the render pass, never the destination of an image barrier.
+    if (next.Layout == VK_IMAGE_LAYOUT_UNDEFINED) next.Layout = before.Layout;
+    if (next.Layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        const VkPipelineStageFlags src = before.Stages ? before.Stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        _nativeBarriers.push_back({texture, range, before.Layout, next.Layout, flags.Wait ? src | next.Stages : src,
+                                   next.Stages, before.Access, next.Access, ownership});
+    }
+    flags.Acquire = flags.Wait = false;
+}
+#else
+namespace {
+bool IsDefinedAfter(const RDGData&, const RDGPass&, const RDGAccess& access, bool) noexcept { return !access.Discard; }
+}  // namespace
+#endif
+
+void RDGStateTracker::TransitionTexture(uint32_t index, uint32_t cell, gpu::TextureStates next, gpu::ShaderStages stages, bool write,
+                                        std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept {
+    const auto& logical = _data.Textures[index];
+    auto range = TextureSubresourceAt(logical.Desc, cell);
+    const bool coupled = UsesCoupledDepthStencilLayouts(_data, logical.Desc);
+    if (coupled) {
+        range.Aspects = gpu::TextureAspect::Depth | gpu::TextureAspect::Stencil;
+        cell = static_cast<uint32_t>(TextureSubresourceIndex(logical.Desc, range.BaseMipLevel, range.BaseArrayLayer, gpu::TextureAspect::Depth));
+    }
+    const auto offset = logical.CellOffset + cell;
+    auto& current = _states[offset];
+    auto& flags = _flags[offset];
+    auto* texture = _textures[index].Resource.Get();
+#ifdef RADRAY_ENABLE_VULKAN
+    if (flags.Native) {
+        NativeTransition(index, cell, VulkanState(_data, logical.Desc, static_cast<gpu::TextureAspect>(range.Aspects.value()), {next, stages}, false));
+    } else
+#endif
+        if (!flags.Acquire && current.State == gpu::TextureState::UnorderedAccess && next == current.State && (flags.Write || write)) {
+        barriers.emplace_back(gpu::BarrierUavDescriptor{texture});
+    } else if (current.State != next || current.Stages != stages || flags.Write || flags.Acquire || (flags.Wait && next.HasFlag(gpu::TextureState::ShaderRead))) {
+        AppendTextureBarrier(barriers, {.Target = texture, .Before = current.State, .After = next, .Range = range,
+                                        .BeforeStages = current.Stages, .AfterStages = stages,
+                                        .ExternalTransfer = flags.Acquire ? gpu::ExternalOwnershipTransfer::Acquire : gpu::ExternalOwnershipTransfer::None,
+                                        .AfterQueueWait = flags.Wait});
+    }
+    current.State = next;
+    current.Stages = stages;
+    flags = {write, false, false};
+    if (coupled) {
+        const auto stencil = logical.CellOffset + TextureSubresourceIndex(logical.Desc, range.BaseMipLevel, range.BaseArrayLayer, gpu::TextureAspect::Stencil);
+        _states[stencil].State = next;
+        _states[stencil].Stages = stages;
+        _flags[stencil] = flags;
+    }
 }
 
 void RDGStateTracker::TransitionBuffer(uint32_t index, gpu::BufferStates next, bool write, std::pmr::vector<gpu::ResourceBarrierDescriptor>& barriers) noexcept {
@@ -1004,8 +1410,15 @@ namespace {
 
 gpu::PipelineStages FirstAccessStages(const RDGAccess& access, RDGPassKind kind) noexcept {
     using enum gpu::PipelineStage;
+    if (access.RenderAttachment) return AllCommands;
     const auto shaders = kind == RDGPassKind::Compute ? gpu::PipelineStages{ComputeShader} : VertexShader | PixelShader;
     if (access.Texture) {
+        const gpu::TextureStates state{access.State};
+        if (state.HasFlag(gpu::TextureState::ShaderRead)) {
+            auto stages = access.Stages == gpu::ShaderStage::Pixel ? gpu::PipelineStages{PixelShader} : shaders;
+            if (state.HasFlag(gpu::TextureState::DepthRead)) stages |= DepthStencil;
+            return stages;
+        }
         switch (static_cast<gpu::TextureState>(access.State)) {
             case gpu::TextureState::RenderTarget: return ColorAttachment;
             case gpu::TextureState::DepthRead:
@@ -1017,7 +1430,6 @@ gpu::PipelineStages FirstAccessStages(const RDGAccess& access, RDGPassKind kind)
             case gpu::TextureState::ResolveSource:
             case gpu::TextureState::ResolveDestination: return Copy;
             case gpu::TextureState::AttachmentResolveDestination: return ColorAttachment | DepthStencil;
-            case gpu::TextureState::ShaderRead:
             case gpu::TextureState::UnorderedAccess: return shaders;
             default: return AllCommands;
         }
@@ -1038,9 +1450,12 @@ void RDGStateTracker::PrepareBarriers(StagingBufferPool& staging, DynamicBufferA
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.PlanBarriers");
     staging.AppendReadBarriers(_beginBarriers);
     dynamic.AppendReadBarriers(_beginBarriers);
-    std::pmr::vector<size_t> seen(_data.Textures.size() + _data.Buffers.size(), std::numeric_limits<size_t>::max(), &_data.ScratchResource);
+    std::pmr::vector<size_t> seen(_data.TextureCells + _data.Buffers.size(), std::numeric_limits<size_t>::max(), &_data.ScratchResource);
     for (size_t groupIndex = 0; groupIndex < _data.Groups.size(); ++groupIndex) {
         auto& group = _data.Groups[groupIndex];
+#ifdef RADRAY_ENABLE_VULKAN
+        const auto nativeBegin = _nativeBarriers.size();
+#endif
         // 上传区间只在当前批次内优化；区间覆盖保守地包含纹理行间空隙。
         using RangeMap = std::pmr::map<uint64_t, uint64_t>;
         std::pmr::map<std::pair<uint32_t, uint64_t>, RangeMap> writtenRanges{&_data.ScratchResource};
@@ -1050,18 +1465,22 @@ void RDGStateTracker::PrepareBarriers(StagingBufferPool& staging, DynamicBufferA
                 group.Uav |= access.Write && access.State == (access.Texture ? static_cast<uint32_t>(gpu::TextureState::UnorderedAccess) : static_cast<uint32_t>(gpu::BufferState::UnorderedAccess));
                 auto& stamp = seen[AccessIndex(_data, access)];
                 if (group.Kind == RDGPassKind::Upload && !preparedUploads[pass.PreparedUpload].ActualSize) continue;
+                if (access.Texture && access.Write) {
+                    auto& defined = _states[AccessIndex(_data, access)].Defined;
+                    defined = IsDefinedAfter(_data, pass, access, defined);
+                }
                 if (stamp == std::numeric_limits<size_t>::max()) {
                     const auto syncIndex = access.Texture ? _data.Textures[access.Index].Sync : _data.Buffers[access.Index].Sync;
                     if (syncIndex) {
                         auto& sync = _data.ImportSync[*syncIndex];
-                        sync.FirstStages = FirstAccessStages(access, pass.Kind);
+                        sync.FirstStages |= FirstAccessStages(access, pass.Kind);
                     }
                 }
                 if (group.Kind == RDGPassKind::Upload) {
                     // 仅有一个生产者的资源不需要区间索引。
                     if (uploadCounts[AccessIndex(_data, access)] == 1) {
                         if (access.Texture)
-                            TransitionTexture(access.Index, static_cast<gpu::TextureState>(access.State), true, group.Barriers);
+                            TransitionTexture(access.Index, access.Cell, gpu::TextureStates{access.State}, access.Stages, true, group.Barriers);
                         else
                             TransitionBuffer(access.Index, gpu::BufferStates{access.State}, true, group.Barriers);
                         stamp = groupIndex;
@@ -1114,7 +1533,7 @@ void RDGStateTracker::PrepareBarriers(StagingBufferPool& staging, DynamicBufferA
                     if (next != ranges.begin()) overlap |= std::prev(next)->second > begin;
                     if (stamp != groupIndex || overlap) {
                         if (access.Texture)
-                            TransitionTexture(access.Index, static_cast<gpu::TextureState>(access.State), true, barriers);
+                            TransitionTexture(access.Index, access.Cell, gpu::TextureStates{access.State}, access.Stages, true, barriers);
                         else
                             TransitionBuffer(access.Index, gpu::BufferStates{access.State}, true, barriers);
                     }
@@ -1123,32 +1542,109 @@ void RDGStateTracker::PrepareBarriers(StagingBufferPool& staging, DynamicBufferA
                     stamp = groupIndex;
                 } else if (stamp != groupIndex) {
                     stamp = groupIndex;
-                    if (access.Texture)
-                        TransitionTexture(access.Index, static_cast<gpu::TextureState>(access.State), access.Write, group.Barriers);
-                    else
+                    if (access.Texture) {
+                        gpu::TextureStates next{access.State};
+                        auto stages = access.Stages;
+                        bool write = access.Write;
+                        const auto& desc = _data.Textures[access.Index].Desc;
+                        const bool coupled = UsesCoupledDepthStencilLayouts(_data, desc);
+                        if (coupled && access.RenderAttachment && TextureSubresourceAt(desc, access.Cell).Aspects == gpu::TextureAspect::Stencil) continue;
+#ifdef RADRAY_ENABLE_VULKAN
+                        if (access.RenderAttachment) {
+                            const auto& boundary = BoundaryFor(_data, pass, access);
+                            NativeTransition(access.Index, access.Cell, boundary.TransitionOnly ? boundary.Exit : boundary.Entry);
+                            const auto& texture = _data.Textures[access.Index];
+                            const auto finish = [&](uint32_t cell) {
+                                const auto offset = texture.CellOffset + cell;
+                                const auto aspect = static_cast<gpu::TextureAspect>(TextureSubresourceAt(desc, cell).Aspects.value());
+                                texture.NativeCurrent[cell] = boundary.Exit;
+                                _states[offset].State = SharedLayout(_data, desc, aspect, boundary.Exit.Layout);
+                                _states[offset].Stages = {};
+                                _flags[offset] = {true, false, false, true};
+                            };
+                            finish(access.Cell);
+                            if (coupled) finish(access.Cell + static_cast<uint32_t>(TextureSubresourceCount(desc) / 2));
+                            continue;
+                        }
+#endif
+                        if (coupled && pass.Kind == RDGPassKind::Raster) {
+                            const auto& raster = User(_data, pass);
+                            const auto range = TextureSubresourceAt(desc, access.Cell);
+                            if (raster.Depth && raster.Depth->Texture.Index == access.Index &&
+                                range.BaseMipLevel == raster.Depth->Range.BaseMipLevel && range.BaseArrayLayer >= raster.Depth->Range.BaseArrayLayer &&
+                                range.BaseArrayLayer - raster.Depth->Range.BaseArrayLayer < raster.Depth->Range.ArrayLayerCount) {
+                                const auto depthCell = static_cast<uint32_t>(TextureSubresourceIndex(desc, range.BaseMipLevel, range.BaseArrayLayer, gpu::TextureAspect::Depth));
+                                const auto depth = raster.AccessTable.Find(true, access.Index, depthCell);
+                                next = raster.Depth->State;
+                                if (depth && gpu::TextureStates{depth->State}.HasFlag(gpu::TextureState::ShaderRead)) next |= gpu::TextureState::ShaderRead;
+                                stages = depth ? depth->Stages : gpu::ShaderStages{};
+                                write = raster.Depth->State != gpu::TextureState::DepthRead;
+                                if (access.Cell != depthCell) continue;
+                            }
+                        }
+                        TransitionTexture(access.Index, access.Cell, next, stages, write, group.Barriers);
+                    } else
                         TransitionBuffer(access.Index, gpu::BufferStates{access.State}, access.Write, group.Barriers);
                 } else if (access.Texture) {
-                    _textures[access.Index].PendingWrite |= access.Write;
+                    _flags[AccessIndex(_data, access)].Write |= access.Write;
                 } else {
                     _buffers[access.Index].PendingWrite |= access.Write;
                 }
             }
         }
+#ifdef RADRAY_ENABLE_VULKAN
+        group.NativeBegin = nativeBegin;
+        group.NativeCount = _nativeBarriers.size() - nativeBegin;
+#endif
     }
+#ifdef RADRAY_ENABLE_VULKAN
+    _firstFinal = _nativeBarriers.size();
+#endif
     for (uint32_t i = 0; i < _data.Textures.size(); ++i) {
         const auto& resource = _data.Textures[i];
         if (!resource.Alive) continue;
-        if (resource.FinalState || _textures[i].PendingExternalAcquire)
-            TransitionTexture(i, resource.FinalState.value_or(_textures[i].CurrentState), false, _finalBarriers);
+        const auto count = TextureSubresourceCount(resource.Desc);
+        const bool coupled = UsesCoupledDepthStencilLayouts(_data, resource.Desc);
+        for (uint32_t cell = 0; cell < (coupled ? count / 2 : count); ++cell) {
+            const auto& current = _states[resource.CellOffset + cell];
+            auto range = TextureSubresourceAt(resource.Desc, cell);
+#ifdef RADRAY_ENABLE_VULKAN
+            if (resource.NativePublished) {
+                const auto requested = range.Aspects == gpu::TextureAspect::Stencil && resource.StencilFinal ? resource.StencilFinal : resource.NativeFinal;
+                const auto before = NativeState(i, cell);
+                if (requested || _flags[resource.CellOffset + cell].Acquire) {
+                    RDGVulkanTextureState next{requested.value_or(before.Layout), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, before.Defined};
+                    NativeTransition(i, cell, next);
+                    resource.NativeCurrent[cell] = next;
+                    _flags[resource.CellOffset + cell].Native = true;
+                    if (coupled) {
+                        resource.NativeCurrent[cell + count / 2] = next;
+                        _flags[resource.CellOffset + cell + count / 2].Native = true;
+                    }
+                }
+                if (_textures[i].NeedsExternalRelease)
+                    NativeTransition(i, cell, {NativeState(i, cell).Layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0}, gpu::ExternalOwnershipTransfer::Release);
+                continue;
+            }
+#endif
+            if (resource.FinalState || _flags[resource.CellOffset + cell].Acquire) {
+                const auto requested = resource.FinalState ? gpu::TextureStates{*resource.FinalState} : current.State;
+                const auto after = coupled ? gpu::TextureStates{requested} : gpu::TextureStateForAspect(requested, static_cast<gpu::TextureAspect>(range.Aspects.value()));
+                TransitionTexture(i, cell, after, resource.FinalState ? gpu::ShaderStages{} : current.Stages, false, _finalBarriers);
+            }
+            if (_textures[i].NeedsExternalRelease) {
+                if (coupled) range.Aspects = gpu::TextureAspect::Depth | gpu::TextureAspect::Stencil;
+                AppendTextureBarrier(_releaseBarriers, {.Target = _textures[i].Resource.Get(), .Before = current.State, .After = current.State, .Range = range,
+                                                        .BeforeStages = current.Stages, .AfterStages = current.Stages, .ExternalTransfer = gpu::ExternalOwnershipTransfer::Release});
+            }
+        }
     }
     for (uint32_t i = 0; i < _data.Buffers.size(); ++i) {
         const auto& resource = _data.Buffers[i];
         if (!resource.Alive) continue;
         if (resource.FinalState || _buffers[i].PendingExternalAcquire)
             TransitionBuffer(i, resource.FinalState.value_or(_buffers[i].CurrentState), false, _finalBarriers);
-    }
-    for (const auto& resource : _textures) {
-        if (resource.NeedsExternalRelease) _releaseBarriers.emplace_back(gpu::BarrierTextureDescriptor{.Target = resource.Resource.Get(), .Before = resource.CurrentState, .After = resource.CurrentState, .ExternalTransfer = gpu::ExternalOwnershipTransfer::Release});
     }
     for (const auto& resource : _buffers) {
         if (resource.NeedsExternalRelease) _releaseBarriers.emplace_back(gpu::BarrierBufferDescriptor{.Target = resource.Resource.Get(), .Before = resource.CurrentState, .After = resource.CurrentState, .ExternalTransfer = gpu::ExternalOwnershipTransfer::Release});
@@ -1162,7 +1658,11 @@ public:
     struct TextureEntry {
         gpu::TextureDescriptor Desc;
         unique_ptr<gpu::Texture> Resource;
-        gpu::TextureState State{gpu::TextureState::Undefined};
+        TextureStateTable States;
+#ifdef RADRAY_ENABLE_VULKAN
+        VkImageUsageFlags ExtraUsage{};
+        vector<RDGVulkanTextureState> NativeStates{};
+#endif
         bool Used{true};
         uint64_t UnusedFrames{}, LastSubmittedFrameId{};
     };
@@ -1173,14 +1673,17 @@ public:
         bool Used{true};
         uint64_t UnusedFrames{}, LastSubmittedFrameId{};
     };
+    RDGTransientTextureAllocation AcquireTexture(const gpu::TextureDescriptor& desc, Nullable<detail::RDGTexture*> logical);
+    void CommitTextureState(gpu::Texture* texture, std::span<const TextureSubresourceState> states, Nullable<const detail::RDGTexture*> logical) noexcept;
+    Nullable<gpu::TextureView*> AcquireTextureView(const detail::RDGViewKey& key);
     struct ViewEntry {
-        gpu::TextureViewDescriptor Desc;
+        detail::RDGViewKey Key;
         unique_ptr<gpu::TextureView> View;
     };
     explicit Impl(gpu::Device& device) noexcept : Device(device) {}
     gpu::Device& Device;
     uint64_t FrameId{};
-    vector<TextureEntry> Textures;
+    deque<TextureEntry> Textures;
     vector<BufferEntry> Buffers;
     vector<ViewEntry> Views;
 #ifdef RADRAY_ENABLE_PROFILER
@@ -1217,7 +1720,7 @@ void RDGTransientResourcePool::BeginFrame(uint64_t frameId, uint64_t oldestInFli
             const auto viewCount = _impl->Views.size();
 #endif
             std::erase_if(_impl->Views, [target](const Impl::ViewEntry& view) {
-                return view.Desc.Target == target;
+                return view.Key.Desc.Target == target;
             });
             RADRAY_PROFILE_COUNTER_ADD(_impl->Evictions, viewCount - _impl->Views.size());
             _impl->Textures.erase(_impl->Textures.begin() + static_cast<ptrdiff_t>(i));
@@ -1256,26 +1759,48 @@ void RDGTransientResourcePool::Clear() noexcept {
 }
 
 RDGTransientTextureAllocation RDGTransientResourcePool::AcquireTexture(const gpu::TextureDescriptor& desc) {
+    return _impl->AcquireTexture(desc, nullptr);
+}
+
+RDGTransientTextureAllocation RDGTransientResourcePool::Impl::AcquireTexture(const gpu::TextureDescriptor& desc, [[maybe_unused]] Nullable<detail::RDGTexture*> logical) {
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.AcquireTexture");
-    for (auto& entry : _impl->Textures) {
+    for (auto& entry : Textures) {
+#ifdef RADRAY_ENABLE_VULKAN
+        if (entry.ExtraUsage != (logical ? logical->ExtraUsage : 0u) || (!logical && !entry.NativeStates.empty())) continue;
+#endif
         if (!entry.Used && SameDescriptor(entry.Desc, desc)) {
-            RADRAY_PROFILE_COUNTER_INC(_impl->TextureHits);
-            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureHits", static_cast<int64_t>(_impl->TextureHits));
+            RADRAY_PROFILE_COUNTER_INC(TextureHits);
+            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureHits", static_cast<int64_t>(TextureHits));
+#ifdef RADRAY_ENABLE_VULKAN
+            if (logical && logical->NativeBoundary) entry.NativeStates.reserve(TextureSubresourceCount(desc));
+            if (logical && !entry.NativeStates.empty()) {
+                logical->NativeInitial = entry.NativeStates;
+                logical->NativeBoundary = true;
+            }
+#endif
             entry.Used = true;
             entry.UnusedFrames = 0;
-            return {entry.Resource.get(), entry.State};
+            return {entry.Resource.get(), entry.States.UniformState(), entry.States.Entries()};
         }
     }
-    RADRAY_PROFILE_COUNTER_INC(_impl->TextureMisses);
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureMisses", static_cast<int64_t>(_impl->TextureMisses));
+    RADRAY_PROFILE_COUNTER_INC(TextureMisses);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureMisses", static_cast<int64_t>(TextureMisses));
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.CreateTexture");
-        auto resource = _impl->Device.CreateTexture(desc);
+#ifdef RADRAY_ENABLE_VULKAN
+        auto resource = logical && logical->ExtraUsage ? gpu::vulkan::CreateTextureVulkan(Device, desc, logical->ExtraUsage) : Device.CreateTexture(desc);
+#else
+        auto resource = Device.CreateTexture(desc);
+#endif
         if (!resource) return {};
-        auto& entry = _impl->Textures.emplace_back(Impl::TextureEntry{desc, resource.Release()});
-        RADRAY_PROFILE_COUNTER_INC(_impl->TextureCreates);
-        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureCreates", static_cast<int64_t>(_impl->TextureCreates));
-        return {entry.Resource.get(), entry.State};
+        auto& entry = Textures.emplace_back(Impl::TextureEntry{desc, resource.Release(), TextureStateTable{desc}});
+#ifdef RADRAY_ENABLE_VULKAN
+        entry.ExtraUsage = logical ? logical->ExtraUsage : 0u;
+        if (logical && logical->NativeBoundary) entry.NativeStates.reserve(TextureSubresourceCount(desc));
+#endif
+        RADRAY_PROFILE_COUNTER_INC(TextureCreates);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.TextureCreates", static_cast<int64_t>(TextureCreates));
+        return {entry.Resource.get(), entry.States.UniformState(), entry.States.Entries()};
     }
 }
 
@@ -1328,11 +1853,37 @@ RDGTransientBufferAllocation RDGTransientResourcePool::AcquireBuffer(const gpu::
     }
 }
 
+void RDGTransientResourcePool::CommitTextureState(gpu::Texture* texture, std::span<const TextureSubresourceState> states) noexcept {
+    _impl->CommitTextureState(texture, states, nullptr);
+}
+
+void RDGTransientResourcePool::Impl::CommitTextureState(gpu::Texture* texture, std::span<const TextureSubresourceState> states,
+                                                        [[maybe_unused]] Nullable<const detail::RDGTexture*> logical) noexcept {
+    for (auto& entry : Textures) {
+        if (entry.Resource.get() != texture || !entry.Used) continue;
+        entry.LastSubmittedFrameId = FrameId;
+        entry.States.Publish(states, false);
+#ifdef RADRAY_ENABLE_VULKAN
+        if (logical && logical->NativeBoundary) {
+            entry.NativeStates.assign(logical->NativeCurrent.begin(), logical->NativeCurrent.end());
+            for (auto& state : entry.NativeStates) state.Defined = false;
+        } else {
+            entry.NativeStates.clear();
+        }
+#endif
+        return;
+    }
+    RADRAY_ABORT("RDG: committing texture not borrowed from this pool");
+}
+
 void RDGTransientResourcePool::CommitTextureState(gpu::Texture* texture, gpu::TextureState state) noexcept {
     for (auto& entry : _impl->Textures) {
         if (entry.Resource.get() == texture && entry.Used) {
             entry.LastSubmittedFrameId = _impl->FrameId;
-            entry.State = state;
+            entry.States.SetAll({state});
+#ifdef RADRAY_ENABLE_VULKAN
+            entry.NativeStates.clear();
+#endif
             return;
         }
     }
@@ -1351,24 +1902,56 @@ void RDGTransientResourcePool::CommitBufferState(gpu::Buffer* buffer, gpu::Buffe
 }
 
 Nullable<gpu::TextureView*> RDGTransientResourcePool::AcquireTextureView(const gpu::TextureViewDescriptor& desc) {
+    return _impl->AcquireTextureView({desc});
+}
+
+Nullable<gpu::TextureView*> RDGTransientResourcePool::Impl::AcquireTextureView(const detail::RDGViewKey& key) {
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.AcquireView");
-    for (auto& entry : _impl->Views) {
-        if (SameDescriptor(entry.Desc, desc)) {
-            RADRAY_PROFILE_COUNTER_INC(_impl->ViewHits);
-            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewHits", static_cast<int64_t>(_impl->ViewHits));
+    for (auto& entry : Views) {
+        if (entry.Key == key) {
+            RADRAY_PROFILE_COUNTER_INC(ViewHits);
+            RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewHits", static_cast<int64_t>(ViewHits));
             return entry.View.get();
         }
     }
-    RADRAY_PROFILE_COUNTER_INC(_impl->ViewMisses);
-    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewMisses", static_cast<int64_t>(_impl->ViewMisses));
+    RADRAY_PROFILE_COUNTER_INC(ViewMisses);
+    RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewMisses", static_cast<int64_t>(ViewMisses));
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Pool.CreateView");
-        auto view = _impl->Device.CreateTextureView(desc);
+        auto view = key.Create(Device);
         if (!view) return nullptr;
-        RADRAY_PROFILE_COUNTER_INC(_impl->ViewCreates);
-        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewCreates", static_cast<int64_t>(_impl->ViewCreates));
-        return _impl->Views.emplace_back(Impl::ViewEntry{desc, view.Release()}).View.get();
+        RADRAY_PROFILE_COUNTER_INC(ViewCreates);
+        RADRAY_PROFILE_PLOT("RadRay.RDG.Pool.ViewCreates", static_cast<int64_t>(ViewCreates));
+        return Views.emplace_back(ViewEntry{key, view.Release()}).View.get();
     }
+}
+
+Nullable<gpu::TextureView*> detail::RDGExecution::ResolveView(RDGTextureHandle handle, const RDGViewKey& key, bool create) {
+    for (const auto& entry : Views) {
+        if (entry.Texture == handle && entry.Key == key) return entry.View;
+    }
+    const auto& descriptor = key.Desc;
+    const auto& resource = Data.Textures[handle.Index];
+    const auto imported = resource.Sync ? Data.ImportSync[*resource.Sync].BackBufferImport : std::nullopt;
+    const auto* back = imported ? &Data.BackBufferImports[*imported] : nullptr;
+    Nullable<gpu::TextureView*> view;
+    if (back && back->ResolveCachedView && key.IsOrdinaryView()) {
+        view = back->ResolveCachedView.Get()(back->ViewCacheContext, descriptor);
+    } else if (!create) {
+        return nullptr;
+    } else if (resource.Persistent && key.IsOrdinaryView()) {
+        view = resource.Persistent->GetOrCreateView(Slot.GetDevice(), {descriptor.Dim, descriptor.Format, descriptor.Range, descriptor.Usage});
+    } else if (resource.Imported) {
+        // External caches only key on the generic descriptor.
+        auto owner = key.Create(Slot.GetDevice());
+        if (!owner) return nullptr;
+        view = owner.Get();
+        ViewOwners.push_back(owner.Release());
+    } else {
+        view = Pool._impl->AcquireTextureView(key);
+    }
+    if (view) Views.push_back({handle, key, view.Get()});
+    return view;
 }
 
 RDGBlackboard::RDGBlackboard(FrameSlot& slot) : _slot(slot), _entries(&slot.GetMemoryResource()) {}
@@ -1376,6 +1959,14 @@ RDGBlackboard::RDGBlackboard(FrameSlot& slot) : _slot(slot), _entries(&slot.GetM
 RDGBuilder::RDGBuilder(FrameSlot& slot, RDGCompileOptions options) noexcept
     : _slot(slot), _data(*slot.Emplace<detail::RDGData>(slot.GetMemoryResource(), slot.GetScratchMemoryResource())), _blackboard(*slot.Emplace<RDGBlackboard>(slot)) {
     _data.Constraints = detail::QueryRDGDeviceConstraints(slot.GetDevice());
+    _data.Generation = ++slot._rdgGeneration;
+    _data.SeparatePlanes = slot.GetDevice().GetCapabilities().Features.IndependentDepthStencilTransitions;
+#ifdef RADRAY_ENABLE_VULKAN
+    if (slot.GetDevice().GetBackend() == gpu::GpuBackend::Vulkan) {
+        auto* queue = dynamic_cast<gpu::vulkan::QueueVulkan*>(gpu::detail::UnwrapValidationObject(&slot.GetQueue()).Get());
+        if (queue) _data.QueueFlags = queue->QueueFlags;
+    }
+#endif
     _data.Options = options;
 }
 
@@ -1511,17 +2102,33 @@ RDGTextureHandle RDGBuilder::ImportTexture(gpu::Texture* texture, gpu::TextureSt
 
 RDGTextureHandle RDGBuilder::ImportTexture(const RDGTextureImportDescriptor& desc) {
     RequireOpen(_data);
-    if (!desc.Target) {
-        Fail(_data, "missing texture import target");
+    if (!desc.Target || (desc.Subresources && !desc.Subresources->Matches(desc.Target->GetDesc()))) {
+        Fail(_data, "missing texture import target or incompatible state table");
         return {};
     }
     const auto [it, inserted] = _data.TextureImports.try_emplace(desc.Target, static_cast<uint32_t>(_data.Textures.size()));
     const auto index = it->second;
     if (inserted) {
-        _data.Textures.push_back({.Desc = desc.Target->GetDesc(), .Imported = desc.Target, .InitialState = desc.InitialState, .FinalState = desc.FinalState,
-                                 .Readers = std::pmr::vector<uint32_t>{&_data.MemoryResource}, .Ownership = desc.Ownership});
+        _data.Textures.push_back({.Desc = desc.Target->GetDesc(), .Imported = desc.Target, .InitialState = desc.InitialState, .FinalState = desc.FinalState, .Ownership = desc.Ownership});
     }
     auto& resource = _data.Textures[index];
+#ifdef RADRAY_ENABLE_VULKAN
+    if (resource.NativePublished) Fail(_data, "mixing generic and Vulkan texture handoff");
+    if (inserted && _slot.GetDevice().GetBackend() == gpu::GpuBackend::Vulkan) {
+        resource.ExtraUsage = gpu::vulkan::GetTextureUsageVulkan(*desc.Target) &
+                              (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+    }
+#endif
+    if (inserted && desc.Subresources) {
+        resource.Published = desc.Subresources;
+        auto states = desc.Subresources->Entries();
+        if (desc.Subresources->IsUniform() && !states.empty()) states = states.first(1);
+        std::pmr::polymorphic_allocator<TextureSubresourceState> allocator{&_data.MemoryResource};
+        auto* copy = allocator.allocate(states.size());
+        std::uninitialized_copy(states.begin(), states.end(), copy);
+        resource.InitialCells = {copy, states.size()};
+    }
+    if (!inserted && resource.Published != desc.Subresources) Fail(_data, "inconsistent texture state handoff");
     if (!inserted) {
         if (resource.Sync && _data.ImportSync[*resource.Sync].BackBufferImport) Fail(_data, "back buffer also imported as an ordinary texture");
         if (resource.InitialState != desc.InitialState || (resource.FinalState && desc.FinalState && resource.FinalState != desc.FinalState) || resource.Ownership != desc.Ownership)
@@ -1609,7 +2216,10 @@ RDGBufferHandle RDGBuilder::ImportPersistentBorrowed(GpuBuffer& buffer) {
 }
 RDGTextureHandle RDGBuilder::ImportPersistentBorrowed(GpuTexture& texture) {
     const auto finalState = texture.GetDesc().Usage.HasFlag(gpu::TextureUse::Resource) ? std::optional{gpu::TextureState::ShaderRead} : std::nullopt;
-    const auto handle = ImportTexture(texture.GetTexture(), texture.GetSubmittedState(), finalState);
+    return ImportPersistentBorrowed(texture, finalState);
+}
+RDGTextureHandle RDGBuilder::ImportPersistentBorrowed(GpuTexture& texture, std::optional<gpu::TextureState> finalState) {
+    const auto handle = ImportTexture({.Target = texture.GetTexture(), .FinalState = finalState, .Subresources = &texture.GetSubmittedStates()});
     auto& resource = _data.Textures[handle.Index];
     if (resource.Persistent && resource.Persistent.Get() != &texture) Fail(_data, "duplicate texture wrapper");
     resource.Persistent = &texture;
@@ -1622,7 +2232,11 @@ RDGBufferHandle RDGBuilder::ImportPersistentOwned(const IntrusivePtr<GpuBuffer>&
     return handle;
 }
 RDGTextureHandle RDGBuilder::ImportPersistentOwned(const IntrusivePtr<GpuTexture>& texture) {
-    const auto handle = ImportPersistentBorrowed(*texture);
+    const auto finalState = texture->GetDesc().Usage.HasFlag(gpu::TextureUse::Resource) ? std::optional{gpu::TextureState::ShaderRead} : std::nullopt;
+    return ImportPersistentOwned(texture, finalState);
+}
+RDGTextureHandle RDGBuilder::ImportPersistentOwned(const IntrusivePtr<GpuTexture>& texture, std::optional<gpu::TextureState> finalState) {
+    const auto handle = ImportPersistentBorrowed(*texture, finalState);
     auto& resource = _data.Textures[handle.Index];
     if (!resource.Owner) resource.Owner = texture;
     return handle;
@@ -1715,10 +2329,49 @@ RDGTextureUploadSource RDGTextureUploadSource::BorrowedBytes(std::span<const byt
 RDGTextureUploadSource RDGTextureUploadSource::OwnedBytes(vector<byte>&& bytes, uint64_t pitch, uint32_t rowsPerImage) noexcept { return {RDGUploadSource::OwnedBytes(std::move(bytes)), pitch, rowsPerImage}; }
 RDGTextureUploadSource RDGTextureUploadSource::SnapshotBytes(std::span<const byte> bytes, uint64_t pitch, uint32_t rowsPerImage) { return {RDGUploadSource::SnapshotBytes(bytes), pitch, rowsPerImage}; }
 
+#ifdef RADRAY_ENABLE_VULKAN
+RDGTextureHandle RDGBuilder::CreateVulkanTexture(const RDGVulkanTextureDescriptor& desc) {
+    RequireOpen(_data);
+    const auto& d = desc.Texture;
+    if (_slot.GetDevice().GetBackend() != gpu::GpuBackend::Vulkan ||
+        !gpu::vulkan::ValidTextureUsageVulkan({d.Dim, d.Format, d.Usage}, desc.ExtraUsage)) {
+        Fail(_data, "invalid Vulkan texture usage or backend");
+        return {};
+    }
+    const auto index = static_cast<uint32_t>(_data.Textures.size());
+    _data.Textures.push_back({.Desc = d, .ExtraUsage = desc.ExtraUsage});
+    return {index};
+}
+
+RDGTextureHandle RDGBuilder::ImportVulkanTexture(const RDGVulkanTextureImportDescriptor& desc) {
+    RequireOpen(_data);
+    auto* image = dynamic_cast<gpu::vulkan::ImageVulkan*>(gpu::detail::UnwrapValidationObject(desc.Target).Get());
+    if (!image || !image->IsValid() || image->Device != gpu::detail::UnwrapValidationObject(&_slot.GetDevice()).Get() ||
+        !desc.Subresources || !desc.Subresources->Matches(desc.Target->GetDesc())) {
+        Fail(_data, "Vulkan import requires a texture from this device and matching state table");
+        return {};
+    }
+    const auto [it, inserted] = _data.TextureImports.try_emplace(desc.Target, static_cast<uint32_t>(_data.Textures.size()));
+    const auto index = it->second;
+    if (inserted) {
+        const auto states = desc.Subresources->Entries();
+        std::pmr::polymorphic_allocator<RDGVulkanTextureState> allocator{&_data.MemoryResource};
+        auto* copy = allocator.allocate(states.size());
+        std::uninitialized_copy(states.begin(), states.end(), copy);
+        _data.Textures.push_back({.Desc = desc.Target->GetDesc(), .Imported = desc.Target, .Ownership = desc.Ownership, .ExtraUsage = image->NativeUsage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT), .NativeInitial = {copy, states.size()}, .NativePublished = desc.Subresources, .NativeFinal = desc.Final, .StencilFinal = desc.StencilFinal, .NativeBoundary = true});
+    }
+    auto& r = _data.Textures[index];
+    if (r.NativePublished.Get() != desc.Subresources || r.Ownership != desc.Ownership || r.NativeFinal != desc.Final || r.StencilFinal != desc.StencilFinal)
+        Fail(_data, "inconsistent Vulkan texture handoff");
+    MergeImportSync(_data, r.Sync, true, index, desc.WaitFence, desc.SignalFence);
+    return {index};
+}
+#endif
+
 RDGTextureHandle RDGBuilder::CreateTexture(const gpu::TextureDescriptor& desc) {
     RequireOpen(_data);
     const auto index = static_cast<uint32_t>(_data.Textures.size());
-    _data.Textures.push_back({.Desc = desc, .Readers = std::pmr::vector<uint32_t>{&_data.MemoryResource}});
+    _data.Textures.push_back({.Desc = desc});
     return {index};
 }
 
@@ -1803,7 +2456,7 @@ RDGPassHandle RDGBuilder::UploadBuffer(RDGBufferHandle dst, uint64_t offset, RDG
     const bool host = desc.Usage.HasFlag(gpu::BufferUse::MapWrite);
     const auto payload = static_cast<uint32_t>(_data.Uploads.size());
     _data.Uploads.push_back({std::move(source), {false, dst.Index, static_cast<uint32_t>(host ? gpu::BufferState::HostWrite : gpu::BufferState::CopyDestination), false, true, true}, offset, 0, {}, 0, std::pmr::vector<RDGAccess>{&_data.MemoryResource}, std::pmr::vector<RDGScatterRange>{&_data.MemoryResource}, 0});
-    return {AddNode(_data, host ? RDGPassKind::HostWrite : RDGPassKind::Upload, payload)};
+    return {AddNode(_data, host ? RDGPassKind::HostWrite : RDGPassKind::Upload, payload), &_data, _data.Generation};
 }
 
 RDGPassHandle RDGBuilder::UploadBuffers(std::span<const RDGBufferUploadDestination> destinations, RDGUploadSource source) {
@@ -1861,7 +2514,7 @@ RDGPassHandle RDGBuilder::UploadBuffers(std::span<const RDGBufferUploadDestinati
     }
     const auto payload = static_cast<uint32_t>(_data.Uploads.size());
     _data.Uploads.push_back({std::move(source), {}, 0, 0, {}, 0, std::move(scatterAccesses), std::move(scatterRanges), totalBytes});
-    return {AddNode(_data, RDGPassKind::Upload, payload)};
+    return {AddNode(_data, RDGPassKind::Upload, payload), &_data, _data.Generation};
 }
 
 RDGPassHandle RDGBuilder::UploadTexture(RDGTextureHandle dst, const gpu::TextureRegion2D& region, RDGTextureUploadSource source) {
@@ -1887,8 +2540,8 @@ RDGPassHandle RDGBuilder::UploadTexture(RDGTextureHandle dst, const gpu::Texture
         return {};
     }
     const auto payload = static_cast<uint32_t>(_data.Uploads.size());
-    _data.Uploads.push_back({std::move(source.Source), {true, dst.Index, static_cast<uint32_t>(gpu::TextureState::CopyDestination), false, true, true}, 0, pitch, region, imageRows, std::pmr::vector<RDGAccess>{&_data.MemoryResource}, std::pmr::vector<RDGScatterRange>{&_data.MemoryResource}, 0});
-    return {AddNode(_data, RDGPassKind::Upload, payload)};
+    _data.Uploads.push_back({std::move(source.Source), {true, dst.Index, static_cast<uint32_t>(gpu::TextureState::CopyDestination), false, true, true, static_cast<uint32_t>(TextureSubresourceIndex(desc, region.MipLevel, region.ArrayLayer, gpu::TextureAspect::Color))}, 0, pitch, region, imageRows, std::pmr::vector<RDGAccess>{&_data.MemoryResource}, std::pmr::vector<RDGScatterRange>{&_data.MemoryResource}, 0});
+    return {AddNode(_data, RDGPassKind::Upload, payload), &_data, _data.Generation};
 }
 
 void RDGBuilder::MarkOutput(RDGTextureHandle texture) {
@@ -1935,9 +2588,83 @@ RDGRasterPassBuilder::RDGRasterPassBuilder(detail::RDGData& data, uint32_t pass)
 RDGComputePassBuilder::RDGComputePassBuilder(detail::RDGData& data, uint32_t pass) noexcept : _data(data), _pass(pass) {}
 RDGCopyPassBuilder::RDGCopyPassBuilder(detail::RDGData& data, uint32_t pass) noexcept : _data(data), _pass(pass) {}
 
-RDGPassHandle RDGRasterPassBuilder::GetHandle() const noexcept { return {_pass}; }
-RDGPassHandle RDGComputePassBuilder::GetHandle() const noexcept { return {_pass}; }
-RDGPassHandle RDGCopyPassBuilder::GetHandle() const noexcept { return {_pass}; }
+RDGPassHandle RDGRasterPassBuilder::GetHandle() const noexcept { return {_pass, &_data, _data.Generation}; }
+RDGPassHandle RDGComputePassBuilder::GetHandle() const noexcept { return {_pass, &_data, _data.Generation}; }
+RDGPassHandle RDGCopyPassBuilder::GetHandle() const noexcept { return {_pass, &_data, _data.Generation}; }
+
+RDGPixelLocalToken RDGRasterPassBuilder::DeclarePixelLocal(RDGTextureHandle texture, RDGAttachmentSlice slice, bool snapshot) {
+    RequireOpen(_data);
+    if (texture.Index >= _data.Textures.size()) {
+        Fail(_data, "invalid pixel-local source");
+        return {};
+    }
+    auto& source = _data.Textures[texture.Index];
+    const auto desc = source.Desc;
+    const auto aspect = gpu::IsDepthStencilFormat(desc.Format) ? gpu::TextureAspect::Depth : gpu::TextureAspect::Color;
+    // RDGAttachmentSlice defaults its count to All for layered attachments.
+    // Pixel-local declarations always select the one addressed layer.
+    if (slice.ArrayLayerCount == gpu::SubresourceRange::All) slice.ArrayLayerCount = 1;
+    const auto range = gpu::NormalizeSubresourceRange(desc, slice.ToSubresourceRange(aspect));
+    if (!range || range->ArrayLayerCount != 1 || range->BaseMipLevel >= 32 ||
+        (desc.Dim != gpu::TextureDimension::Dim2D && desc.Dim != gpu::TextureDimension::Dim2DArray) ||
+        (!snapshot && !desc.Usage.HasFlag(gpu::TextureUse::Resource))) {
+        Fail(_data, "pixel-local read requires one 2D texture slice");
+        return {};
+    }
+    PixelLocalBinding binding{texture, texture, *range, {.Dim = desc.Dim, .Range = *range, .Usage = gpu::TextureViewUsage::Resource}, {}};
+    if (snapshot) {
+        if (aspect != gpu::TextureAspect::Color || (source.Imported && !desc.Usage.HasFlag(gpu::TextureUse::CopySource))) {
+            Fail(_data, "color snapshot source cannot be copied");
+            return {};
+        }
+        auto copy = desc;
+        copy.Width = std::max(1u, desc.Width >> range->BaseMipLevel);
+        copy.Height = std::max(1u, desc.Height >> range->BaseMipLevel);
+        copy.DepthOrArraySize = copy.MipLevels = 1;
+        copy.Usage = gpu::TextureUse::CopyDestination | gpu::TextureUse::Resource;
+        // D3D12 requires an attachment-capable resource for multisampled textures.
+        if (copy.SampleCount > 1) copy.Usage |= gpu::TextureUse::RenderTarget;
+        binding.Input = {static_cast<uint32_t>(_data.Textures.size())};
+        _data.Textures.push_back({.Desc = copy});
+        binding.View.Range = {0, 1, 0, 1, aspect};
+        const auto index = AddPass(_data, "PixelLocalSnapshotCopy", RDGPassKind::Copy);
+        auto& copyName = User(_data, _data.Passes[index]).Name;
+        copyName.append("/");
+        copyName.append(User(_data, _data.Passes[_pass]).Name);
+        binding.CopyPass = index;
+        User(_data, _data.Passes[index]).Snapshot = SnapshotCopy{texture, binding.Input, *range};
+        AddTextureRange(_data, index, {true, texture.Index, uint32_t(gpu::TextureState::CopySource), true}, *range);
+        TextureAccess(_data, index, binding.Input, gpu::TextureState::CopyDestination, false, true);
+    }
+    AddTextureRange(_data, _pass, {true, binding.Input.Index, uint32_t(gpu::TextureState::ShaderRead), true, false, false, 0, gpu::ShaderStage::Pixel, false, true}, binding.View.Range);
+    auto& inputs = User(_data, _data.Passes[_pass]).LocalInputs;
+    RDGPixelLocalToken token;
+    token._graph = &_data;
+    token._generation = _data.Generation;
+    token._pass = _pass;
+    token._binding = static_cast<uint32_t>(inputs.size());
+    inputs.push_back(binding);
+    return token;
+}
+
+RDGPixelLocalToken RDGRasterPassBuilder::ReadPixelLocal(RDGTextureHandle texture, RDGAttachmentSlice slice) {
+    return DeclarePixelLocal(texture, slice, false);
+}
+
+RDGPixelLocalToken RDGRasterPassBuilder::ReadPixelLocalSnapshot(RDGTextureHandle texture, RDGAttachmentSlice slice) {
+    return DeclarePixelLocal(texture, slice, true);
+}
+RDGRasterPassBuilder& RDGRasterPassBuilder::WriteColor(uint32_t slot, RDGPixelLocalToken token, gpu::LoadAction load,
+                                                       gpu::StoreAction store, gpu::ColorClearValue clear) {
+    const auto& inputs = User(_data, _data.Passes[_pass]).LocalInputs;
+    if (token._graph.Get() != &_data || token._generation != _data.Generation || token._pass != _pass ||
+        token._binding >= inputs.size() || !inputs[token._binding].CopyPass) {
+        Fail(_data, "invalid pixel-local snapshot token");
+        return *this;
+    }
+    const auto& binding = inputs[token._binding];
+    return WriteColor(slot, binding.Source, load, store, clear, binding.Range);
+}
 
 RDGRasterPassBuilder& RDGRasterPassBuilder::SetRenderArea(Rect area) {
     RequireOpen(_data);
@@ -1961,14 +2688,22 @@ void AddColorAttachment(RDGData& data, uint32_t pass, const RDGColorAttachment& 
     RequireOpen(data);
     auto& colors = User(data, data.Passes[pass]).Colors;
     for (const auto& color : colors) {
-        if (color.Slot == attachment.Slot || color.Texture == attachment.Texture) {
+        if (color.Slot == attachment.Slot) {
             Fail(data, "duplicate color attachment");
             return;
         }
     }
     colors.push_back(attachment);
     const bool load = attachment.Load == gpu::LoadAction::Load;
-    AddAccess(data, pass, {true, attachment.Texture.Index, static_cast<uint32_t>(gpu::TextureState::RenderTarget), load, true, load});
+    auto range = attachment.View ? attachment.View->GetDesc().Range : attachment.Range;
+    if (attachment.Texture.Index < data.Textures.size()) {
+        const auto& desc = data.Textures[attachment.Texture.Index].Desc;
+        ForTextureCells(desc, range, [&](uint32_t cell, gpu::TextureAspect) {
+            if (User(data, data.Passes[pass]).AccessTable.Find(true, attachment.Texture.Index, cell))
+                Fail(data, "overlapping color attachment or shader access");
+        });
+    }
+    AddTextureRange(data, pass, {true, attachment.Texture.Index, static_cast<uint32_t>(gpu::TextureState::RenderTarget), load, true, load, 0, {}, attachment.Store == gpu::StoreAction::Discard}, range);
 }
 
 void AddDepthAttachment(RDGData& data, uint32_t pass, const RDGDepthAttachment& attachment) {
@@ -1979,9 +2714,16 @@ void AddDepthAttachment(RDGData& data, uint32_t pass, const RDGDepthAttachment& 
         return;
     }
     raster.Depth = attachment;
-    const bool load = attachment.DepthLoad == gpu::LoadAction::Load || attachment.StencilLoad == gpu::LoadAction::Load;
-    const bool write = attachment.State != gpu::TextureState::DepthRead;
-    AddAccess(data, pass, {true, attachment.Texture.Index, static_cast<uint32_t>(attachment.State), load || !write, write, load});
+    const auto range = attachment.View ? attachment.View->GetDesc().Range : attachment.Range;
+    if (attachment.Texture.Index >= data.Textures.size() ||
+        !ForTextureCells(data.Textures[attachment.Texture.Index].Desc, range, [&](uint32_t cell, gpu::TextureAspect aspect) {
+            const bool stencil = aspect == gpu::TextureAspect::Stencil;
+            const auto state = gpu::TextureStateForAspect(attachment.State, aspect);
+            const bool write = state == gpu::TextureState::DepthWrite;
+            const bool load = (stencil ? attachment.StencilLoad : attachment.DepthLoad) == gpu::LoadAction::Load;
+            const bool discard = (stencil ? attachment.StencilStore : attachment.DepthStore) == gpu::StoreAction::Discard;
+            AddAccess(data, pass, {true, attachment.Texture.Index, state.value(), load || !write, write, load, cell, {}, discard});
+        })) Fail(data, "invalid depth attachment range");
 }
 
 }  // namespace
@@ -2026,9 +2768,556 @@ RDGRasterPassBuilder& RDGRasterPassBuilder::SetDepthStencil(RDGTextureHandle tex
     return SetDepthStencil(texture, state, depthLoad, depthStore, stencilLoad, stencilStore, clear, slice.ToSubresourceRange());
 }
 
+#ifdef RADRAY_ENABLE_VULKAN
+RDGVulkanRenderPassBuilder::RDGVulkanRenderPassBuilder(FrameSlot& slot, RDGData& data, std::string_view name,
+                                                       shared_ptr<const gpu::vulkan::RenderPassLayoutVulkan> layout)
+    : _slot(slot), _data(data), _pass(AddPass(data, name, RDGPassKind::VulkanRenderPass)) {
+    auto* memory = &data.MemoryResource;
+    auto* group = slot.Emplace<RDGVulkanPass>(RDGVulkanPass{
+        std::move(layout), std::pmr::vector<RDGVulkanAttachment>{memory}, std::pmr::vector<RDGVulkanStage>{memory}, std::pmr::vector<gpu::vulkan::BoundAttachmentVulkan>{memory}, std::pmr::vector<RDGVulkanBoundary>{memory}, {}});
+    User(data, data.Passes[_pass]).Vulkan = group;
+    if (!group->Layout || !group->Layout->GetDesc().AutomaticExternalDependencies || slot.GetDevice().GetBackend() != gpu::GpuBackend::Vulkan ||
+        gpu::detail::UnwrapValidationObject(&slot.GetDevice()).Get() != &group->Layout->GetDevice()) {
+        Fail(data, "explicit Vulkan render pass requires a layout from the active Vulkan device");
+        return;
+    }
+    group->ExecutionLayout = group->Layout;
+    const auto& desc = group->Layout->GetDesc();
+    for (uint32_t i = 0; i < desc.Attachments.size(); ++i) {
+        if (group->Layout->GetAttachmentUse(i).IsUsed()) continue;
+        // No subpass dependency can synchronize an automatic transition of an unreferenced slot.
+        // Use a compatible pass with that transition moved to the explicit pre-pass barriers.
+        auto execution = desc;
+        for (uint32_t j = i; j < execution.Attachments.size(); ++j) {
+            if (group->Layout->GetAttachmentUse(j).IsUsed()) continue;
+            auto& a = execution.Attachments[j];
+            a.Initial = a.Final;
+            a.StencilInitial = a.StencilFinal;
+        }
+        auto variant = gpu::vulkan::RenderPassLayoutVulkan::Create(slot.GetDevice(), execution, name);
+        if (!variant || !(variant.Get()->GetCompatibilityKey() == group->Layout->GetCompatibilityKey())) {
+            Fail(data, "failed to create compatible Vulkan execution layout");
+            return;
+        }
+        group->ExecutionLayout = variant.Release();
+        break;
+    }
+    group->Attachments.resize(group->Layout->GetDesc().Attachments.size());
+    group->Stages.reserve(group->Layout->GetDesc().Subpasses.size());
+}
+
+bool RDGVulkanRenderPassBuilder::CanMutate() const noexcept {
+    const auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    if (!_data.Sealed && !group.Closed && !group.ActiveStage && !_data.Failed) return true;
+    Fail(_data, "Vulkan group mutation outside its setup or inside a subpass");
+    return false;
+}
+
+bool RDGVulkanRenderPassBuilder::CanAddSubpass(bool hasRecord) const noexcept {
+    if (!CanMutate()) return false;
+    const auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    if (hasRecord && group.Stages.size() < group.Layout->GetDesc().Subpasses.size()) return true;
+    Fail(_data, "Vulkan subpass requires a record callback and an available layout slot");
+    return false;
+}
+
+bool RDGVulkanSubpassBuilder::CanMutate() const noexcept {
+    const auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    if (!_data.Sealed && !group.Closed && group.ActiveStage == _stage && !_data.Failed) return true;
+    Fail(_data, "Vulkan subpass mutation outside its setup");
+    return false;
+}
+
+void RDGVulkanSubpassBuilder::Finish() noexcept {
+    User(_data, _data.Passes[_pass]).Vulkan.Get()->ActiveStage.reset();
+}
+
+RDGVulkanSubpassBuilder& RDGVulkanSubpassBuilder::DeclareFullOverwrite(uint32_t attachmentIndex, gpu::TextureAspects aspects) {
+    if (!CanMutate()) return *this;
+    auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    if (!aspects || attachmentIndex >= group.Attachments.size() || _stage >= group.Layout->GetDesc().Subpasses.size()) {
+        Fail(_data, "invalid full overwrite attachment or aspects");
+        return *this;
+    }
+    const auto& subpass = group.Layout->GetDesc().Subpasses[_stage];
+    const auto& step = group.Layout->GetAttachmentUse(attachmentIndex).Steps[_stage];
+    const bool target = subpass.DepthStencil.Attachment == attachmentIndex ||
+                        std::ranges::any_of(subpass.Colors, [&](const auto& ref) { return ref.Attachment == attachmentIndex; });
+    if (!target || (aspects & ~step.Writes)) {
+        Fail(_data, "full overwrite needs a writable color or depth/stencil aspect");
+        return *this;
+    }
+    auto& declarations = group.Stages[_stage].FullOverwrites;
+    if (declarations.empty()) declarations.resize(group.Attachments.size());
+    declarations[attachmentIndex] |= aspects;
+    return *this;
+}
+
+RDGVulkanRenderPassBuilder& RDGVulkanRenderPassBuilder::BindAttachment(
+    uint32_t index, RDGTextureHandle texture, RDGAttachmentSlice slice, VkClearValue clear, Nullable<gpu::TextureView*> view) {
+    if (!CanMutate()) return *this;
+    auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    if (index >= group.Attachments.size() || group.Attachments[index].Texture.IsValid() || texture.Index >= _data.Textures.size()) {
+        Fail(_data, "invalid or duplicate Vulkan attachment binding");
+        return *this;
+    }
+    const auto& resource = _data.Textures[texture.Index];
+    const auto& desc = resource.Desc;
+    if (resource.Imported) {
+        const auto* image = dynamic_cast<gpu::vulkan::ImageVulkan*>(gpu::detail::UnwrapValidationObject(resource.Imported.Get()).Get());
+        if (!image || !image->IsValid() || image->Device != &group.Layout->GetDevice()) {
+            Fail(_data, "Vulkan attachment belongs to a different device");
+            return *this;
+        }
+    }
+    const auto& attachment = group.Layout->GetDesc().Attachments[index];
+    const auto& use = group.Layout->GetAttachmentUse(index);
+    auto range = gpu::NormalizeSubresourceRange(desc, view ? view.Get()->GetDesc().Range : slice.ToSubresourceRange());
+    // Framebuffer attachments cover both aspects of a depth/stencil image.
+    // The individual input references select their shader-visible aspects.
+    if (range) range->Aspects = gpu::GetTextureFormatAspects(desc.Format);
+    if (!range || range->MipLevelCount != 1 || range->BaseMipLevel >= 32 ||
+        (view && slice != RDGAttachmentSlice{} && range != gpu::NormalizeSubresourceRange(desc, slice.ToSubresourceRange())) ||
+        (view ? view.Get()->GetDesc().Format : desc.Format) != attachment.Format || desc.SampleCount != attachment.Samples ||
+        (use.Usage & ~desc.Usage) || (use.Input && !(resource.ExtraUsage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) ||
+        (view && (!resource.Imported || view.Get()->GetDesc().Target != resource.Imported.Get()))) {
+        Fail(_data, "Vulkan attachment format, samples, usage, view or range does not match its layout");
+        return *this;
+    }
+    group.Attachments[index] = {texture, *range, clear, view};
+    return *this;
+}
+
+RDGVulkanRenderPassBuilder& RDGVulkanRenderPassBuilder::SetExtent(uint32_t width, uint32_t height, uint32_t layers) {
+    if (!CanMutate()) return *this;
+    auto& user = User(_data, _data.Passes[_pass]);
+    user.Width = width;
+    user.Height = height;
+    user.Layers = layers;
+    user.Vulkan.Get()->ExplicitExtent = true;
+    return *this;
+}
+
+RDGVulkanRenderPassBuilder& RDGVulkanRenderPassBuilder::SetRenderArea(Rect area) {
+    if (!CanMutate()) return *this;
+    User(_data, _data.Passes[_pass]).RenderArea = area;
+    return *this;
+}
+
+RDGVulkanRenderPassBuilder& RDGVulkanRenderPassBuilder::NeverCull() noexcept {
+    if (!CanMutate()) return *this;
+    _data.Passes[_pass].NeverCull = true;
+    return *this;
+}
+
+RDGVulkanSubpassBuilder RDGVulkanRenderPassBuilder::AddSubpassImpl(
+    std::string_view name, void* callback, bool (*record)(const void*, RDGRasterPassContext&) noexcept,
+    bool (*prepare)(void*, RDGPrepareContext&) noexcept) {
+    auto& group = *User(_data, _data.Passes[_pass]).Vulkan.Get();
+    const auto index = static_cast<uint32_t>(group.Stages.size());
+    auto* memory = &_data.MemoryResource;
+    group.ActiveStage = index;
+    group.Stages.push_back({std::pmr::string{name, memory}, RDGAccessTable{memory}, callback, record, prepare,
+                            std::pmr::vector<Nullable<gpu::TextureView*>>{memory}, std::pmr::vector<RDGVulkanView>{memory}, std::pmr::vector<gpu::TextureAspects>{memory}});
+    return {_data, _pass, index};
+}
+
+RDGVulkanSubpassBuilder& RDGVulkanSubpassBuilder::UseMeshPass(MeshPassId mesh) {
+    if (!CanMutate()) return *this;
+    if (mesh.Value == std::numeric_limits<uint32_t>::max())
+        Fail(_data, "invalid Vulkan subpass MeshPassId");
+    else
+        User(_data, _data.Passes[_pass]).MeshPasses.push_back(mesh);
+    return *this;
+}
+
+RDGVulkanSubpassBuilder& RDGVulkanSubpassBuilder::Access(RDGAccess access, gpu::SubresourceRange range) {
+    if (!CanMutate()) return *this;
+    const auto& pass = _data.Passes[_pass];
+    auto& stage = User(_data, pass).Vulkan.Get()->Stages[_stage];
+    auto& table = stage.Accesses;
+    if (!access.Stages || (access.Stages & ~gpu::ShaderStages{gpu::ShaderStage::Graphics})) {
+        Fail(_data, "Vulkan subpass resource requires a graphics shader scope");
+        return *this;
+    }
+    const auto add = [&](uint32_t cell) {
+        access.Cell = cell;
+        if (!ValidAccess(_data, pass, access)) {
+            Fail(_data, "invalid Vulkan subpass non-attachment access");
+            return;
+        }
+        auto [entry, inserted] = table.FindOrEmplace(access);
+        if (inserted) return;
+        if (entry->State != access.State && (access.Texture || entry->Write || access.Write)) Fail(_data, "conflicting Vulkan subpass accesses");
+        entry->State |= access.State;
+        entry->Stages |= access.Stages;
+        entry->Read |= access.Read;
+        entry->Write |= access.Write;
+    };
+    if (access.Texture) {
+        if (access.Index >= _data.Textures.size() || !ForTextureCells(_data.Textures[access.Index].Desc, range, [&](uint32_t cell, gpu::TextureAspect) {
+                add(cell);
+            })) {
+            Fail(_data, "invalid Vulkan subpass texture range");
+        } else {
+            const auto usage = access.State == uint32_t(gpu::TextureState::ShaderRead) ? gpu::TextureViewUsage::Resource : gpu::TextureViewUsage::UnorderedAccess;
+            if (usage == gpu::TextureViewUsage::UnorderedAccess && range.MipLevelCount == gpu::SubresourceRange::All) range.MipLevelCount = 1;
+            stage.Views.push_back({{access.Index}, {.Range = range, .Usage = usage}});
+        }
+    } else if (access.Index < _data.Buffers.size())
+        add(0);
+    else
+        Fail(_data, "invalid Vulkan subpass buffer");
+    return *this;
+}
+
+namespace {
+
+VkPipelineStageFlags SubpassShaderStages(gpu::ShaderStages stages) noexcept {
+    VkPipelineStageFlags flags{};
+    if (stages.HasFlag(gpu::ShaderStage::Vertex)) flags |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (stages.HasFlag(gpu::ShaderStage::Pixel)) flags |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    return flags;
+}
+
+// Resolve sources are multisampled, so they cannot themselves be resolve targets.
+// Evaluate the visible render area before any store/discard, in subpass order.
+bool DefinedInArea(const RDGVulkanPass& group, uint32_t slot, gpu::TextureAspect aspect, uint32_t view,
+                   uint32_t end, bool& invalidRead) noexcept {
+    const auto& desc = group.Layout->GetDesc();
+    const auto& a = desc.Attachments[slot];
+    const auto& use = group.Layout->GetAttachmentUse(slot);
+    const bool stencil = aspect == gpu::TextureAspect::Stencil;
+    bool defined = (stencil ? a.StencilLoad : a.Load) != gpu::LoadAction::DontCare;
+    for (uint32_t i = 0; i < end; ++i) {
+        const auto& step = use.Steps[i];
+        if (!(step.Views & view)) continue;
+        if (step.Inputs.HasFlag(aspect) && !defined) invalidRead = true;
+        const auto& full = group.Stages[i].FullOverwrites;
+        if (!full.empty() && full[slot].HasFlag(aspect)) defined = true;
+        const auto& sub = desc.Subpasses[i];
+        if (sub.DepthStencilResolve.Attachment == slot && step.Writes.HasFlag(aspect)) {
+            defined = DefinedInArea(group, sub.DepthStencil.Attachment, aspect, view, i + 1, invalidRead);
+        }
+        for (size_t j = 0; j < sub.Resolves.size(); ++j)
+            if (sub.Resolves[j].Attachment == slot)
+                defined = DefinedInArea(group, sub.Colors[j].Attachment, aspect, view, i + 1, invalidRead);
+    }
+    return defined;
+}
+
+bool BuildBoundary(RDGData& data, RDGVulkanPass& group, uint32_t index, gpu::TextureAspect aspect,
+                   uint32_t layer, bool partial, RDGVulkanBoundary& result, bool& read) {
+    const auto& layout = group.Layout->GetDesc();
+    const auto& a = layout.Attachments[index];
+    const auto& use = group.Layout->GetAttachmentUse(index);
+    const auto& binding = group.Attachments[index];
+    const auto& texture = data.Textures[binding.Texture.Index];
+    const auto usage = binding.View ? gpu::vulkan::GetViewUsageVulkan(*binding.View.Get())
+                                    : gpu::vulkan::TextureUsageFlagsVulkan(texture.Desc.Usage) | texture.ExtraUsage;
+    const bool stencil = aspect == gpu::TextureAspect::Stencil;
+    auto& first = result.Entry;
+    auto& last = result.Exit;
+    first.Layout = stencil ? a.StencilInitial.value_or(a.Initial) : a.Initial;
+    last.Layout = stencil ? a.StencilFinal.value_or(a.Final) : a.Final;
+    if (!gpu::vulkan::SupportsLayoutVulkan(first.Layout, usage, aspect, data.SeparatePlanes) ||
+        !gpu::vulkan::SupportsLayoutVulkan(last.Layout, usage, aspect, data.SeparatePlanes)) return false;
+    result.TransitionOnly = !use.IsUsed();
+    const auto view = use.TransitionMask ? 1u << layer : 1u;
+    const bool content = use.IsUsed() && (!use.ViewMask || (use.ViewMask & view));
+    if (!content) {
+        // No load or store on this layer. A layout transition is still a synchronization hazard.
+        first.Stages = last.Stages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+        first.Access = last.Access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        result.Effect = first.Layout == VK_IMAGE_LAYOUT_UNDEFINED ? ContentEffect::Invalidate : ContentEffect::Preserve;
+        return true;
+    }
+    for (const auto& step : use.Steps) {
+        if (!(step.Views & view)) continue;
+        if (!first.Stages) {
+            first.Stages = step.Stages;
+            first.Access = step.Access;
+        }
+        last.Stages = step.Stages;
+        last.Access = step.Access;
+    }
+    const auto load = stencil ? a.StencilLoad : a.Load;
+    const auto store = stencil ? a.StencilStore : a.Store;
+    read = load == gpu::LoadAction::Load;
+    bool invalidRead = false;
+    const bool known = DefinedInArea(group, index, aspect, view, static_cast<uint32_t>(group.Stages.size()), invalidRead);
+    if (invalidRead) return false;
+    if (store == gpu::StoreAction::Discard || !known || (partial && first.Layout == VK_IMAGE_LAYOUT_UNDEFINED))
+        result.Effect = ContentEffect::Invalidate;
+    else
+        result.Effect = partial ? ContentEffect::Preserve : ContentEffect::Define;
+    return true;
+}
+
+bool AddSubpassResources(RDGData& data, uint32_t index, const RDGVulkanPass& group) {
+    auto& table = User(data, data.Passes[index]).AccessTable;
+    for (uint32_t i = 0; i < group.Stages.size(); ++i) {
+        for (const auto& access : group.Stages[i].Accesses.Accesses) {
+            const auto prior = table.Find(access.Texture, access.Index, access.Cell);
+            if (!prior) {
+                AddAccess(data, index, access);
+                continue;
+            }
+            if (prior->RenderAttachment) return false;
+            prior->Stages |= access.Stages;
+            if (!prior->Write && !access.Write) {
+                AddAccess(data, index, access);
+                continue;
+            }
+            // An intra-pass layout change on a non-attachment cannot be expressed
+            // by a subpass dependency. Keep unordered resources in GENERAL.
+            if (prior->State != access.State) return false;
+            for (uint32_t j = 0; j < i; ++j) {
+                const auto other = group.Stages[j].Accesses.Find(access.Texture, access.Index, access.Cell);
+                if (!other || (!other->Write && !access.Write)) continue;
+                const VkAccessFlags src = other->Write ? VK_ACCESS_SHADER_WRITE_BIT : 0;
+                const VkAccessFlags dst = (access.Read ? VK_ACCESS_SHADER_READ_BIT : 0) | (access.Write ? VK_ACCESS_SHADER_WRITE_BIT : 0);
+                if (!group.Layout->CoversDependency({j, i, SubpassShaderStages(other->Stages), SubpassShaderStages(access.Stages), src, dst})) return false;
+            }
+            prior->Write |= access.Write;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+RDGPassHandle RDGVulkanRenderPassBuilder::Finish() {
+    if (_data.Sealed) return {};
+    auto& user = User(_data, _data.Passes[_pass]);
+    auto& group = *user.Vulkan.Get();
+    if (!group.Layout || group.Stages.size() != group.Layout->GetDesc().Subpasses.size() ||
+        _data.Passes.size() != size_t(_pass) + 1 || _data.Failed) {
+        Fail(_data, "Vulkan render pass requires exactly one callback per subpass and cannot contain other graph nodes");
+        return {};
+    }
+    group.Closed = true;
+    return {_pass, &_data, _data.Generation};
+}
+
+namespace {
+void CompileVulkanPass(RDGData& _data, uint32_t _pass) {
+    auto& user = User(_data, _data.Passes[_pass]);
+    auto& group = *user.Vulkan.Get();
+    if (!group.Closed || group.ActiveStage || !group.Layout || group.Stages.size() != group.Layout->GetDesc().Subpasses.size()) {
+        Fail(_data, "incomplete Vulkan render pass declaration");
+        return;
+    }
+    const auto& layout = group.Layout->GetDesc();
+    const bool multiview = layout.Subpasses.front().ViewMask != 0;
+    if (!group.ExplicitExtent) {
+        user.Width = user.Height = user.Layers = std::numeric_limits<uint32_t>::max();
+        if (group.Attachments.empty()) Fail(_data, "an attachmentless render pass needs an explicit extent");
+    }
+    for (uint32_t i = 0; i < group.Attachments.size(); ++i) {
+        const auto& a = group.Attachments[i];
+        if (!a.Texture.IsValid()) {
+            Fail(_data, "unbound Vulkan render pass attachment");
+            return;
+        }
+        const auto& desc = _data.Textures[a.Texture.Index].Desc;
+        const uint32_t width = std::max(1u, desc.Width >> a.Range.BaseMipLevel);
+        const uint32_t height = std::max(1u, desc.Height >> a.Range.BaseMipLevel);
+        const auto& use = group.Layout->GetAttachmentUse(i);
+        if (!group.ExplicitExtent) {
+            user.Width = std::min(user.Width, width);
+            user.Height = std::min(user.Height, height);
+            user.Layers = multiview ? 1u : std::min(user.Layers, a.Range.ArrayLayerCount);
+        }
+        if (user.Width > width || user.Height > height || user.Layers > a.Range.ArrayLayerCount ||
+            uint32_t(std::bit_width(use.TransitionMask)) > a.Range.ArrayLayerCount) Fail(_data, "Vulkan attachment is smaller than the render extent or view mask");
+    }
+    const auto area = user.RenderArea.value_or(Rect{0, 0, user.Width, user.Height});
+    if (!user.Width || !user.Height || !user.Layers || (multiview && user.Layers != 1) ||
+        area.X < 0 || area.Y < 0 || !area.Width || !area.Height ||
+        uint64_t(area.X) + area.Width > user.Width || uint64_t(area.Y) + area.Height > user.Height) {
+        Fail(_data, "invalid Vulkan render area or layer count");
+        return;
+    }
+    for (const auto i : group.Layout->GetAttachmentOrder()) {
+        auto& a = group.Attachments[i];
+        const auto& spec = layout.Attachments[i];
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto& other = group.Attachments[j];
+            if (a.Texture == other.Texture && a.Range.BaseMipLevel == other.Range.BaseMipLevel &&
+                a.Range.BaseArrayLayer < other.Range.BaseArrayLayer + other.Range.ArrayLayerCount &&
+                other.Range.BaseArrayLayer < a.Range.BaseArrayLayer + a.Range.ArrayLayerCount &&
+                !group.Layout->AllowsAliasing(i, j)) {
+                Fail(_data, "aliasing Vulkan attachments require disjoint lifetimes and a covering dependency");
+                return;
+            }
+        }
+        const auto& use = group.Layout->GetAttachmentUse(i);
+        auto& texture = _data.Textures[a.Texture.Index];
+        texture.NativeBoundary = true;
+        const auto& desc = texture.Desc;
+        // Unreferenced slots still require a framebuffer view. Select a role the
+        // image actually supports without adding attachment usage to the image.
+        if (!a.View) {
+            const auto roles = use.IsUsed() ? use.Usage : desc.Usage;
+            if (roles.HasFlag(gpu::TextureUse::RenderTarget))
+                a.ViewUsage = gpu::TextureViewUsage::RenderTarget;
+            else if (roles.HasFlag(gpu::TextureUse::DepthStencilWrite))
+                a.ViewUsage = gpu::TextureViewUsage::DepthWrite;
+            else if (roles.HasFlag(gpu::TextureUse::DepthStencilRead))
+                a.ViewUsage = gpu::TextureViewUsage::DepthRead;
+            else if (!(texture.ExtraUsage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+                if (roles.HasFlag(gpu::TextureUse::Resource))
+                    a.ViewUsage = gpu::TextureViewUsage::Resource;
+                else if (roles.HasFlag(gpu::TextureUse::UnorderedAccess))
+                    a.ViewUsage = gpu::TextureViewUsage::UnorderedAccess;
+                else {
+                    Fail(_data, "Vulkan framebuffer attachment lacks image view usage");
+                    return;
+                }
+            }
+        }
+        const bool partial = area.Width != std::max(1u, desc.Width >> a.Range.BaseMipLevel) ||
+                             area.Height != std::max(1u, desc.Height >> a.Range.BaseMipLevel);
+        if (partial && std::ranges::any_of(group.Stages, [i](const auto& stage) {
+                return !stage.FullOverwrites.empty() && stage.FullOverwrites[i];
+            })) Fail(_data, "full overwrite requires a full subresource render area");
+        ForTextureCells(desc, a.Range, [&](uint32_t cell, gpu::TextureAspect aspect) {
+            const auto layer = TextureSubresourceAt(desc, cell).BaseArrayLayer - a.Range.BaseArrayLayer;
+            if (multiview ? layer >= 32 || !(use.TransitionMask & (1u << layer)) : layer >= user.Layers) return;
+            RDGVulkanBoundary boundary{};
+            bool read = false;
+            if (!BuildBoundary(_data, group, i, aspect, layer, partial, boundary, read)) {
+                Fail(_data, "incompatible Vulkan boundary layout or uninitialized subpass input");
+                return;
+            }
+            const bool preserve = boundary.Effect == ContentEffect::Preserve;
+            const bool discard = boundary.Effect == ContentEffect::Invalidate;
+            const auto prior = user.AccessTable.Find(true, a.Texture.Index, cell);
+            if (prior) {
+                if (!spec.MayAlias || boundary.Entry.Layout != VK_IMAGE_LAYOUT_UNDEFINED || read) {
+                    Fail(_data, "overlapping Vulkan attachments require explicit aliasing and a discarded second input");
+                    return;
+                }
+                auto& old = group.Boundaries[prior.Get() - user.AccessTable.Accesses.data()];
+                old.Exit = boundary.Exit;
+                old.Effect = boundary.Effect;
+                prior->Discard = discard;
+                return;
+            }
+            // Attachments are inserted first in the access table. Keep the compiled boundaries in the same order.
+            group.Boundaries.push_back(boundary);
+            AddAccess(_data, _pass, {.Texture = true, .Index = a.Texture.Index, .Read = read, .Write = true, .Preserve = preserve, .Cell = cell, .Discard = discard, .RenderAttachment = true});
+        });
+    }
+    if (!AddSubpassResources(_data, _pass, group)) Fail(_data, "subpass resource overlaps an attachment or lacks a matching dependency");
+}
+
+bool ValidateNativeImport(const RDGData& data, const RDGTexture& resource) noexcept {
+    using namespace gpu::vulkan;
+    if (!resource.NativePublished) return true;
+    const auto& d = resource.Desc;
+    const auto usage = GetTextureUsageVulkan(*resource.Imported.Get());
+    const bool coupled = UsesCoupledDepthStencilLayouts(data, d);
+    if (resource.StencilFinal && (!data.SeparatePlanes || !gpu::GetTextureFormatAspects(d.Format).HasFlag(gpu::TextureAspect::Stencil))) return false;
+    for (size_t i = 0; i < resource.NativeInitial.size(); ++i) {
+        const auto& state = resource.NativeInitial[i];
+        const auto aspects = TextureSubresourceAt(d, i).Aspects;
+        const auto final = aspects == gpu::TextureAspect::Stencil && resource.StencilFinal ? resource.StencilFinal : resource.NativeFinal;
+        if ((state.Layout == VK_IMAGE_LAYOUT_UNDEFINED && (state.Defined || state.Access)) ||
+            (!state.Stages && state.Access) || (state.Stages && (!ArePipelineStagesSupportedVulkan(state.Stages, data.QueueFlags) || !AreAccessFlagsSupportedVulkan(state.Stages, state.Access))) ||
+            !SupportsLayoutVulkan(state.Layout, usage, aspects, data.SeparatePlanes) ||
+            (final && (*final == VK_IMAGE_LAYOUT_UNDEFINED || !SupportsLayoutVulkan(*final, usage, aspects, data.SeparatePlanes)))) return false;
+        if (coupled && aspects == gpu::TextureAspect::Stencil) {
+            const auto& other = resource.NativeInitial[i - resource.NativeInitial.size() / 2];
+            if (state.Layout != other.Layout || state.Stages != other.Stages || state.Access != other.Access) return false;
+        }
+        if (resource.Ownership.Acquire && state.Layout != VK_IMAGE_LAYOUT_GENERAL) return false;
+        if (resource.Ownership.Release && final != VK_IMAGE_LAYOUT_GENERAL) return false;
+    }
+    return true;
+}
+
+// Evaluate the actual last live access, after culling and scheduling. A plain state
+// table cannot advertise a sampled image just because an input used a read-only layout.
+bool ValidateVulkanHandoff(RDGData& data) {
+    if (std::ranges::none_of(data.Textures, [](const auto& r) { return r.Alive && r.Imported && r.NativeBoundary && !r.NativePublished && !r.FinalState; })) return true;
+    std::pmr::vector<bool> checked(&data.ScratchResource);
+    for (auto it = data.ScheduledPasses.rbegin(); it != data.ScheduledPasses.rend(); ++it) {
+        const auto& pass = data.Passes[*it];
+        for (const auto& access : Accesses(data, pass)) {
+            if (!access.Texture) continue;
+            const auto& r = data.Textures[access.Index];
+            if (!r.Imported || !r.NativeBoundary || r.NativePublished || r.FinalState) continue;
+            if (checked.empty()) checked.resize(data.TextureCells);
+            const auto offset = AccessIndex(data, access);
+            if (checked[offset]) continue;
+            checked[offset] = true;
+            if (!access.RenderAttachment) continue;
+            const auto aspect = static_cast<gpu::TextureAspect>(TextureSubresourceAt(r.Desc, access.Cell).Aspects.value());
+            if (SharedLayout(data, r.Desc, aspect, BoundaryFor(data, pass, access).Exit.Layout) == gpu::TextureState::UNKNOWN) {
+                Fail(data, "unrepresentable Vulkan export: specify a generic final state or use ImportVulkanTexture");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool PrepareVulkanPass(RDGExecution& execution, RDGUserPass& user) {
+    auto& group = *user.Vulkan.Get();
+    const auto& layout = group.Layout->GetDesc();
+    if (!group.Closed || group.ActiveStage || !group.ExecutionLayout ||
+        group.Stages.size() != layout.Subpasses.size() || group.Attachments.size() != layout.Attachments.size() ||
+        group.ExecutionLayout->GetDesc().Subpasses.size() != group.Stages.size()) return false;
+    group.Bound.reserve(group.Attachments.size());
+    for (uint32_t i = 0; i < group.Attachments.size(); ++i) {
+        auto& attachment = group.Attachments[i];
+        const auto& desc = execution.Data.Textures[attachment.Texture.Index].Desc;
+        const auto usage = attachment.ViewUsage;
+        // A framebuffer view spans the layer range, even when the multiview
+        // mask only accesses a sparse subset of the layers.
+        if (!attachment.View && usage == gpu::TextureViewUsage::UNKNOWN) {
+            const auto dim = attachment.Range.ArrayLayerCount > 1 || desc.Dim == gpu::TextureDimension::Dim2DArray ? gpu::TextureDimension::Dim2DArray : gpu::TextureDimension::Dim2D;
+            const gpu::TextureViewDescriptor view{&ResolveTexture(execution, attachment.Texture), dim, desc.Format, attachment.Range, usage};
+            attachment.View = execution.ResolveView(attachment.Texture, {view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, true);
+        } else if (!attachment.View) {
+            attachment.View = ResolveTextureView(execution, attachment.Texture, {.Range = attachment.Range, .Usage = usage}, true, true);
+        }
+        if (!attachment.View || attachment.View.Get()->GetDesc().Target != &ResolveTexture(execution, attachment.Texture)) return false;
+        group.Bound.push_back({attachment.View.Get(), attachment.Clear});
+    }
+    for (uint32_t i = 0; i < group.Stages.size(); ++i) {
+        auto& stage = group.Stages[i];
+        for (const auto& view : stage.Views)
+            if (!ResolveTextureView(execution, view.Texture, view.Request, true)) return false;
+        auto& inputs = stage.Inputs;
+        for (const auto& ref : layout.Subpasses[i].Inputs) {
+            if (ref.Attachment == VK_ATTACHMENT_UNUSED) {
+                inputs.emplace_back(nullptr);
+                continue;
+            }
+            const auto& attachment = group.Attachments[ref.Attachment];
+            const auto view = attachment.View.Get()->GetDesc();
+            auto range = attachment.Range;
+            range.Aspects = ref.Aspects;
+            const gpu::TextureViewDescriptor descriptor{view.Target, view.Dim, view.Format, range, gpu::TextureViewUsage::UNKNOWN};
+            auto input = execution.ResolveView(attachment.Texture, {descriptor, gpu::vulkan::InputViewLayoutVulkan(ref)}, true);
+            if (!input) return false;
+            inputs.push_back(input);
+        }
+    }
+    return true;
+}
+}  // namespace
+#endif
+
+static bool OwnsPass(const RDGData& data, RDGPassHandle handle) noexcept {
+    return handle.Graph.Get() == &data && handle.Generation == data.Generation && handle.Index < data.Passes.size();
+}
+
 void RDGBuilder::AddOrderDependency(RDGPassHandle before, RDGPassHandle after) {
     RequireOpen(_data);
-    if (before.Index >= after.Index || after.Index >= _data.Passes.size()) {
+    if (!OwnsPass(_data, before) || !OwnsPass(_data, after) || before.Index >= after.Index) {
         Fail(_data, "order dependency must connect two declared passes in forward order");
         return;
     }
@@ -2038,7 +3327,9 @@ void RDGBuilder::AddOrderDependency(RDGPassHandle before, RDGPassHandle after) {
 
 void RDGBuilder::AddOrderBarrier(RDGPassHandle barrier) {
     RequireOpen(_data);
-    if (!barrier.IsValid() || barrier.Index >= _data.Passes.size() || barrier.Index != _data.Passes.size() - 1) {
+    if (!OwnsPass(_data, barrier) || std::any_of(_data.Passes.begin() + barrier.Index + 1, _data.Passes.end(), [&](const auto& pass) {
+            return IsUpload(pass) || !User(_data, pass).Snapshot;
+        })) {
         Fail(_data, "order barrier must be the latest declared pass");
         return;
     }
@@ -2088,12 +3379,40 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
     RADRAY_PROFILE_PLOT("RadRay.RDG.DeclaredTextures", static_cast<int64_t>(_data.Textures.size()));
     RADRAY_PROFILE_PLOT("RadRay.RDG.DeclaredBuffers", static_cast<int64_t>(_data.Buffers.size()));
     RequireOpen(_data);
+#ifdef RADRAY_ENABLE_VULKAN
+    if (!_data.Failed) {
+        for (uint32_t index = 0; index < _data.Passes.size(); ++index) {
+            if (_data.Passes[index].Kind == RDGPassKind::VulkanRenderPass) CompileVulkanPass(_data, index);
+            if (_data.Failed) break;
+        }
+    }
+#endif
     _data.Sealed = true;
     if (_data.Failed || !ValidateImportSync(_data)) return nullptr;
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Compile.ValidateResources");
-        for (const auto& resource : _data.Textures) {
+        for (auto& resource : _data.Textures) {
             const auto& d = resource.Desc;
+            resource.CellOffset = _data.TextureCells;
+            const auto count = TextureSubresourceCount(d);
+            if (!count || count > std::numeric_limits<uint32_t>::max() - _data.TextureCells) {
+                Fail(_data, "invalid number of texture subresources");
+                return nullptr;
+            }
+            _data.TextureCells += count;
+#ifdef RADRAY_ENABLE_VULKAN
+            if (!ValidateNativeImport(_data, resource)) Fail(_data, "invalid Vulkan state, usage, ownership, or aspect handoff");
+#endif
+            for (const auto& cell : resource.InitialCells) {
+                if (!ValidImportedCell(d, cell)) Fail(_data, "incompatible imported texture subresource state");
+            }
+            if (resource.InitialCells.size() > 1 && UsesCoupledDepthStencilLayouts(_data, d)) {
+                for (size_t i = 0; i < count / 2; ++i) {
+                    const auto& depth = resource.InitialCells[i];
+                    const auto& stencil = resource.InitialCells[i + count / 2];
+                    if (depth.State != stencil.State || depth.Stages != stencil.Stages) Fail(_data, "coupled depth/stencil aspects require one physical state");
+                }
+            }
             if (!d.Width || !d.Height || !d.DepthOrArraySize || !d.MipLevels || !d.SampleCount || d.Dim == gpu::TextureDimension::UNKNOWN || d.Format == gpu::TextureFormat::UNKNOWN ||
                 (resource.Imported && (!ValidTextureState(d, resource.InitialState) || (resource.FinalState && !ValidTextureState(d, *resource.FinalState))))) Fail(_data, "invalid texture descriptor or boundary state");
         }
@@ -2103,13 +3422,48 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
             if ((!resource.Desc.Size && !resource.Dynamic) || (_data.Constraints.MaxBufferSize && resource.Desc.Size > _data.Constraints.MaxBufferSize && !resource.Dynamic) || (resource.Imported && (!ValidBufferState(resource.Desc, resource.InitialState) || (resource.FinalState && !ValidBufferState(resource.Desc, *resource.FinalState))))) Fail(_data, "invalid buffer descriptor or boundary state");
         }
     }
+    struct CellDependency {
+        std::optional<uint32_t> LastWriter{};
+        std::pmr::vector<uint32_t> Readers;
+        bool Defined{};
+    };
+    std::pmr::vector<CellDependency> cells{&_data.ScratchResource};
+    cells.reserve(_data.TextureCells);
+    for (const auto& texture : _data.Textures) {
+        for (size_t cell = 0; cell < TextureSubresourceCount(texture.Desc); ++cell) {
+            const bool defined =
+#ifdef RADRAY_ENABLE_VULKAN
+                !texture.NativeInitial.empty() ? texture.NativeInitial[cell].Defined :
+#endif
+                texture.InitialCells.empty() ? texture.Imported && texture.InitialState != gpu::TextureState::Undefined
+                                             : texture.InitialCells[texture.InitialCells.size() == 1 ? 0 : cell].Defined;
+            cells.push_back({{}, std::pmr::vector<uint32_t>{&_data.ScratchResource}, defined});
+        }
+    }
+    std::pmr::vector<uint32_t> declarationOrder{&_data.ScratchResource};
+    declarationOrder.reserve(_data.Passes.size());
+    for (uint32_t i = 0; i < _data.Passes.size(); ++i) {
+        const auto& pass = _data.Passes[i];
+        if (!IsUpload(pass)) {
+            const auto& user = User(_data, pass);
+            if (user.Snapshot) continue;
+            for (const auto& binding : user.LocalInputs) {
+                if (binding.CopyPass) {
+                    auto& copy = _data.Passes[*binding.CopyPass];
+                    copy.OrderDependencies.insert(copy.OrderDependencies.end(), pass.OrderDependencies.begin(), pass.OrderDependencies.end());
+                    declarationOrder.push_back(*binding.CopyPass);
+                }
+            }
+        }
+        declarationOrder.push_back(i);
+    }
     std::pmr::vector<bool> gpuAccessed(_data.Buffers.size(), false, &_data.ScratchResource);
     std::pmr::vector<std::pmr::vector<std::pair<uint64_t, uint64_t>>> hostRanges(_data.Buffers.size(), &_data.ScratchResource);
     std::pmr::vector<uint32_t> seenData(_data.Passes.size(), std::numeric_limits<uint32_t>::max(), &_data.ScratchResource);
     std::pmr::vector<uint32_t> seenOrder(_data.Passes.size(), std::numeric_limits<uint32_t>::max(), &_data.ScratchResource);
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Compile.Dependencies");
-        for (uint32_t index = 0; index < _data.Passes.size(); ++index) {
+        for (const uint32_t index : declarationOrder) {
             auto& pass = _data.Passes[index];
             const auto addEdge = [index](auto& dependencies, auto& seen, uint32_t predecessor) {
                 if (seen[predecessor] == index) return;
@@ -2122,11 +3476,15 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
                 if (_data.Options.FullValidation && !ValidAccess(_data, pass, access)) Fail(_data, radray::format("pass '{}': {}#{} state {} is incompatible with usage, access mode or pass kind", PassName(_data, pass), access.Texture ? "texture" : "buffer", access.Index, access.State));
                 if (!access.Texture && _data.Buffers[access.Index].Desc.Usage.HasFlag(gpu::BufferUse::MapWrite) &&
                     access.Write && pass.Kind != RDGPassKind::HostWrite) Fail(_data, "Upload buffers only accept Prepare writes");
-                auto& lastWriter = access.Texture ? _data.Textures[access.Index].LastWriter : _data.Buffers[access.Index].LastWriter;
+                auto& lastWriter = access.Texture ? cells[AccessIndex(_data, access)].LastWriter : _data.Buffers[access.Index].LastWriter;
                 const bool imported = access.Texture ? bool(_data.Textures[access.Index].Imported) : bool(_data.Buffers[access.Index].Imported);
                 const bool undefined = access.Texture ? _data.Textures[access.Index].InitialState == gpu::TextureState::Undefined : _data.Buffers[access.Index].InitialState == gpu::BufferState::Undefined;
-                if (access.Read && !lastWriter && (!imported || undefined)) Fail(_data, "resource read before initialization");
-                auto& readers = access.Texture ? _data.Textures[access.Index].Readers : _data.Buffers[access.Index].Readers;
+                if (access.Read && (access.Texture ? !cells[AccessIndex(_data, access)].Defined : !lastWriter && (!imported || undefined))) Fail(_data, "resource read before initialization");
+                if (access.Texture && access.Write) {
+                    auto& defined = cells[AccessIndex(_data, access)].Defined;
+                    defined = IsDefinedAfter(_data, pass, access, defined);
+                }
+                auto& readers = access.Texture ? cells[AccessIndex(_data, access)].Readers : _data.Buffers[access.Index].Readers;
                 if ((access.Read || access.Preserve) && lastWriter) addEdge(pass.DataDependencies, seenData, *lastWriter);
                 if (access.Write) {
                     if (!access.Read && !access.Preserve && lastWriter) addEdge(pass.OrderDependencies, seenOrder, *lastWriter);
@@ -2170,7 +3528,18 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
                     Fail(_data, "transient output has no writer");
             }
         };
-        roots(_data.Textures);
+        for (auto& resource : _data.Textures) {
+            if (!resource.Output) continue;
+            bool produced = false;
+            resource.Alive = true;
+            for (const auto& cell : std::span{cells}.subspan(resource.CellOffset, TextureSubresourceCount(resource.Desc))) {
+                if (cell.LastWriter) {
+                    pending.push_back(*cell.LastWriter);
+                    produced = true;
+                }
+            }
+            if (!produced && !resource.Imported) Fail(_data, "transient texture output has no writer");
+        }
         roots(_data.Buffers);
         if (_data.Failed) return nullptr;
         while (!pending.empty()) {
@@ -2190,6 +3559,16 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
                     _data.Buffers[access.Index].Alive = true;
             }
             if (IsUpload(pass)) continue;
+            if (const auto& snapshot = User(_data, pass).Snapshot) {
+                auto& source = _data.Textures[snapshot->Source.Index];
+#ifdef RADRAY_ENABLE_VULKAN
+                if (source.ExtraUsage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) {
+                    Fail(_data, "a live snapshot requires a non-transient Vulkan source");
+                    return nullptr;
+                }
+#endif
+                if (!source.Imported) source.Desc.Usage |= gpu::TextureUse::CopySource;
+            }
             for (const auto meshPass : User(_data, pass).MeshPasses) {
                 if (std::find(_data.AliveMeshPasses.begin(), _data.AliveMeshPasses.end(), meshPass) == _data.AliveMeshPasses.end()) _data.AliveMeshPasses.push_back(meshPass);
             }
@@ -2197,7 +3576,7 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
     }
     std::optional<uint32_t> lastBarrier;
     std::pmr::vector<uint32_t> interval{&_data.ScratchResource};
-    for (uint32_t i = 0; i < _data.Passes.size(); ++i) {
+    for (const auto i : declarationOrder) {
         auto& pass = _data.Passes[i];
         if (!pass.Alive) continue;
         if (pass.OrderBarrier) {
@@ -2211,6 +3590,9 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
         }
     }
     if (!SchedulePasses(_data)) return nullptr;
+#ifdef RADRAY_ENABLE_VULKAN
+    if (!ValidateVulkanHandoff(_data)) return nullptr;
+#endif
     RADRAY_PROFILE_PLOT("RadRay.RDG.AlivePasses", static_cast<int64_t>(_data.ScheduledPasses.size()));
     RADRAY_PROFILE_PLOT("RadRay.RDG.ExecutionGroups", static_cast<int64_t>(_data.Groups.size()));
     RADRAY_PROFILE_PLOT("RadRay.RDG.AliveMeshPasses", static_cast<int64_t>(_data.AliveMeshPasses.size()));
@@ -2291,7 +3673,7 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
     execution.Slices.resize(_data.Buffers.size());
     std::pmr::vector<UploadAllocation> direct(_data.Buffers.size(), &_data.ScratchResource);
     std::pmr::vector<gpu::BufferStates> reads(_data.Buffers.size(), &_data.ScratchResource);
-    std::pmr::vector<uint32_t> uploadCounts(_data.Textures.size() + _data.Buffers.size(), 0, &_data.ScratchResource);
+    std::pmr::vector<uint32_t> uploadCounts(_data.TextureCells + _data.Buffers.size(), 0, &_data.ScratchResource);
     for (const auto index : _data.ScheduledPasses) {
         for (const auto& access : Accesses(_data, _data.Passes[index])) {
             if (!access.Texture && !access.Write) reads[access.Index] |= gpu::BufferStates{access.State};
@@ -2301,11 +3683,11 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.AcquireResources");
         for (size_t i = 0; i < _data.Textures.size(); ++i) {
-            const auto& resource = _data.Textures[i];
+            auto& resource = _data.Textures[i];
             if (!resource.Alive) continue;
-            const auto allocation = resource.Imported ? RDGTransientTextureAllocation{resource.Imported, resource.InitialState} : pool.AcquireTexture(resource.Desc);
+            const auto allocation = resource.Imported ? RDGTransientTextureAllocation{resource.Imported, resource.InitialState, resource.InitialCells} : pool._impl->AcquireTexture(resource.Desc, &resource);
             if (!allocation.Texture) return false;
-            execution.States.BindTexture(static_cast<uint32_t>(i), allocation.Texture.Get(), allocation.LastState);
+            execution.States.BindTexture(static_cast<uint32_t>(i), allocation.Texture.Get(), allocation.LastState, allocation.Subresources);
         }
         for (size_t i = 0; i < _data.Buffers.size(); ++i) {
             const auto& resource = _data.Buffers[i];
@@ -2334,14 +3716,19 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
         auto& pass = _data.Passes[index];
         execution.Pass = &pass;
         for (const auto& access : Accesses(_data, pass)) {
-            if (!access.Texture) continue;
-            const auto state = static_cast<gpu::TextureState>(access.State);
+            if (pass.Kind == RDGPassKind::VulkanRenderPass || !access.Texture || access.Cell != 0 || (access.Local && !access.WholeShaderView)) continue;
+            const auto state = access.WholeShaderView ? gpu::TextureState::ShaderRead : static_cast<gpu::TextureState>(access.State);
             if (state != gpu::TextureState::ShaderRead && state != gpu::TextureState::UnorderedAccess) continue;
             const auto usage = state == gpu::TextureState::ShaderRead ? gpu::TextureViewUsage::Resource : gpu::TextureViewUsage::UnorderedAccess;
             if (!ResolveTextureView(execution, {access.Index}, DefaultViewRequest(usage), true)) return false;
         }
+#ifdef RADRAY_ENABLE_VULKAN
+        if (pass.Kind == RDGPassKind::VulkanRenderPass && !PrepareVulkanPass(execution, User(_data, pass))) return false;
+#endif
         if (pass.Kind == RDGPassKind::Raster) {
             const auto& raster = User(_data, pass);
+            for (const auto& binding : raster.LocalInputs)
+                if (!ResolveTextureView(execution, binding.Input, binding.View, true)) return false;
             for (const auto& color : raster.Colors) {
                 if (!ResolveAttachmentView(execution, color, gpu::TextureViewUsage::RenderTarget, true)) return false;
             }
@@ -2412,6 +3799,16 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
     for (const auto index : _data.ScheduledPasses) {
         auto& pass = _data.Passes[index];
         execution.Pass = &pass;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (pass.Kind == RDGPassKind::VulkanRenderPass) {
+            RDGPrepareContext context{execution};
+            for (auto& stage : User(_data, pass).Vulkan.Get()->Stages) {
+                execution.Stage = &stage;
+                if (!stage.Prepare(stage.Callback, context)) return false;
+            }
+            execution.Stage = nullptr;
+        }
+#endif
         if (!IsUpload(pass) && User(_data, pass).Prepare) {
             RADRAY_PROFILE_SCOPE_N("RadRay.RDG.PrepareBindings");
             RDGPrepareContext context{execution};
@@ -2448,24 +3845,84 @@ bool CompiledRDG::Prepare(FrameSlot& slot, RDGTransientResourcePool& pool, Stagi
 vector<string> CompiledRDG::GetRecordedPassNames() const {
     vector<string> result;
     for (const auto& group : _data.Groups)
-        for (const auto index : group.Passes) result.emplace_back(PassName(_data, _data.Passes[index]));
+        for (const auto index : group.Passes) {
+#ifdef RADRAY_ENABLE_VULKAN
+            if (group.Kind == RDGPassKind::VulkanRenderPass) {
+                for (const auto& stage : User(_data, _data.Passes[index]).Vulkan.Get()->Stages) result.emplace_back(stage.Name);
+                continue;
+            }
+#endif
+            result.emplace_back(PassName(_data, _data.Passes[index]));
+        }
     return result;
+}
+
+namespace {
+// Each multiview timestamp reserves one query per active view. Only its
+// first result is portable. Batch consecutive results into one copy.
+template <class Emit>
+uint64_t VisitTimestampRanges(const RDGData& data, Emit&& emit) noexcept {
+    uint64_t first = 0, next = 2;
+#ifdef RADRAY_ENABLE_VULKAN
+    const auto append = [&](uint32_t width) {
+        ++next;
+        if (width > 1) {
+            emit(first, next - first);
+            next += width - 1;
+            first = next;
+        }
+    };
+#endif
+    for (const auto& group : data.Groups) {
+#ifdef RADRAY_ENABLE_VULKAN
+        if (group.Kind == RDGPassKind::VulkanRenderPass) {
+            const auto& stages = User(data, data.Passes[group.Passes.front()]).Vulkan.Get()->Layout->GetDesc().Subpasses;
+            for (size_t i = 0; i < stages.size(); ++i) {
+                // The first and last timestamps are outside the render pass.
+                const auto width = stages[i].GetTimestampQueryWidth();
+                append(i ? width : 1u);
+                append(i + 1 < stages.size() ? width : 1u);
+            }
+            continue;
+        }
+#endif
+        next += 2ull * group.Passes.size();
+    }
+    emit(first, next - first);
+    return next;
+}
+}  // namespace
+
+uint64_t CompiledRDG::GetTimestampQueryCount() const noexcept {
+    return VisitTimestampRanges(_data, [](uint64_t, uint64_t) noexcept {});
+}
+
+bool CompiledRDG::ResolveTimestamps(gpu::CommandBuffer& command, gpu::QueryPool& queries, gpu::Buffer& destination) const noexcept {
+    uint64_t results = 0;
+    const auto count = VisitTimestampRanges(_data, [&](uint64_t, uint64_t size) noexcept { results += size; });
+    if (!_recorded || _recordedQueries.Get() != &queries || !queries.IsValid() || !destination.IsValid() ||
+        count > queries.GetCount() || results > destination.GetDesc().Size / sizeof(uint64_t)) return false;
+    uint64_t offset = 0;
+    VisitTimestampRanges(_data, [&](uint64_t first, uint64_t size) noexcept {
+        command.ResolveQueryData({&queries, static_cast<uint32_t>(first), static_cast<uint32_t>(size), &destination, offset});
+        offset += size * sizeof(uint64_t);
+    });
+    return true;
 }
 
 bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> passTimestamps) noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Record");
     if (!_prepared || _recordAttempted) return false;
-    if (passTimestamps) {
-        uint64_t required = 2;
-        for (const auto& group : _data.Groups) required += 2ull * group.Passes.size();
-        if (required > passTimestamps->GetCount()) return false;
-    }
+    if (passTimestamps && (!passTimestamps->IsValid() || passTimestamps->GetType() != gpu::QueryType::Timestamp ||
+                           GetTimestampQueryCount() > passTimestamps->GetCount())) return false;
     _recordAttempted = true;
     auto& execution = *_execution;
     execution.Command = &command;
     uint32_t nextQuery = 2;
-    const auto timestamp = [&](gpu::QueryPipelineStage stage) {
-        if (passTimestamps) command.WriteTimestamp({passTimestamps.Get(), stage, nextQuery++});
+    const auto timestamp = [&](gpu::QueryPipelineStage stage, uint32_t width = 1) {
+        if (!passTimestamps) return;
+        command.WriteTimestamp({passTimestamps.Get(), stage, nextQuery});
+        nextQuery += width;
     };
     if (!execution.States.GetBeginBarriers().empty()) command.ResourceBarrier(execution.States.GetBeginBarriers());
     for (const auto& group : _data.Groups) {
@@ -2478,6 +3935,10 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
         const auto endPass = [&](uint32_t index) {
             if (index != group.Passes.back()) timestamp(gpu::QueryPipelineStage::Bottom);
         };
+#ifdef RADRAY_ENABLE_VULKAN
+        for (const auto& barrier : execution.States.NativeGroupBarriers(group))
+            if (!gpu::vulkan::TextureBarrierCommandVulkan(command, barrier)) return false;
+#endif
         if (!group.Barriers.empty()) command.ResourceBarrier(group.Barriers);
         const auto& first = _data.Passes[group.Passes.front()];
         bool result = true;
@@ -2490,7 +3951,13 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
                 beginPass(index);
                 if (group.Kind == RDGPassKind::Copy) {
                     RDGCopyPassContext context{execution};
-                    result = User(_data, pass).CopyExecute.Get()(User(_data, pass).Callback.Get(), context);
+                    const auto& copy = User(_data, pass);
+                    if (copy.Snapshot) {
+                        const auto& snap = *copy.Snapshot;
+                        auto& dst = context.Resolve(snap.Destination);
+                        command.CopyTextureToTexture({.Destination = &dst, .Source = &context.Resolve(snap.Source), .SourceMipLevel = snap.Range.BaseMipLevel, .SourceArrayLayer = snap.Range.BaseArrayLayer, .Width = dst.GetDesc().Width, .Height = dst.GetDesc().Height});
+                    } else
+                        result = copy.CopyExecute.Get()(copy.Callback.Get(), context);
                 } else if (Prepared(execution, pass).ActualSize) {
                     if (!Prepared(execution, pass).Barriers.empty()) command.ResourceBarrier(Prepared(execution, pass).Barriers);
                     const auto& upload = Upload(_data, pass);
@@ -2533,6 +4000,36 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
                 if (!result) break;
             }
             command.EndComputePass(encoder.Release());
+#ifdef RADRAY_ENABLE_VULKAN
+        } else if (group.Kind == RDGPassKind::VulkanRenderPass) {
+            auto& user = User(_data, first);
+            const auto& native = *user.Vulkan.Get();
+            const gpu::vulkan::RenderPassInstanceVulkan instance{native.ExecutionLayout, native.Bound};
+            execution.Pass = &first;
+            auto encoder = gpu::vulkan::BeginRenderPassVulkan(command, {.Width = user.Width, .Height = user.Height, .Layers = user.Layers, .RenderArea = user.RenderArea, .Name = user.Name, .AllowUavWrites = group.Uav}, instance);
+            if (!encoder) return false;
+            RDGRasterPassContext context{execution, *encoder};
+            for (uint32_t i = 0; i < native.Stages.size(); ++i) {
+                const auto width = passTimestamps ? native.Layout->GetDesc().Subpasses[i].GetTimestampQueryWidth() : 1u;
+                if (i) {
+                    if (!gpu::vulkan::NextSubpassVulkan(*encoder)) {
+                        result = false;
+                        break;
+                    }
+                    timestamp(gpu::QueryPipelineStage::Top, width);
+                }
+                const auto& stage = native.Stages[i];
+                execution.Stage = &stage;
+                RADRAY_PROFILE_SCOPE_DYN(stage.Name);
+                command.PushDebugGroup(stage.Name);
+                result = stage.Record(stage.Callback, context) && gpu::vulkan::IsSubpassValidVulkan(*encoder, i);
+                command.PopDebugGroup();
+                if (!result) break;
+                if (i + 1 < native.Stages.size()) timestamp(gpu::QueryPipelineStage::Bottom, width);
+            }
+            execution.Stage = nullptr;
+            command.EndRenderPass(encoder.Release());
+#endif
         } else {
             const auto& raster = User(_data, first);
             auto encoder = command.BeginRenderPass({.Colors = group.Colors, .DepthStencil = group.Depth, .Width = raster.Width, .Height = raster.Height, .Layers = raster.Layers,
@@ -2557,8 +4054,13 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
         if (!result) return false;
     }
     RADRAY_PROFILE_PLOT("RadRay.RDG.FinalBarriers", static_cast<int64_t>(execution.States.GetFinalBarriers().size() + execution.States.GetReleaseBarriers().size()));
+#ifdef RADRAY_ENABLE_VULKAN
+    for (const auto& barrier : execution.States.GetNativeFinalBarriers())
+        if (!gpu::vulkan::TextureBarrierCommandVulkan(command, barrier)) return false;
+#endif
     if (!execution.States.GetFinalBarriers().empty()) command.ResourceBarrier(execution.States.GetFinalBarriers());
     if (!execution.States.GetReleaseBarriers().empty()) command.ResourceBarrier(execution.States.GetReleaseBarriers());
+    _recordedQueries = passTimestamps;
     _recorded = true;
     return true;
 }
@@ -2607,8 +4109,17 @@ void CompiledRDG::CommitSubmittedStates() noexcept {
         auto& resource = _data.Textures[i];
         if (!resource.Alive) continue;
         const auto& physical = execution.States.GetTexture(static_cast<uint32_t >(i));
-        if (resource.Persistent) resource.Persistent->CommitSubmittedState(physical.CurrentState);
-        if (!resource.Imported) execution.Pool.CommitTextureState(physical.Resource.Get(), physical.CurrentState);
+        const auto states = execution.States.TextureCells(static_cast<uint32_t>(i));
+        if (resource.Published) resource.Published->Publish(states);
+#ifdef RADRAY_ENABLE_VULKAN
+        if (resource.NativeBoundary) {
+            for (uint32_t cell = 0; cell < states.size(); ++cell)
+                resource.NativeCurrent[cell] = execution.States.NativeState(static_cast<uint32_t>(i), cell);
+            if (resource.NativePublished)
+                std::ranges::copy(resource.NativeCurrent, resource.NativePublished->_states.begin());
+        }
+#endif
+        if (!resource.Imported) execution.Pool._impl->CommitTextureState(physical.Resource.Get(), states, &resource);
     }
     for (size_t i = 0; i < _data.Buffers.size(); ++i) {
         auto& resource = _data.Buffers[i];
@@ -2621,12 +4132,42 @@ void CompiledRDG::CommitSubmittedStates() noexcept {
     execution.Dynamic.CommitSubmittedStates();
 }
 
+Nullable<gpu::TextureView*> RDGPrepareContext::ResolvePixelLocal(RDGPixelLocalToken token) const noexcept {
+    const auto& data = _execution.Data;
+    if (token._graph.Get() != &data || token._generation != data.Generation || token._pass >= data.Passes.size() ||
+        _execution.Pass.Get() != &data.Passes[token._pass]) return nullptr;
+    const auto& inputs = User(data, data.Passes[token._pass]).LocalInputs;
+    if (token._binding >= inputs.size()) return nullptr;
+    const auto& binding = inputs[token._binding];
+    return ResolveTextureView(_execution, binding.Input, binding.View, false);
+}
+
 RDGPrepareContext::RDGPrepareContext(detail::RDGExecution& execution) noexcept : _execution(execution) {}
+#ifdef RADRAY_ENABLE_VULKAN
+Nullable<gpu::TextureView*> RDGPrepareContext::ResolveInputAttachment(uint32_t slot) const noexcept {
+    if (!_execution.Stage || slot >= _execution.Stage.Get()->Inputs.size()) return nullptr;
+    return _execution.Stage.Get()->Inputs[slot];
+}
+Nullable<gpu::TextureView*> RDGRasterPassContext::ResolveInputAttachment(uint32_t slot) const noexcept {
+    if (!_execution.Stage || slot >= _execution.Stage.Get()->Inputs.size()) return nullptr;
+    return _execution.Stage.Get()->Inputs[slot];
+}
+#endif
 FrameSlot& RDGPrepareContext::GetSlot() noexcept { return _execution.Slot; }
 RDGBufferSlice RDGPrepareContext::ResolveBuffer(RDGBufferHandle handle) const noexcept { return radray::ResolveBuffer(_execution, handle); }
 gpu::Texture& RDGPrepareContext::Resolve(RDGTextureHandle handle) const noexcept { return ResolveTexture(_execution, handle); }
 Nullable<gpu::TextureView*> RDGPrepareContext::ResolveView(RDGTextureHandle handle, gpu::TextureViewUsage usage) const noexcept { return ResolveTextureView(_execution, handle, usage); }
 Nullable<gpu::TextureView*> RDGPrepareContext::ResolveView(RDGTextureHandle handle, const RDGTextureViewDescriptor& view) const noexcept { return ResolveTextureView(_execution, handle, view, true); }
+
+Nullable<gpu::TextureView*> RDGRasterPassContext::ResolvePixelLocal(RDGPixelLocalToken token) const noexcept {
+    const auto& data = _execution.Data;
+    if (token._graph.Get() != &data || token._generation != data.Generation || token._pass >= data.Passes.size() ||
+        _execution.Pass.Get() != &data.Passes[token._pass]) return nullptr;
+    const auto& inputs = User(data, data.Passes[token._pass]).LocalInputs;
+    if (token._binding >= inputs.size()) return nullptr;
+    const auto& binding = inputs[token._binding];
+    return ResolveTextureView(_execution, binding.Input, binding.View, false);
+}
 
 RDGRasterPassContext::RDGRasterPassContext(detail::RDGExecution& execution, gpu::GraphicsCommandEncoder& encoder) noexcept : _execution(execution), _encoder(encoder) {}
 gpu::GraphicsCommandEncoder& RDGRasterPassContext::GetEncoder() noexcept { return _encoder; }
@@ -2738,6 +4279,11 @@ RDGCopyPassBuilder& RDGCopyPassBuilder::WriteBuffer(RDGBufferHandle handle) {
 
 RDGCopyPassBuilder& RDGCopyPassBuilder::ReadTexture(RDGTextureHandle handle) {
     TextureAccess(_data, _pass, handle, gpu::TextureState::CopySource, true, false);
+    return *this;
+}
+
+RDGCopyPassBuilder& RDGCopyPassBuilder::ReadTexture(RDGTextureHandle handle, gpu::SubresourceRange range) {
+    AddTextureRange(_data, _pass, {true, handle.Index, uint32_t(gpu::TextureState::CopySource), true}, range);
     return *this;
 }
 

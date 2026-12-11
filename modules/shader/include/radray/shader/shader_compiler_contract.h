@@ -21,8 +21,8 @@ inline constexpr uint16_t kShaderDiscoveryWireSchemaVersion = 3;
 inline constexpr uint32_t kShaderContractWireMagic = 0x54434452u;  // "RDCT" in little-endian bytes.
 inline constexpr uint16_t kShaderContractWireSchemaVersion = 1;
 inline constexpr uint16_t kShaderCompilerAbiVersion = 6;
-inline constexpr uint16_t kShaderMetadataSchemaVersion = 10;
-inline constexpr uint64_t kShaderToolchainIdentity = 0x00000000010a0219ull;
+inline constexpr uint16_t kShaderMetadataSchemaVersion = 11;
+inline constexpr uint64_t kShaderToolchainIdentity = 0x00000000010a021aull;
 inline constexpr uint32_t kShaderNoType = 0xffffffffu;
 inline constexpr uint32_t kShaderNoSampler = 0xffffffffu;
 inline constexpr uint32_t kShaderTypeFlagRowMajor = 0x1u;
@@ -177,6 +177,9 @@ struct ShaderArtifactBindingRecord {
     // Lane-local root struct that owns this declaration's CPU payload.
     uint32_t TypeIndex{kShaderNoType};
     uint32_t BufferByteSize{0};
+    std::optional<uint32_t> InputAttachmentIndex{};
+    ShaderScalarKind InputScalarKind{ShaderScalarKind::None};
+    bool MultisampledInput{false};
 };
 
 struct ShaderArtifactTypeRecord {
@@ -349,6 +352,7 @@ struct CompileTargetLane {
 using DiscoveryResult = DiagnosticResult<ShaderContract>;
 using CompileVariantResult = DiagnosticResult<vector<CompileTargetLane>>;
 
+uint64_t ShaderToolchainIdentityForSchema(uint16_t schema) noexcept;
 bool IsLogicalSourceName(std::string_view sourceName) noexcept;
 
 bool HasDuplicateNames(const vector<Define>& values) noexcept;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -246,6 +247,12 @@ struct RDGAccess {
     bool Read{false};
     bool Write{false};
     bool Preserve{false};
+    uint32_t Cell{0};
+    gpu::ShaderStages Stages{};
+    bool Discard{false};
+    bool Local{false};
+    bool WholeShaderView{false};
+    bool RenderAttachment{false};
 };
 
 class RDGAccessTable {
@@ -256,8 +263,8 @@ public:
     RDGAccessTable(const RDGAccessTable&) = delete;
     RDGAccessTable& operator=(const RDGAccessTable&) = delete;
 
-    Nullable<RDGAccess*> Find(bool texture, uint32_t index) noexcept;
-    Nullable<const RDGAccess*> Find(bool texture, uint32_t index) const noexcept;
+    Nullable<RDGAccess*> Find(bool texture, uint32_t index, uint32_t cell = 0) noexcept;
+    Nullable<const RDGAccess*> Find(bool texture, uint32_t index, uint32_t cell = 0) const noexcept;
     std::pair<RDGAccess*, bool> FindOrEmplace(const RDGAccess& access);
 
     std::pmr::vector<RDGAccess> Accesses;
@@ -291,6 +298,8 @@ RDGDeviceConstraints QueryRDGDeviceConstraints(const gpu::Device& device) noexce
 class RDGPassHandle {
 public:
     uint32_t Index{std::numeric_limits<uint32_t>::max()};
+    Nullable<const detail::RDGData*> Graph{nullptr};
+    uint64_t Generation{};
     constexpr bool IsValid() const noexcept { return Index != std::numeric_limits<uint32_t>::max(); }
     friend constexpr bool operator==(RDGPassHandle, RDGPassHandle) = default;
 };
@@ -300,6 +309,19 @@ public:
     uint32_t Index{std::numeric_limits<uint32_t>::max()};
     constexpr bool IsValid() const noexcept { return Index != std::numeric_limits<uint32_t>::max(); }
     friend constexpr bool operator==(RDGTextureHandle, RDGTextureHandle) = default;
+};
+
+class RDGPixelLocalToken {
+public:
+    RDGPixelLocalToken() noexcept = default;
+
+private:
+    friend class RDGRasterPassBuilder;
+    friend class RDGPrepareContext;
+    friend class RDGRasterPassContext;
+    Nullable<const detail::RDGData*> _graph{nullptr};
+    uint64_t _generation{};
+    uint32_t _pass{}, _binding{};
 };
 
 class RDGBufferHandle {
@@ -312,6 +334,7 @@ public:
 struct RDGTransientTextureAllocation {
     Nullable<gpu::Texture*> Texture{nullptr};
     gpu::TextureState LastState{gpu::TextureState::Undefined};
+    std::span<const TextureSubresourceState> Subresources{};
 };
 
 struct RDGTransientBufferAllocation {
@@ -334,16 +357,23 @@ public:
     RDGTransientTextureAllocation AcquireTexture(const gpu::TextureDescriptor& desc);
     RDGTransientBufferAllocation AcquireBuffer(const gpu::BufferDescriptor& desc);
     void CommitTextureState(gpu::Texture* texture, gpu::TextureState finalState) noexcept;
+    void CommitTextureState(gpu::Texture* texture, std::span<const TextureSubresourceState> states) noexcept;
     void CommitBufferState(gpu::Buffer* buffer, gpu::BufferStates finalState) noexcept;
     Nullable<gpu::TextureView*> AcquireTextureView(const gpu::TextureViewDescriptor& desc);
 
 private:
+    friend struct detail::RDGExecution;
+    friend class CompiledRDG;
     class Impl;
     unique_ptr<Impl> _impl;
 };
 
 class RDGPrepareContext final {
 public:
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<gpu::TextureView*> ResolveInputAttachment(uint32_t slot) const noexcept;
+#endif
+    Nullable<gpu::TextureView*> ResolvePixelLocal(RDGPixelLocalToken token) const noexcept;
     explicit RDGPrepareContext(detail::RDGExecution& execution) noexcept;
     FrameSlot& GetSlot() noexcept;
     RDGBufferSlice ResolveBuffer(RDGBufferHandle handle) const noexcept;
@@ -357,6 +387,10 @@ private:
 
 class RDGRasterPassContext final {
 public:
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<gpu::TextureView*> ResolveInputAttachment(uint32_t slot) const noexcept;
+#endif
+    Nullable<gpu::TextureView*> ResolvePixelLocal(RDGPixelLocalToken token) const noexcept;
     gpu::GraphicsCommandEncoder& GetEncoder() noexcept;
     uint64_t GetFrameId() const noexcept;
     uint32_t GetSlotIndex() const noexcept;
@@ -407,9 +441,23 @@ private:
     detail::RDGExecution& _execution;
 };
 
+#ifdef RADRAY_ENABLE_VULKAN
+namespace gpu::vulkan {
+class RenderPassLayoutVulkan;
+}
+class RDGVulkanRenderPassBuilder;
+struct RDGVulkanTextureDescriptor;
+struct RDGVulkanTextureImportDescriptor;
+#endif
+
 class RDGRasterPassBuilder final {
 public:
     RDGPassHandle GetHandle() const noexcept;
+    // The slice names one mip and one layer. An omitted layer count selects one.
+    RDGPixelLocalToken ReadPixelLocal(RDGTextureHandle texture, RDGAttachmentSlice slice = {0, 0, 1});
+    RDGPixelLocalToken ReadPixelLocalSnapshot(RDGTextureHandle texture, RDGAttachmentSlice slice = {0, 0, 1});
+    RDGRasterPassBuilder& WriteColor(uint32_t slot, RDGPixelLocalToken snapshot, gpu::LoadAction load = gpu::LoadAction::Load,
+                                     gpu::StoreAction store = gpu::StoreAction::Store, gpu::ColorClearValue clear = {});
     RDGRasterPassBuilder& SetRenderArea(Rect area);
     RDGRasterPassBuilder& UseMeshPass(MeshPassId pass);
     RDGRasterPassBuilder& ReadBuffer(RDGBufferHandle handle, gpu::BufferStates state);
@@ -441,6 +489,7 @@ public:
 
 private:
     friend class RDGBuilder;
+    RDGPixelLocalToken DeclarePixelLocal(RDGTextureHandle texture, RDGAttachmentSlice slice, bool snapshot);
     RDGRasterPassBuilder(detail::RDGData& data, uint32_t pass) noexcept;
     detail::RDGData& _data;
     uint32_t _pass;
@@ -468,6 +517,7 @@ class RDGCopyPassBuilder final {
 public:
     RDGPassHandle GetHandle() const noexcept;
     RDGCopyPassBuilder& ReadTexture(RDGTextureHandle handle);
+    RDGCopyPassBuilder& ReadTexture(RDGTextureHandle handle, gpu::SubresourceRange range);
     RDGCopyPassBuilder& WriteTexture(RDGTextureHandle handle);
     RDGCopyPassBuilder& ReadBuffer(RDGBufferHandle handle);
     RDGCopyPassBuilder& WriteBuffer(RDGBufferHandle handle);
@@ -529,9 +579,12 @@ public:
     // 失败使本帧不可恢复；不支持重试、状态回滚或部分提交。
     ~CompiledRDG() noexcept;
     bool Prepare(FrameSlot& slot, RDGTransientResourcePool& transientPool, StagingBufferPool& stagingPool, DynamicBufferArena& dynamicArena) noexcept;
-    // 计时查询 0/1 保留给整帧，之后按实际 GPU 录制顺序每个 Pass 两项。
     vector<string> GetRecordedPassNames() const;
+    // 查询 0/1 留给整帧。多视图可能占用额外的查询槽。
+    uint64_t GetTimestampQueryCount() const noexcept;
     bool Record(gpu::CommandBuffer& commandBuffer, Nullable<gpu::QueryPool*> passTimestamps = nullptr) noexcept;
+    // 按整帧和 GetRecordedPassNames 的顺序紧密写入每对起止时间戳，跳过多视图的额外槽位。
+    bool ResolveTimestamps(gpu::CommandBuffer& command, gpu::QueryPool& queries, gpu::Buffer& destination) const noexcept;
     RDGSubmitPlan CreateSubmitPlan(std::span<gpu::CommandBuffer* const> cmdBuffers) const;
     void CommitSubmittedStates() noexcept;
 
@@ -543,6 +596,7 @@ private:
     };
     detail::RDGData& _data;
     unique_ptr<detail::RDGExecution, ExecutionDeleter> _execution;
+    Nullable<gpu::QueryPool*> _recordedQueries{nullptr};
     bool _prepareAttempted{false}, _prepared{false}, _recordAttempted{false}, _recorded{false}, _committed{false};
 };
 
@@ -566,6 +620,8 @@ struct RDGTextureImportDescriptor {
     std::optional<RDGFenceSync> WaitFence{};
     std::optional<RDGFenceSync> SignalFence{};
     RDGExternalOwnership Ownership{};
+    // Borrowed until submission. Initial states are snapshotted during import.
+    Nullable<TextureStateTable*> Subresources{nullptr};
 };
 
 struct RDGBufferUploadDestination {
@@ -621,8 +677,10 @@ public:
     RDGBufferHandle CreateDynamicBuffer(const RDGDynamicBufferDescriptor& desc, RDGUploadSource source);
     RDGBufferHandle ImportPersistentBorrowed(GpuBuffer& buffer);
     RDGTextureHandle ImportPersistentBorrowed(GpuTexture& texture);
+    RDGTextureHandle ImportPersistentBorrowed(GpuTexture& texture, std::optional<gpu::TextureState> finalState);
     RDGBufferHandle ImportPersistentOwned(const IntrusivePtr<GpuBuffer>& buffer);
     RDGTextureHandle ImportPersistentOwned(const IntrusivePtr<GpuTexture>& texture);
+    RDGTextureHandle ImportPersistentOwned(const IntrusivePtr<GpuTexture>& texture, std::optional<gpu::TextureState> finalState);
     RDGPassHandle CopyBuffer(RDGBufferHandle src, uint64_t srcOffset, RDGBufferHandle dst, uint64_t dstOffset, uint64_t size);
     RDGPassHandle UploadBuffer(RDGBufferHandle dst, uint64_t dstOffset, RDGUploadSource source);
     // 同一调用内发往同一目标缓冲的区间不得重叠；source 字节按 destinations 中各区间顺序紧密排列。
@@ -630,11 +688,27 @@ public:
     RDGPassHandle UploadTexture(RDGTextureHandle dst, const gpu::TextureRegion2D& region, RDGTextureUploadSource source);
     void AddOrderDependency(RDGPassHandle before, RDGPassHandle after);
     void AddOrderBarrier(RDGPassHandle barrier);
+#ifdef RADRAY_ENABLE_VULKAN
+    // Include <radray/runtime/rdg_vulkan.h> to build an explicit Vulkan pass.
+    RDGTextureHandle CreateVulkanTexture(const RDGVulkanTextureDescriptor& desc);
+    RDGTextureHandle ImportVulkanTexture(const RDGVulkanTextureImportDescriptor& desc);
+    template <class Setup>
+    requires std::invocable<Setup&, RDGVulkanRenderPassBuilder&>
+    RDGPassHandle AddVulkanRenderPass(std::string_view name, shared_ptr<const gpu::vulkan::RenderPassLayoutVulkan> layout, Setup&& setup);
+#endif
     void MarkOutput(RDGTextureHandle texture);
     void MarkOutput(RDGBufferHandle buffer);
 
     template <class T>
     RDGRasterPassBuilder AddRasterPass(std::string_view name, T data,
+                                       bool (*record)(const T&, RDGRasterPassContext&) noexcept,
+                                       std::type_identity_t<Nullable<bool (*)(T&, RDGPrepareContext&) noexcept>> prepare = nullptr) {
+        return AddRasterPass(name, std::move(data), [](RDGRasterPassBuilder&, T&) {}, record, prepare);
+    }
+
+    template <class T, class Setup>
+    requires std::invocable<Setup&, RDGRasterPassBuilder&, T&>
+    RDGRasterPassBuilder AddRasterPass(std::string_view name, T data, Setup&& setup,
                                        bool (*record)(const T&, RDGRasterPassContext&) noexcept,
                                        std::type_identity_t<Nullable<bool (*)(T&, RDGPrepareContext&) noexcept>> prepare = nullptr) {
         class Callback {
@@ -655,7 +729,9 @@ public:
                 return cb.Record(cb.Data, context); }, [](void* value, RDGPrepareContext& context) noexcept {
                 auto& cb = *static_cast<Callback*>(value);
                 return !cb.Prepare || cb.Prepare.Get()(cb.Data, context); });
-        return {_data, index};
+        RDGRasterPassBuilder builder{_data, index};
+        setup(builder, instance->Data);
+        return builder;
     }
 
     template <class T>

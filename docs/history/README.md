@@ -2,8 +2,13 @@
 
 本目录保存已归档的计划、设计快照、实验数据与验收记录。
 
+- [RDG 显式 Vulkan RenderPass 与 Subpass 的实现、验收与实测](2026-12-12-rdg-explicit-vulkan-renderpass.md)
+- [RDG 的 Vulkan 原生 subpass 实施计划与实测结果](2026-12-12-rdg-vulkan-subpass-plan.md)
+
 | 历史资料 | 记录范围 |
 |---|---|
+| [RadRay 像素局部读取与五步 OIT 基线实施计划](2026-12-11-rdg-pixel-local-plan.md) | 2026-12-11，基于 `3347ad18` 定稿。涵盖深度共绑、按切片发布状态、Snapshot 的 Load/Clear 契约、五步负载的数值容差与 RTX 3060 双后端验收门禁。 |
+| [像素局部读取与五步 OIT 基线](2026-12-11-rdg-pixel-local.md) | 2026-12-11，双后端深度共绑、RDG 分片状态交接、颜色 Snapshot、数值验收和 RTX 3060 的 [32 组原始采样](2026-12-11-rdg-pixel-local.csv)。 |
 | [Runtime 职责边界清理、RDG 传输原语补齐与单元素绘制收敛计划](2026-12-08-runtime-boundary-cleanup-and-rdg-transfer-plan.md) | 2026-12-08，基于 `develop` 基线 `34081d8b` 经 `/grill-me` 边界对齐定稿并完成落地验证（`B1`～`B3`）：彻底移除侵入上游的 `geometry_buffer_pool`（保留 `BestFitAllocator` 与 `GpuBuffer` 通用原语）；在 `RDGBuilder` 补齐一等 `CopyBuffer` 与基于 `StagingBufferPool` 的多目标区间打包上传 `UploadBuffers`（含屏障重叠追踪与双后端 GPU 回读测试）；将 `MeshBatch` / `MeshDrawCommand` / `Scene` / `MeshPassProcessor` 收敛为纯 `1 Batch = 1 Command = 1 Draw` 单元素模型，彻底删除 7 面多元素扩展、延迟实例流与 CPU Indirect 构建/提交辅助及 `test_mdi_gpu.cpp` |
 | [低层 `gpu::SwapChain` 去契约化与 `SurfacePresenter` 跨平台帧事务重设计计划](2026-12-04-minimal-swapchain-and-surface-presenter-redesign-plan.md) | 2026-12-04，基于 `develop` 基线 `6e01d00b`（保留已落地的读回池 8 帧淘汰与几何池阶梯扩页）经 `/grill-me` 与跨平台 WSI 规范核查定稿（归档时尚未改源码）：将 `gpu::SwapChain` 回退为「公共参数 + 平台专属子 descriptor、仅保留 `Acquire`/`Present`」的无契约薄包装并移除 `rhi_validation` 交换链状态机；删除 `FrameScheduler` / `FramePipeline` / `RenderGraphFramePipeline` 中的全部 Presenter 虚函数耦合，从头设计基于显式 `SurfaceFrame` 四步事务流（`AcquireFrame → ImportToGraph → RunFrame → Present/Abort → 自包含 Shutdown`）与按代数/事务三元账本的 `SurfacePresenter`，在内部按 `Win32+D3D12`（队尾专用 Fence 根治 `#921`、`DXGI_PRESENT_TEST`、延迟令牌守恒、原地 `ResizeBuffers`）与 `Vulkan (Win32/X11/Wayland)`（`OUT_OF_DATE` 不对称入队与 `presentFence` 追踪、未提交 `acquire` 空批排空、Wayland 抑制连续 `SUBOPTIMAL` 重建）自治实现（`P1`～`P4`） |
 | [SurfacePresenter 跨平台 WSI 帧事务与安全退役调研报告](2026-12-04-surface-presenter-wsi-research.md) | 2026-12-04，配套重设计计划的规范与主流引擎实现核查归档（含 [HTML 排版附件](2026-12-04-surface-presenter-wsi-research.html)）：覆盖 `Win32+D3D12`（`Present` 返回码、`DXGI_STATUS_OCCLUDED` 与 `DXGI_PRESENT_TEST`、Frame Latency Waitable Object 令牌账本、原地 `ResizeBuffers` 与 `#921` 队尾围栏）、`Vulkan 1.2+`（`Acquire` 与 `Present` 的 `OUT_OF_DATE` 不对称入队语义、未提交 `acquire` 取消退路、`oldSwapchain` 一次性退役、`swapchainMaintenance1` 逐笔 `VkFence` 与 `present_wait2` VUID 10817）、`Win32 / X11 / Wayland` 尺寸主权与隐藏重显握手，以及原生 `CAMetalLayer` 四步接口兼容性矩阵 |

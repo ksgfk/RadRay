@@ -118,7 +118,7 @@ Nullable<IntrusivePtr<GpuTexture>> GpuTexture::Create(gpu::Device& device, const
 }
 
 GpuTexture::GpuTexture(const GpuTextureDescriptor& desc, unique_ptr<gpu::Texture> texture, unique_ptr<gpu::TextureView> view) noexcept
-    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)) {}
+    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)), _submittedStates(_texture->GetDesc()) {}
 
 GpuTexture::~GpuTexture() noexcept = default;
 gpu::Texture* GpuTexture::GetTexture() const noexcept { return _texture.get(); }
@@ -159,8 +159,10 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
 }
 const GpuTextureDescriptor& GpuTexture::GetDesc() const noexcept { return _desc; }
 
-gpu::TextureState GpuTexture::GetSubmittedState() const noexcept { return _submittedState; }
-void GpuTexture::CommitSubmittedState(gpu::TextureState state) noexcept { _submittedState = state; }
+TextureStateTable& GpuTexture::GetSubmittedStates() noexcept { return _submittedStates; }
+const TextureStateTable& GpuTexture::GetSubmittedStates() const noexcept { return _submittedStates; }
+gpu::TextureState GpuTexture::GetSubmittedState() const noexcept { return _submittedStates.UniformState(); }
+void GpuTexture::CommitSubmittedState(gpu::TextureState state) noexcept { _submittedStates.SetAll({state, {}, state != gpu::TextureState::Undefined}); }
 RDGTextureHandle ImportPersistentBorrowed(RDGBuilder& graph, GpuTexture& texture) { return graph.ImportPersistentBorrowed(texture); }
 RDGTextureHandle ImportPersistentOwned(RDGBuilder& graph, const IntrusivePtr<GpuTexture>& texture) { return graph.ImportPersistentOwned(texture); }
 

@@ -58,6 +58,20 @@ TEST(ShaderLayout, FamilyRoundTripsJsonAndBinaryWithTargetInterfaces) {
     EXPECT_EQ(shader::WriteShaderFamilyLayoutBinary(decodedBinary), binary);
 }
 
+TEST(ShaderLayout, InputAttachmentMappingRoundTripsJsonAndBinary) {
+    shader::ShaderPipelineLayoutDesc layout;
+    const gpu::BindingDescriptor input{.BindingId = 7, .Kind = gpu::BindingKind::Texture, .Stages = gpu::ShaderStage::Pixel, .Vulkan = gpu::VulkanBindingDescriptor{.Set = 0, .Binding = 3, .InputAttachmentIndex = 1, .InputType = gpu::VulkanBindingDescriptor::InputAttachmentType::Uint, .MultisampledInput = true}};
+    layout.Groups.push_back({"GBuffer", 0, {{"Samples", input}}});
+    const auto json = shader::WriteShaderPipelineLayoutJson(layout);
+    const auto bytes = shader::WriteShaderPipelineLayoutBinary(layout);
+    ASSERT_TRUE(json && bytes);
+    shader::ShaderPipelineLayoutDesc fromJson, fromBinary;
+    ASSERT_TRUE(shader::ReadShaderPipelineLayoutJson(*json, fromJson));
+    ASSERT_TRUE(shader::ReadShaderPipelineLayoutBinary(*bytes, fromBinary));
+    EXPECT_EQ(fromJson.Groups, layout.Groups);
+    EXPECT_EQ(fromBinary.Groups, layout.Groups);
+}
+
 TEST(ShaderLayout, ReadsBaselineMatrixLayout) {
     constexpr uint8_t baseline[]{
         0x52, 0x52, 0x53, 0x4c, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,

@@ -218,9 +218,13 @@ std::pair<bool, std::string_view> ValidateTextureReadbackRegion(
 }
 
 bool IsValidTextureSupportQuery(const TextureSupportQuery& query) noexcept {
+    return query.Usage && AreTexturePropertiesCompatible(query);
+}
+
+bool AreTexturePropertiesCompatible(const TextureSupportQuery& query) noexcept {
     if (!EnumContains(query.Dimension) || query.Dimension == TextureDimension::UNKNOWN ||
         !EnumContains(query.Format) || query.Format == TextureFormat::UNKNOWN ||
-        !query.Usage || (query.Usage.value() & ~uint32_t{127}) != 0) {
+        (query.Usage.value() & ~((static_cast<uint32_t>(TextureUse::UnorderedAccess) << 1) - 1)) != 0) {
         return false;
     }
     const bool depthUsage = bool(query.Usage & (TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite));
@@ -257,6 +261,11 @@ std::pair<bool, string> ValidateTextureDescriptor(
     if (!IsValidTextureSupportQuery({desc.Dim, desc.Format, desc.Usage})) {
         return {false, "Dimension, Format or Usage is invalid or incompatible"};
     }
+    return ValidateTextureAllocation(desc, capabilities, support);
+}
+
+std::pair<bool, string> ValidateTextureAllocation(
+    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
     if (desc.Memory != MemoryType::DeviceLocal || (desc.Hints & ~ResourceHints{ResourceHint::Dedicated})) {
         return {false, "Texture Memory must be Device; only the Dedicated allocation hint is supported"};
     }

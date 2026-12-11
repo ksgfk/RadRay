@@ -1,5 +1,18 @@
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/runtime/rdg_vulkan.h>
+#if defined(VOLK_H_) || defined(AMD_VULKAN_MEMORY_ALLOCATOR_H)
+#error "The explicit RDG layout API should only require core Vulkan declarations"
+#endif
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#endif
+
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
+#include <filesystem>
+#include <tuple>
+
+#include <radray/file.h>
+#include <radray/shader/client.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 #include <radray/runtime/gpu_resource.h>
@@ -166,6 +179,1285 @@ TEST_P(RDGQueueSyncTest, SecondQueueReadsColorAfterResourceFenceAndSignalsComple
 }
 INSTANTIATE_TEST_SUITE_P(Backends, RDGQueueSyncTest, testing::ValuesIn(gpu::test::AllBackends), gpu::test::BackendParamName);
 
+struct PixelLocalProgram {
+    unique_ptr<Shader> Vertex, Pixel;
+    unique_ptr<BindingGroupLayout> Group;
+    unique_ptr<PipelineLayout> Layout;
+#ifdef RADRAY_ENABLE_VULKAN
+    std::optional<vulkan::SubpassTargetVulkan> Target;
+#endif
+    unique_ptr<GraphicsPipelineState> Pipeline;
+};
+
+void CreateArrayProgram(Device& device, const shader::Client& compiler, uint32_t step, TextureFormat depthFormat, uint32_t samples, PixelLocalProgram& program) {
+    const auto library = std::filesystem::path{RADRAY_SHADERLIB_DIR};
+    const auto bytes = ReadBinaryFile(library.parent_path() / "modules/runtime/tests/pixel_local_array.hlsl");
+    ASSERT_TRUE(bytes);
+    const array includes{library};
+    vector<shader::Define> defines{{"STEP", radray::format("{}", step)}, {"SAMPLES", radray::format("{}", samples)}};
+    const bool d3d = device.GetBackend() == GpuBackend::D3D12;
+    const auto target = d3d ? shader::ShaderTargetMask::DXIL : shader::ShaderTargetMask::SPIRV;
+    if (step >= 3) defines.push_back({"RR_NATIVE_PIXEL_LOCAL", "1"});
+    const auto contract = compiler.DiscoverSourceContract({"pixel_local_array.hlsl", *bytes, defines, target}, includes);
+    ASSERT_TRUE(contract.Succeeded()) << contract.Diagnostics;
+    const auto result = compiler.CompileVariant({.SourceName = "pixel_local_array.hlsl", .RootSource = *bytes, .Defines = defines, .Assignments = {}, .Targets = target, .ExpectedContract = contract.Value->Hash}, includes);
+    ASSERT_TRUE(result.Succeeded()) << result.Diagnostics;
+    for (const auto& entry : result.Value->front().Stages) {
+        const bool vs = entry.Stage == shader::ShaderStage::Vertex;
+        auto shader = device.CreateShader({entry.Bytecode, d3d ? ShaderBlobCategory::DXIL : ShaderBlobCategory::SPIRV, vs ? ShaderStage::Vertex : ShaderStage::Pixel});
+        ASSERT_TRUE(shader);
+        (vs ? program.Vertex : program.Pixel) = shader.Release();
+    }
+    vector<BindingDescriptor> bindings;
+    const uint32_t count = step == 0 ? 0 : (step == 1 || step == 4) ? 2
+                                                                    : 1;
+    for (uint32_t i = 0; i < count; ++i) bindings.push_back({.BindingId = i, .Kind = BindingKind::Texture, .Stages = ShaderStage::Pixel, .D3D12 = D3D12BindingDescriptor{BindingRegisterClass::SRV, i}, .Vulkan = VulkanBindingDescriptor{0, i}});
+    if (step == 3) {
+        bindings.front().Vulkan->InputAttachmentIndex = 0;
+        bindings.front().Vulkan->MultisampledInput = samples > 1;
+    } else if (step == 4) {
+        bindings[0].Vulkan = VulkanBindingDescriptor{.Binding = 3, .InputAttachmentIndex = 0};
+        bindings[1].Vulkan = VulkanBindingDescriptor{.Binding = 7, .InputAttachmentIndex = 2, .InputType = VulkanBindingDescriptor::InputAttachmentType::Uint};
+    }
+    vector<PipelineLayoutGroupDescriptor> groups;
+    if (count) {
+        auto group = device.CreateBindingGroupLayout({bindings});
+        ASSERT_TRUE(group);
+        program.Group = group.Release();
+        groups.push_back({0, program.Group.get()});
+    }
+    auto layout = device.CreatePipelineLayout({groups});
+    ASSERT_TRUE(layout);
+    program.Layout = layout.Release();
+    auto primitive = PrimitiveState::Default();
+    primitive.Cull = CullMode::None;
+    primitive.UnclippedDepth = false;
+    auto multi = MultiSampleState::Default();
+    multi.Count = step == 2 ? 1 : samples;
+    const auto color = ColorTargetState::Default(TextureFormat::RGBA8_UNORM);
+    std::optional<DepthStencilState> depth;
+    if (step < 2) {
+        depth = DepthStencilState::Default();
+        depth->Format = depthFormat;
+        depth->DepthTestEnable = true;
+        depth->DepthWriteEnable = step == 0;
+        depth->DepthCompare = step == 0 ? CompareFunction::Always : CompareFunction::LessEqual;
+        if (step == 1 && GetTextureFormatAspects(depthFormat).HasFlag(TextureAspect::Stencil)) {
+            depth->Stencil = StencilState::Default();
+            depth->Stencil->Front.PassOp = depth->Stencil->Back.PassOp = StencilOperation::Replace;
+        }
+    }
+    GraphicsPipelineStateDescriptor desc{.PipelineLayout = program.Layout.get(), .VS = ShaderEntry{program.Vertex.get(), "VSMain"}, .PS = ShaderEntry{program.Pixel.get(), "PSMain"}, .Primitive = primitive, .DepthStencil = depth, .MultiSample = multi, .ColorTargets = {&color, 1}};
+    Nullable<unique_ptr<GraphicsPipelineState>> pipeline = nullptr;
+#ifdef RADRAY_ENABLE_VULKAN
+    if (program.Target)
+        pipeline = vulkan::CreateGraphicsPipelineStateVulkan(device, desc, *program.Target);
+    else
+#endif
+        pipeline = device.CreateGraphicsPipelineState(desc);
+    ASSERT_TRUE(pipeline);
+    program.Pipeline = pipeline.Release();
+}
+
+#ifdef RADRAY_ENABLE_VULKAN
+class VulkanRDGTest : public gpu::test::GpuTest {};
+
+bool RecordEmptySubpass(const uint32_t&, RDGRasterPassContext&) noexcept {
+    return true;
+}
+
+static_assert(!std::is_copy_constructible_v<RDGVulkanRenderPassBuilder> && !std::is_move_constructible_v<RDGVulkanRenderPassBuilder>);
+static_assert(!std::is_copy_constructible_v<RDGVulkanSubpassBuilder> && !std::is_move_constructible_v<RDGVulkanSubpassBuilder>);
+
+class VulkanBoundaryTest : public gpu::test::GpuTest {
+protected:
+    void Readback(vulkan::DependencyModeVulkan mode, bool dependency);
+    void Multiview(bool finalState, bool sparse = false);
+    void Snapshot(bool live);
+    void Timestamp(bool recorded);
+    void StoreToCompute(vulkan::DependencyModeVulkan mode);
+};
+
+void VulkanBoundaryTest::Multiview(bool finalState, bool sparse) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    const auto layers = sparse ? 3u : 2u;
+    const auto image = device->CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = 8, .Height = 8, .DepthOrArraySize = layers, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget | TextureUse::CopySource | TextureUse::Resource}).Unwrap();
+    TextureStateTable states{image->GetDesc()};
+    const RenderPassDescriptionVulkan desc{.Attachments = {{.Format = fmt, .Load = LoadAction::Clear, .Initial = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}},
+                                           .Subpasses = {{.Colors = {{0}}, .ViewMask = 1}, {.ViewMask = 1u << (layers - 1)}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP();
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.ImportTexture({.Target = image.get(), .FinalState = finalState ? std::optional{TextureState::ShaderRead} : std::nullopt, .Subresources = &states});
+        graph.AddClearColor(texture, {}, RDGAttachmentSlice{0, 1, layers - 1});
+        const auto pass = graph.AddVulkanRenderPass("two masks", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture, {0, 0, layers}).NeverCull();
+            group.AddSubpass("write", 0u, RecordEmptySubpass);
+            group.AddSubpass("other", 0u, RecordEmptySubpass);
+        });
+        graph.AddOrderBarrier(pass);
+        graph.MarkOutput(texture);
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_TRUE(states.Get(0, 0, TextureAspect::Color)->State == (finalState ? TextureState::ShaderRead : TextureState::CopySource));
+    if (sparse) {
+        EXPECT_TRUE(states.Get(0, 1, TextureAspect::Color)->Defined);
+        EXPECT_TRUE(states.Get(0, 1, TextureAspect::Color)->State == TextureState::RenderTarget);
+    }
+    EXPECT_TRUE(states.Get(0, layers - 1, TextureAspect::Color)->Defined);
+    EXPECT_TRUE(states.Get(0, layers - 1, TextureAspect::Color)->State == (finalState ? TextureState::ShaderRead : TextureState::CopySource));
+}
+
+TEST_F(VulkanBoundaryTest, TwoViewMasks) { Multiview(false); }
+TEST_F(VulkanBoundaryTest, TwoViewMasksThenRead) { Multiview(true); }
+
+TEST_F(VulkanBoundaryTest, SparseTransitionMaskLeavesTheHoleInItsOriginalLayout) { Multiview(false, true); }
+
+TEST_F(VulkanBoundaryTest, UnusedSlot) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    const auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
+    TextureStateTable states{image->GetDesc()};
+    auto sampledDesc = image->GetDesc();
+    sampledDesc.Usage = TextureUse::Resource;
+    auto sampled = device->CreateTexture(sampledDesc).Unwrap();
+    RDGVulkanTextureStateTable sampledStates{sampledDesc};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = fmt, .Initial = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+                                                                           {.Format = fmt, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                           .Subpasses = {{}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.ImportTexture({.Target = image.get(), .Subresources = &states});
+        const auto unused = graph.ImportVulkanTexture({sampled.get(), &sampledStates});
+        graph.AddClearColor(texture, {});
+        const auto pass = graph.AddVulkanRenderPass("unused", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture).BindAttachment(1, unused).NeverCull();
+            group.AddSubpass("none", 0u, RecordEmptySubpass);
+        });
+        graph.AddOrderBarrier(pass);
+        graph.MarkOutput(texture);
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_TRUE(states.Get(0, 0, TextureAspect::Color)->State == TextureState::CopySource);
+    EXPECT_TRUE(states.Get(0, 0, TextureAspect::Color)->Defined);
+    EXPECT_EQ(sampledStates.Get(0, 0, TextureAspect::Color)->Layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_FALSE(sampledStates.Get(0, 0, TextureAspect::Color)->Defined);
+}
+
+void VulkanBoundaryTest::Readback(vulkan::DependencyModeVulkan mode, bool dependency) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc{.Attachments = {{.Format = fmt, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}},
+                                     .Subpasses = {{.Colors = {{0}}}},
+                                     .Mode = mode};
+    if (dependency) desc.Dependencies.push_back({0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT});
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    AsyncReadbackQueue readbacks{*device};
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget | TextureUse::CopySource});
+        graph.AddVulkanRenderPass("source", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture);
+            group.AddSubpass("clear", 0u, RecordEmptySubpass);
+        });
+        EXPECT_TRUE(readbacks.EnqueueTexture(graph, 1, texture));
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+}
+
+TEST_F(VulkanBoundaryTest, ManualToCopy) { Readback(vulkan::DependencyModeVulkan::Manual, false); }
+TEST_F(VulkanBoundaryTest, AutoToCopy) { Readback(vulkan::DependencyModeVulkan::Automatic, false); }
+TEST_F(VulkanBoundaryTest, ManualToCopyWithDependency) { Readback(vulkan::DependencyModeVulkan::Manual, true); }
+
+TEST_F(VulkanBoundaryTest, RejectLateStageMutation) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    const auto layout = RenderPassLayoutVulkan::Create(*device, {.Subpasses = {{}}}).Unwrap();
+    RDGBuilder graph{slot};
+    graph.AddVulkanRenderPass("test", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.SetExtent(4, 4).NeverCull().AddSubpass("ok", 0u, [&](RDGVulkanSubpassBuilder&, uint32_t&) { group.AddSubpass("reentrant", 1u, RecordEmptySubpass); }, RecordEmptySubpass);
+    });
+    EXPECT_FALSE(graph.Compile());
+}
+
+TEST_F(VulkanBoundaryTest, RejectsMissingRecordCallbackBeforePrepare) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto frames = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    RDGBuilder graph{frames->BeginFrame()};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Subpasses = {{}}}).Unwrap();
+    graph.AddVulkanRenderPass("missing callback", layout, [](RDGVulkanRenderPassBuilder& group) {
+        group.SetExtent(4, 4).NeverCull().AddSubpass("empty", 0u, static_cast<decltype(&RecordEmptySubpass)>(nullptr));
+    });
+    EXPECT_FALSE(graph.Compile());
+}
+
+TEST_F(VulkanBoundaryTest, RejectLateResourceMutation) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    const auto layout = RenderPassLayoutVulkan::Create(*device, {.Subpasses = {{}}}).Unwrap();
+    RDGBuilder graph{slot};
+    const auto buffer = graph.CreateBuffer({.Size = 64, .Usage = BufferUse::Resource});
+    graph.AddVulkanRenderPass("test", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.SetExtent(4, 4).NeverCull().AddSubpass("uninitialized", 0u, [&](RDGVulkanSubpassBuilder& sub, uint32_t&) { sub.ReadBuffer(buffer, BufferState::ShaderRead); }, RecordEmptySubpass);
+    });
+    EXPECT_FALSE(graph.Compile());
+}
+
+TEST_F(VulkanBoundaryTest, DontCareDepth) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::D32_FLOAT;
+    const auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::DepthStencilWrite | TextureUse::DepthStencilRead | TextureUse::Resource}).Unwrap();
+    TextureStateTable states{image->GetDesc()};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = fmt, .Load = LoadAction::DontCare, .Store = StoreAction::Store, .Initial = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, .Final = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}},
+                                                           .Subpasses = {{.DepthStencil = {0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.ImportTexture({.Target = image.get(), .FinalState = TextureState::DepthRead, .Subresources = &states});
+        graph.AddClearDepthStencil(texture, {}, true, false);
+        const auto pass = graph.AddVulkanRenderPass("dontcare", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture).NeverCull();
+            group.AddSubpass("readonly", 0u, RecordEmptySubpass);
+        });
+        graph.AddOrderBarrier(pass);
+        graph.MarkOutput(texture);
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_FALSE(states.Get(0, 0, TextureAspect::Depth)->Defined);
+}
+
+void VulkanBoundaryTest::Snapshot(bool live) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena dynamic{*device};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    pool.BeginFrame();
+    staging.BeginFrame();
+    dynamic.BeginFrame();
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    const auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = fmt, .Load = LoadAction::Clear}}, .Subpasses = {{.Colors = {{0}}}}}).Unwrap();
+    RDGBuilder graph{slot};
+    const auto color = graph.CreateVulkanTexture({{.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget}, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT});
+    graph.AddVulkanRenderPass("transient", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.BindAttachment(0, color);
+        group.AddSubpass("clear", 0u, RecordEmptySubpass);
+    });
+    auto writer = graph.AddRasterPass("read snapshot", 0u, RecordEmptySubpass);
+    writer.WriteColor(0, writer.ReadPixelLocalSnapshot(color));
+    if (live)
+        writer.NeverCull();
+    else {
+        graph.AddClearColor(color, {});
+        graph.MarkOutput(color);
+    }
+    auto compiled = graph.Compile();
+    if (live) {
+        EXPECT_FALSE(compiled);
+        return;
+    }
+    ASSERT_TRUE(compiled);
+    EXPECT_EQ(compiled->GetRecordedPassNames(), (vector<string>{"ClearColor"}));
+    EXPECT_EQ(graph.GetTextureDescriptor(color)->Usage, TextureUse::RenderTarget);
+    EXPECT_TRUE(compiled->Prepare(slot, pool, staging, dynamic));
+}
+
+TEST_F(VulkanBoundaryTest, TransientSnapshot) { Snapshot(true); }
+TEST_F(VulkanBoundaryTest, CulledSnapshot) { Snapshot(false); }
+
+TEST_F(VulkanBoundaryTest, PartialClear) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    const auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
+    TextureStateTable states{image->GetDesc()};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = fmt, .Load = LoadAction::Clear, .Initial = VK_IMAGE_LAYOUT_UNDEFINED, .Final = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}},
+                                                           .Subpasses = {{.Colors = {{0}}}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.ImportTexture({.Target = image.get(), .Subresources = &states});
+        graph.AddClearColor(texture, {});
+        const auto pass = graph.AddVulkanRenderPass("unused", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture).SetRenderArea({0, 0, 4, 4}).NeverCull();
+            group.AddSubpass("none", 0u, RecordEmptySubpass);
+        });
+        graph.AddOrderBarrier(pass);
+        graph.MarkOutput(texture);
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_FALSE(states.Get(0, 0, TextureAspect::Color)->Defined);
+}
+
+void VulkanBoundaryTest::Timestamp(bool recorded) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena dynamic{*device};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    pool.BeginFrame();
+    staging.BeginFrame();
+    dynamic.BeginFrame();
+    const auto layout = RenderPassLayoutVulkan::Create(*device, {.Subpasses = {{}, {}}}).Unwrap();
+    RDGBuilder graph{slot};
+    graph.AddVulkanRenderPass("no timestamps", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.SetExtent(4, 4).NeverCull();
+        group.AddSubpass("first", 0u, RecordEmptySubpass);
+        group.AddSubpass("second", 0u, RecordEmptySubpass);
+    });
+    auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    ASSERT_TRUE(compiled->Prepare(slot, pool, staging, dynamic));
+    if (!device->GetCapabilities().Features.TimestampQueries || !slot.GetQueue().GetTimestampValidBits()) GTEST_SKIP();
+    auto poolA = device->CreateQueryPool({QueryType::Timestamp, 6, "A"}).Unwrap();
+    auto poolB = device->CreateQueryPool({QueryType::Timestamp, 6, "B"}).Unwrap();
+    auto destination = gpu::test::CreateReadbackBuffer(*device, 6 * sizeof(uint64_t)).Unwrap();
+    auto rec = gpu::test::BeginRecording(*device);
+    rec.Commands->ResetQueryPool(poolA.get(), 0, 6);
+    rec.Commands->ResetQueryPool(poolB.get(), 0, 6);
+    rec.Commands->WriteTimestamp({poolA.get(), QueryPipelineStage::Top, 0});
+    rec.Commands->WriteTimestamp({poolB.get(), QueryPipelineStage::Top, 0});
+    ASSERT_TRUE(compiled->Record(*rec.Commands, recorded ? poolA.get() : nullptr));
+    rec.Commands->WriteTimestamp({poolA.get(), QueryPipelineStage::Bottom, 1});
+    rec.Commands->WriteTimestamp({poolB.get(), QueryPipelineStage::Bottom, 1});
+    EXPECT_FALSE(compiled->ResolveTimestamps(*rec.Commands, *poolB, *destination));
+    auto small = gpu::test::CreateReadbackBuffer(*device, 5 * sizeof(uint64_t)).Unwrap();
+    EXPECT_FALSE(compiled->ResolveTimestamps(*rec.Commands, *poolA, *small));
+    EXPECT_EQ(compiled->ResolveTimestamps(*rec.Commands, *poolA, *destination), recorded);
+    rec.Commands->End();
+    // The intentionally unused second pool contains no subpass timestamps.
+}
+
+TEST_F(VulkanBoundaryTest, ResolveOtherPool) { Timestamp(true); }
+TEST_F(VulkanBoundaryTest, ResolveWithoutPassQueries) { Timestamp(false); }
+
+TEST_F(VulkanBoundaryTest, ShortViewMaskAttachment) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    const RenderPassDescriptionVulkan desc{.Attachments = {{.Format = fmt, .Load = LoadAction::Clear}},
+                                           .Subpasses = {{.Colors = {{0}}, .ViewMask = 1}, {.ViewMask = 2}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP();
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    RDGBuilder graph{slot};
+    const auto texture = graph.CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget});
+    graph.AddVulkanRenderPass("two masks, one layer", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.BindAttachment(0, texture, {0, 0, 1}).NeverCull();
+        group.AddSubpass("write", 0u, RecordEmptySubpass);
+        group.AddSubpass("other", 0u, RecordEmptySubpass);
+    });
+    EXPECT_FALSE(graph.Compile());
+}
+
+TEST_F(VulkanBoundaryTest, HandsOffInputOnlyLayoutAndCommitsAfterSubmission) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const TextureDescriptor desc{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget | TextureUse::CopySource};
+    auto image = CreateTextureVulkan(*device, desc, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+    ASSERT_FALSE(image->GetDesc().Usage.HasFlag(TextureUse::Resource));
+    RDGVulkanTextureStateTable states{desc};
+    auto producer = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = format, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                             .Subpasses = {{.Colors = {{0}}}}})
+                        .Unwrap();
+    auto consumer = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = format, .Load = LoadAction::Load, .Initial = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}},
+                                                             .Subpasses = {{.Inputs = {{0}}}},
+                                                             .Mode = DependencyModeVulkan::Manual})
+                        .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    bool first = true;
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto texture = graph.ImportVulkanTexture({image.get(), &states});
+        if (!first) states.SetAll({});  // Import snapshots the producer's submitted state.
+        graph.AddVulkanRenderPass("handoff", first ? producer : consumer, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, texture, {}, {.color = {.float32 = {1.f, 0.f, 0.f, 1.f}}}).NeverCull();
+            group.AddSubpass("step", 0u, RecordEmptySubpass);
+        });
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    const auto written = states.Get(0, 0, TextureAspect::Color).value();
+    EXPECT_TRUE(written.Defined);
+    EXPECT_EQ(written.Layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_TRUE(written.Stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    EXPECT_TRUE(written.Access & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    first = false;
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    const auto result = states.Get(0, 0, TextureAspect::Color).value();
+    EXPECT_TRUE(result.Defined);
+    EXPECT_EQ(result.Layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(*device, *image, TextureState::CopySource)), vector<uint32_t>(16, 0xff0000ffu));
+}
+
+TEST_F(VulkanBoundaryTest, RejectsUnrepresentableOrConflictingImportsAndUnmanagedDependencies) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const TextureDescriptor desc{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget};
+    auto image = CreateTextureVulkan(*device, desc, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+    RDGVulkanTextureStateTable states{desc};
+    const auto make = [&](bool external) {
+        return RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = format, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                        .Subpasses = {{.Colors = {{0}}}},
+                                                        .Mode = DependencyModeVulkan::Manual,
+                                                        .AutomaticExternalDependencies = external})
+            .Unwrap();
+    };
+    auto layout = make(true), manual = make(false);
+    EXPECT_TRUE(manual->GetDesc().Dependencies.empty());
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto frames = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = frames->BeginFrame();
+    enum class Case { MissingFinal,
+                      GenericFinal,
+                      Mixing,
+                      InvalidState,
+                      Manual };
+    for (auto c : {Case::MissingFinal, Case::GenericFinal, Case::Mixing, Case::Manual, Case::InvalidState}) {
+        RDGBuilder graph{slot};
+        const auto imageHandle = c == Case::InvalidState ? graph.ImportVulkanTexture({image.get(), &states, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}) : graph.ImportTexture(image.get(), TextureState::Undefined, c == Case::MissingFinal ? std::nullopt : std::optional{TextureState::RenderTarget});
+        if (c == Case::Mixing) graph.ImportVulkanTexture({image.get(), &states});
+        graph.AddVulkanRenderPass("export", c == Case::Manual ? manual : layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, imageHandle).NeverCull();
+            group.AddSubpass("clear", 0u, RecordEmptySubpass);
+        });
+        EXPECT_EQ(bool(graph.Compile()), c == Case::GenericFinal);
+    }
+}
+
+TEST_F(VulkanBoundaryTest, RequiresFullOverwriteBeforeAnInputRead) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    const auto fmt = TextureFormat::RGBA8_UNORM;
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = fmt, .Load = LoadAction::DontCare}},
+                                                           .Subpasses = {{.Colors = {{0}}}, {.Inputs = {{0}}}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto frames = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = frames->BeginFrame();
+    enum class Case { None,
+                      Full,
+                      Partial,
+                      WrongAspect,
+                      ReadOnly };
+    for (auto c : {Case::None, Case::Full, Case::Partial, Case::WrongAspect, Case::ReadOnly}) {
+        RDGBuilder graph{slot};
+        const auto image = graph.CreateVulkanTexture({{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = fmt, .Usage = TextureUse::RenderTarget},
+                                                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+        graph.AddVulkanRenderPass("draw", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, image).NeverCull();
+            if (c == Case::Partial) group.SetRenderArea({0, 0, 2, 2});
+            group.AddSubpass("overwrite", 0u, [c](RDGVulkanSubpassBuilder& sub, uint32_t&) {
+                if (c != Case::None) sub.DeclareFullOverwrite(0, c == Case::WrongAspect ? TextureAspect::Depth : TextureAspect::Color); }, RecordEmptySubpass);
+            group.AddSubpass("consume", 1u, [c](RDGVulkanSubpassBuilder& sub, uint32_t&) {
+                if (c == Case::ReadOnly) sub.DeclareFullOverwrite(0, TextureAspect::Color); }, RecordEmptySubpass);
+        });
+        EXPECT_EQ(bool(graph.Compile()), c == Case::Full);
+    }
+}
+
+TEST_F(VulkanBoundaryTest, ResolveUsesSourceContentsBeforeDiscardAndRequiresFullCoverage) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Samples = 4, .Load = LoadAction::Clear, .Store = StoreAction::Discard},
+                        {.Format = format}},
+        .Subpasses = {{.Colors = {{0}}, .Resolves = {{1}}}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto frames = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = frames->BeginFrame();
+    enum class Case { Clear,
+                      Undefined,
+                      Overwrite,
+                      Partial,
+                      PreserveOutside,
+                      Discard };
+    for (auto c : {Case::Clear, Case::Undefined, Case::Overwrite, Case::Partial, Case::PreserveOutside, Case::Discard}) {
+        SCOPED_TRACE(static_cast<int>(c));
+        desc.Attachments[0].Load = c == Case::Undefined || c == Case::Overwrite ? LoadAction::DontCare : LoadAction::Clear;
+        desc.Attachments[1].Initial = c == Case::PreserveOutside ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        desc.Attachments[1].Store = c == Case::Discard ? StoreAction::Discard : StoreAction::Store;
+        auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+        RDGBuilder graph{slot};
+        TextureDescriptor image{.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 4, .Format = format, .Usage = TextureUse::RenderTarget};
+        const auto src = graph.CreateTexture(image);
+        image.SampleCount = 1;
+        image.Usage |= TextureUse::CopySource;
+        const auto dst = graph.CreateTexture(image);
+        if (c == Case::PreserveOutside) graph.AddClearColor(dst, {});
+        graph.AddVulkanRenderPass("resolve", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, src).BindAttachment(1, dst);
+            if (c == Case::Partial || c == Case::PreserveOutside) group.SetRenderArea({1, 1, 4, 4});
+            group.AddSubpass("draw", 0u, [c](RDGVulkanSubpassBuilder& sub, uint32_t&) {
+                if (c == Case::Overwrite) sub.DeclareFullOverwrite(0, TextureAspect::Color); }, RecordEmptySubpass);
+        });
+        graph.AddCopyPass("read", 0u, +[](const uint32_t&, RDGCopyPassContext&) noexcept { return true; }).ReadTexture(dst).NeverCull();
+        EXPECT_EQ(bool(graph.Compile()), c == Case::Clear || c == Case::Overwrite || c == Case::PreserveOutside);
+    }
+}
+
+TEST_F(VulkanBoundaryTest, IndependentStencilLayoutAndDiscardSurviveHandoff) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    if (!device->GetCapabilities().Features.IndependentDepthStencilTransitions) GTEST_SKIP();
+    const auto format = TextureFormat::D32_FLOAT_S8_UINT;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Load = LoadAction::Clear, .StencilLoad = LoadAction::Clear, .StencilStore = StoreAction::Discard, .Final = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, .StencilFinal = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL}},
+        .Subpasses = {{.DepthStencil = {0}}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP();
+    auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite}).Unwrap();
+    RDGVulkanTextureStateTable states{image->GetDesc()};
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto handle = graph.ImportVulkanTexture({image.get(), &states});
+        graph.AddVulkanRenderPass("depth", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, handle, {}, {.depthStencil = {0.25f, 7}}).NeverCull();
+            group.AddSubpass("clear", 0u, RecordEmptySubpass);
+        });
+    };
+    auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+    EXPECT_EQ(states.Get(0, 0, TextureAspect::Depth)->Layout, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(states.Get(0, 0, TextureAspect::Stencil)->Layout, VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL);
+    EXPECT_TRUE(states.Get(0, 0, TextureAspect::Depth)->Defined);
+    EXPECT_FALSE(states.Get(0, 0, TextureAspect::Stencil)->Defined);
+}
+
+TEST_F(VulkanBoundaryTest, SeparatesPooledNativeUsageAndResetsLogicalContents) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const TextureDescriptor desc{.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = desc.Format, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                           .Subpasses = {{.Colors = {{0}}}, {.Inputs = {{0}}}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    vector<Texture*> allocations;
+    struct Check {
+        RDGTextureHandle Handle;
+        vector<Texture*>* Images;
+        VkImageUsageFlags Expected;
+    };
+    const auto check = +[](const Check& data, RDGRasterPassContext& ctx) noexcept {
+        auto& texture = ctx.Resolve(data.Handle);
+        data.Images->push_back(&texture);
+        EXPECT_EQ(GetTextureUsageVulkan(texture), data.Expected);
+        return true;
+    };
+    uint32_t frame = 0;
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        if (!frame) {
+            const auto color = graph.CreateTexture(desc);
+            graph.AddRasterPass("ordinary", Check{color, &allocations, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT}, check)
+                .WriteColor(0, color, LoadAction::Clear, StoreAction::Store)
+                .NeverCull();
+            return;
+        }
+        const VkImageUsageFlags extra = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | (frame == 2 ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : 0u);
+        auto color = graph.CreateVulkanTexture({desc, extra});
+        graph.AddVulkanRenderPass("pool", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, color).NeverCull();
+            group.AddSubpass("clear", Check{color, &allocations, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | extra}, check);
+            group.AddSubpass("consume", 0u, RecordEmptySubpass);
+        });
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    for (; frame < 4; ++frame) {
+        ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+        frames->WaitIdle();
+    }
+    ASSERT_EQ(allocations.size(), 4u);
+    EXPECT_NE(allocations[0], allocations[1]);
+    EXPECT_NE(allocations[1], allocations[2]);
+    EXPECT_EQ(allocations[1], allocations[3]);
+    auto load = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = desc.Format, .Load = LoadAction::Load, .Initial = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                         .Subpasses = {{.Inputs = {{0}}}}})
+                    .Unwrap();
+    RDGBuilder graph{frames->BeginFrame()};
+    const auto color = graph.CreateVulkanTexture({desc, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+    graph.AddVulkanRenderPass("new logical texture", load, [&](RDGVulkanRenderPassBuilder& group) {
+        group.BindAttachment(0, color).NeverCull();
+        group.AddSubpass("read", 0u, RecordEmptySubpass);
+    });
+    EXPECT_FALSE(graph.Compile());
+}
+
+TEST_F(VulkanRDGTest, CullsAndSchedulesWholeGroupsAndKeepsAllLiveMeshPasses) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = format, .Load = LoadAction::Clear, .Store = StoreAction::Discard}, {.Format = format, .Load = LoadAction::Clear}},
+                                                                 .Subpasses = {{.Colors = {{0}}}, {}, {.Colors = {{1}}, .Inputs = {{0}}}}})
+                            .Unwrap();
+    RDGBuilder graph{slot};
+    const auto make = [&] {
+        return graph.CreateVulkanTexture({{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+    };
+    const auto add = [&](uint32_t id) {
+        const auto temp = make(), output = make();
+        const auto pass = graph.AddVulkanRenderPass("explicit group", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(1, output).BindAttachment(0, temp);
+            group.AddSubpass("write", 0u, [id](RDGVulkanSubpassBuilder& sub, uint32_t&) { sub.UseMeshPass({id}); }, RecordEmptySubpass);
+            group.AddSubpass("gap", 1u, RecordEmptySubpass);
+            group.AddSubpass("read", 2u, [id](RDGVulkanSubpassBuilder& sub, uint32_t&) { sub.UseMeshPass({id + 1}).UseMeshPass({id}); }, RecordEmptySubpass);
+        });
+        EXPECT_TRUE(pass.IsValid());
+        graph.AddOrderBarrier(pass);
+        return output;
+    };
+    add(10);
+    graph.MarkOutput(add(20));
+    auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    EXPECT_EQ(compiled->GetRecordedPassNames(), (vector<string>{"write", "gap", "read"}));
+    const auto meshes = compiled->GetAliveMeshPasses();
+    ASSERT_EQ(meshes.size(), 2u);
+    EXPECT_EQ(meshes[0], MeshPassId{20});
+    EXPECT_EQ(meshes[1], MeshPassId{21});
+}
+
+TEST_F(VulkanRDGTest, RejectsMissingBindingsStagesDependenciesAndDiscardedReads) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear, .Store = StoreAction::Discard}},
+        .Subpasses = {{.Colors = {{0}}}, {}}};
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    desc.Dependencies.push_back({0, 1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT});
+    const auto ordered = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    enum class Case { Missing,
+                      Duplicate,
+                      Extent,
+                      Format,
+                      Count,
+                      Extra,
+                      Overlap,
+                      Discard,
+                      NoSync,
+                      WrongScope,
+                      Valid };
+    for (auto scenario : {Case::Missing, Case::Duplicate, Case::Extent, Case::Format, Case::Count, Case::Extra, Case::Overlap, Case::Discard, Case::NoSync, Case::WrongScope, Case::Valid}) {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        RDGBuilder graph{slot};
+        const auto color = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = scenario == Case::Format ? TextureFormat::R32_FLOAT : TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget | TextureUse::Resource});
+        const auto buffer = graph.CreateBuffer({.Size = 64, .Usage = BufferUse::UnorderedAccess});
+        graph.AddVulkanRenderPass("test", scenario == Case::NoSync ? layout : ordered, [&](RDGVulkanRenderPassBuilder& group) {
+            group.NeverCull();
+            if (scenario != Case::Missing) group.BindAttachment(0, color);
+            if (scenario == Case::Duplicate) group.BindAttachment(0, color);
+            if (scenario == Case::Extent) group.SetExtent(5, 4);
+            group.AddSubpass("write", 0u, [&](RDGVulkanSubpassBuilder& sub, uint32_t&) {
+                sub.WriteBuffer(buffer, scenario == Case::WrongScope ? ShaderStage::Vertex : ShaderStage::Pixel);
+                if (scenario == Case::Overlap) sub.ReadTexture(color); }, RecordEmptySubpass);
+            if (scenario != Case::Count)
+                group.AddSubpass("consume", 1u, [&](RDGVulkanSubpassBuilder& sub, uint32_t&) { sub.ReadWriteBuffer(buffer); }, RecordEmptySubpass);
+            if (scenario == Case::Extra) group.AddSubpass("extra", 2u, RecordEmptySubpass);
+        });
+        if (scenario == Case::Discard) {
+            graph.AddRasterPass("read discarded", 0u, RecordEmptySubpass).ReadTexture(color).NeverCull();
+        }
+        EXPECT_EQ(bool(graph.Compile()), scenario == Case::Valid);
+    }
+}
+
+TEST_F(VulkanRDGTest, AliasedSlotsFollowSubpassOrderAndPublishTheLastLayout) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .MayAlias = true},
+                        {.Format = format, .Load = LoadAction::Clear, .Store = StoreAction::Discard, .MayAlias = true}},
+        .Subpasses = {{.Colors = {{1}}}, {.Colors = {{0}}}}};
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_TRUE(layout->AllowsAliasing(0, 1));
+    auto manual = desc;
+    manual.Mode = DependencyModeVulkan::Manual;
+    const auto missing = RenderPassLayoutVulkan::Create(*device, manual).Unwrap();
+    EXPECT_FALSE(missing->AllowsAliasing(0, 1));
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    const auto build = [&](RDGBuilder& graph, const shared_ptr<const RenderPassLayoutVulkan>& selected) {
+        const auto color = graph.ImportTexture(image.get(), TextureState::Undefined, TextureState::CopySource);
+        graph.AddVulkanRenderPass("aliased", selected, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, color, {}, {.color = {.float32 = {1, 0, 0, 1}}});
+            group.BindAttachment(1, color, {}, {.color = {.float32 = {0, 1, 0, 1}}});
+            group.AddSubpass("first", 1u, RecordEmptySubpass);
+            group.AddSubpass("last", 0u, RecordEmptySubpass);
+        });
+        graph.MarkOutput(color);
+    };
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot& slot) {
+        RDGBuilder invalid{slot};
+        build(invalid, missing);
+        EXPECT_FALSE(invalid.Compile());
+        build(graph, layout);
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(*device, *image, TextureState::CopySource)),
+              vector<uint32_t>(16, 0xff0000ffu));
+}
+
+TEST_F(VulkanRDGTest, StopsAfterCallbackFailureAndClosesTheRenderPass) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget}).Unwrap();
+    RDGVulkanTextureStateTable states{image->GetDesc()};
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear}},
+                                                           .Subpasses = {{.Colors = {{0}}}, {}, {}}})
+                      .Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena dynamic{*device};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    pool.BeginFrame();
+    staging.BeginFrame();
+    dynamic.BeginFrame();
+    RDGBuilder graph{slot};
+    struct Data {
+        uint32_t Index;
+        vector<uint32_t>* Visited;
+    };
+    vector<uint32_t> visited;
+    const auto color = graph.ImportVulkanTexture({image.get(), &states});
+    graph.AddVulkanRenderPass("stopped", layout, [&](RDGVulkanRenderPassBuilder& group) {
+        group.BindAttachment(0, color).SetExtent(4, 4).NeverCull();
+        for (uint32_t i = 0; i < 3; ++i)
+            group.AddSubpass("step", Data{i, &visited}, +[](const Data& data, RDGRasterPassContext&) noexcept {
+                data.Visited->push_back(data.Index);
+                return data.Index != 1; });
+    });
+    auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    ASSERT_TRUE(compiled->Prepare(slot, pool, staging, dynamic));
+    auto recording = gpu::test::BeginRecording(*device);
+    EXPECT_FALSE(compiled->Record(*recording.Commands));
+    EXPECT_EQ(visited, (vector<uint32_t>{0, 1}));
+    EXPECT_EQ(states.Entries().front(), RDGVulkanTextureState{});
+    recording.Commands->End();
+    EXPECT_EQ(TakeRhiValidationErrors(), 0u);
+}
+
+TEST_F(VulkanRDGTest, RejectsExplicitSlicesThatDisagreeWithImportedViews) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    auto image = device->CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 4, .DepthOrArraySize = 2, .MipLevels = 2, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget}).Unwrap();
+    auto view = device->CreateTextureView({image.get(), TextureDimension::Dim2DArray, format, {1, 1, 1, 1}, TextureViewUsage::RenderTarget}).Unwrap();
+    auto layout = RenderPassLayoutVulkan::Create(*device, {.Attachments = {{.Format = format, .Load = LoadAction::Clear}}, .Subpasses = {{.Colors = {{0}}}}}).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto scheduler = FrameScheduler::Create(context, make_unique<UploadPipeline>(context, 1), 1).Unwrap();
+    auto& slot = scheduler->BeginFrame();
+    for (const auto slice : {RDGAttachmentSlice{}, RDGAttachmentSlice{1, 1, 1}, RDGAttachmentSlice{1, 0, 1}, RDGAttachmentSlice{0, 1, 1}}) {
+        RDGBuilder graph{slot};
+        const auto color = graph.ImportTexture(image.get(), TextureState::Undefined, TextureState::RenderTarget);
+        graph.AddVulkanRenderPass("import", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, color, slice, {}, view.get()).NeverCull();
+            group.AddSubpass("clear", 0u, RecordEmptySubpass);
+        });
+        EXPECT_EQ(bool(graph.Compile()), slice == RDGAttachmentSlice{} || (slice.MipLevel == 1 && slice.BaseArrayLayer == 1));
+    }
+}
+
+TEST_F(VulkanRDGTest, TimesSubpassesWithDifferentViewCountsWithoutOverlappingQueries) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    auto& queue = gpu::test::DirectQueue(*device);
+    if (!device->GetCapabilities().Features.TimestampQueries || !queue.GetTimestampValidBits()) GTEST_SKIP() << "timestamps unavailable";
+    RenderPassDescriptionVulkan desc{.Subpasses = {{.ViewMask = 5}, {.ViewMask = 7}, {.ViewMask = 2}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "three multiview views required";
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &queue};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    auto* runner = pipeline.get();
+    const auto add = [&](RDGBuilder& graph) {
+        graph.AddVulkanRenderPass("timed multiview", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.SetExtent(4, 4).NeverCull();
+            group.AddSubpass("two views", 0u, RecordEmptySubpass);
+            group.AddSubpass("three views", 1u, RecordEmptySubpass);
+            group.AddSubpass("one view", 2u, RecordEmptySubpass);
+        });
+    };
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) { add(graph); };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    auto& slot = frames->BeginFrame();
+    RDGBuilder graph{slot};
+    add(graph);
+    auto compiled = graph.Compile();
+    ASSERT_TRUE(compiled);
+    EXPECT_EQ(compiled->GetTimestampQueryCount(), 13u);
+    runner->SetGpuProfiling(slot, RDGGpuProfilingMode::FrameAndPasses, 91);
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    const auto timing = runner->GetCompletedGpuTiming(slot);
+    ASSERT_TRUE(timing);
+    ASSERT_EQ(timing->Passes.size(), 3u);
+    EXPECT_EQ(timing->UserSequence, 91u);
+    EXPECT_EQ(timing->Passes[0].Name, "two views");
+    EXPECT_EQ(timing->Passes[1].Name, "three views");
+    EXPECT_EQ(timing->Passes[2].Name, "one view");
+}
+
+TEST_F(VulkanRDGTest, CachesInputViewsByDescriptorLayout) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Load = LoadAction::Clear}},
+        .Subpasses = {{.Colors = {{0}}}, {.Inputs = {{0}}}, {.Inputs = {{0, VK_IMAGE_LAYOUT_GENERAL}}}, {.Inputs = {{0}}}}};
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    struct Data {
+        uint32_t Index;
+        vector<TextureView*>* Inputs;
+    };
+    vector<TextureView*> views;
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        auto color = graph.CreateVulkanTexture({{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+        graph.AddVulkanRenderPass("input layouts", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, color).NeverCull();
+            for (uint32_t i = 0; i < 4; ++i)
+                group.AddSubpass("step", Data{i, &views}, +[](const Data& data, RDGRasterPassContext& ctx) noexcept {
+                    if (!data.Index) return true;
+                    auto view = ctx.ResolveInputAttachment(0);
+                    if (!view) return false;
+                    EXPECT_NE(vulkan::GetInputLayoutVulkan(*view), VK_IMAGE_LAYOUT_UNDEFINED);
+                    data.Inputs->push_back(view.Get());
+                    return true; });
+        });
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    ASSERT_EQ(views.size(), 3u);
+    EXPECT_NE(views[0], views[1]);
+    EXPECT_EQ(views[0], views[2]);
+}
+
+TEST_F(VulkanRDGTest, RecordsSparseMultiviewImportedViewsAndSlicedExternalResources) {
+    using namespace vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    const auto format = TextureFormat::RGBA8_UNORM;
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = format, .Load = LoadAction::Clear}},
+        .Subpasses = {{.Colors = {{0}}, .ViewMask = 5}, {.Inputs = {{}, {0}}, .ViewMask = 5}}};
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "three multiview views required";
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    auto image = vulkan::CreateTextureVulkan(*device, {.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 4, .DepthOrArraySize = 3, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).Unwrap();
+    auto view = device->CreateTextureView({image.get(), TextureDimension::Dim2DArray, format, {0, 3, 0, 1}, TextureViewUsage::RenderTarget}).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    struct Data {
+        RDGTextureHandle Extra;
+        uint32_t Index;
+        vector<uint32_t>* Order;
+    };
+    vector<uint32_t> order;
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto color = graph.ImportTexture(image.get(), TextureState::Undefined, TextureState::RenderTarget);
+        const auto extra = graph.CreateTexture({.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 4, .DepthOrArraySize = 2, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = TextureUse::RenderTarget | TextureUse::Resource});
+        graph.AddClearColor(extra, {}, RDGAttachmentSlice{0, 0, 1});
+        graph.AddClearColor(color, {{0, 1, 0, 1}}, RDGAttachmentSlice{0, 1, 1});
+        graph.AddVulkanRenderPass("sparse", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, color, {}, {.color = {.float32 = {1, 0, 0, 1}}}, view.get()).NeverCull();
+            for (uint32_t i = 0; i < 2; ++i)
+                group.AddSubpass("step", Data{extra, i, &order}, [](RDGVulkanSubpassBuilder& stage, Data& data) {
+                    if (!data.Index) stage.ReadTexture(data.Extra, {0, 1, 0, 1}); }, +[](const Data& data, RDGRasterPassContext& ctx) noexcept {
+                    data.Order->push_back(2 + data.Index);
+                    EXPECT_EQ(bool(ctx.ResolveInputAttachment(1)), data.Index == 1);
+                    EXPECT_FALSE(ctx.ResolveInputAttachment(0));
+                    EXPECT_FALSE(ctx.ResolveView(data.Extra, TextureViewUsage::Resource));
+                    EXPECT_EQ(bool(ctx.ResolveView(data.Extra, {.Range = {0, 1, 0, 1}, .Usage = TextureViewUsage::Resource})), data.Index == 0);
+                    return true; }, +[](Data& data, RDGPrepareContext& ctx) noexcept {
+                    data.Order->push_back(data.Index);
+                    EXPECT_EQ(bool(ctx.ResolveInputAttachment(1)), data.Index == 1);
+                    return true; });
+        });
+        graph.MarkOutput(color);
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    EXPECT_EQ(order, (vector<uint32_t>{0, 1, 2, 3}));
+    for (uint32_t layer = 0; layer < 3; ++layer)
+        EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(*device, *image, TextureState::RenderTarget, layer)),
+                  vector<uint32_t>(16, layer == 1 ? 0xff00ff00u : 0xff0000ffu));
+}
+#endif
+
+class PixelLocalBindingTest : public gpu::test::BackendTest {};
+TEST_P(PixelLocalBindingTest, ChecksMipAndLayerOfBoundAttachment) {
+    auto& device = GetDevice();
+    PixelLocalProgram program;
+    shader::Client compiler;
+    ASSERT_NO_FATAL_FAILURE(CreateArrayProgram(device, compiler, 2, TextureFormat::D32_FLOAT, 1, program));
+    const auto format = TextureFormat::RGBA8_UNORM;
+    const auto dim = TextureDimension::Dim2DArray;
+    auto texture = device.CreateTexture({.Dim = dim, .Width = 4, .Height = 4, .DepthOrArraySize = 2, .MipLevels = 2, .SampleCount = 1, .Format = format, .Usage = TextureUse::Resource | TextureUse::RenderTarget}).Unwrap();
+    const SubresourceRange targetRange{1, 1, 0, 1, TextureAspect::Color};
+    auto target = device.CreateTextureView({texture.get(), dim, format, targetRange, TextureViewUsage::RenderTarget}).Unwrap();
+    const array ranges{SubresourceRange{0, 1, 0, 1}, SubresourceRange{1, 1, 1, 1}, targetRange};
+    array<unique_ptr<TextureView>, 3> views;
+    array<unique_ptr<ShaderParameterSet>, 3> sets;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        views[i] = device.CreateTextureView({texture.get(), dim, format, ranges[i], TextureViewUsage::Resource}).Unwrap();
+        sets[i] = device.CreateShaderParameterSet({program.Group.get()}).Unwrap();
+        ASSERT_TRUE(sets[i]->Set(0, 0, views[i].get()) && sets[i]->FlushWrites());
+    }
+    array<unique_ptr<TextureView>, 2> initialTargets;
+    auto recording = gpu::test::BeginRecording(device);
+    gpu::test::Barrier(*recording.Commands, {BarrierTextureDescriptor{texture.get(), TextureState::Undefined, TextureState::RenderTarget}});
+    for (size_t i = 0; i < initialTargets.size(); ++i) {
+        initialTargets[i] = device.CreateTextureView({texture.get(), dim, format, ranges[i], TextureViewUsage::RenderTarget}).Unwrap();
+        const RenderPassColorAttachment clear{initialTargets[i].get(), LoadAction::Clear, StoreAction::Store};
+        const auto extent = 4u >> ranges[i].BaseMipLevel;
+        auto encoder = recording.Commands->BeginRenderPass({.Colors = {&clear, 1}, .Width = extent, .Height = extent}).Unwrap();
+        recording.Commands->EndRenderPass(std::move(encoder));
+        gpu::test::Barrier(*recording.Commands, {BarrierTextureDescriptor{texture.get(), TextureState::RenderTarget, TextureState::ShaderRead, ranges[i]}});
+    }
+    const RenderPassColorAttachment color{target.get(), LoadAction::Clear, StoreAction::Store};
+    auto pass = recording.Commands->BeginRenderPass({.Colors = {&color, 1}, .Width = 4, .Height = 4}).Unwrap();
+    pass->BindGraphicsPipelineState(program.Pipeline.get());
+    for (size_t i = 0; i < sets.size(); ++i) {
+        pass->BindShaderParameterSet(0, sets[i].get());
+        EXPECT_EQ(TakeRhiValidationErrors(), i == 2 ? 1u : 0u);
+    }
+    recording.Commands->EndRenderPass(std::move(pass));
+    gpu::test::SubmitAndWait(device, recording);
+}
+INSTANTIATE_TEST_SUITE_P(Backends, PixelLocalBindingTest, testing::ValuesIn(gpu::test::AllBackends), gpu::test::BackendParamName);
+
+struct PixelLocalDraw {
+    PixelLocalProgram* Program;
+    uint32_t Step, Width;
+    RDGTextureHandle Image;
+    RDGPixelLocalToken Color{}, Depth{};
+    unique_ptr<ShaderParameterSet> Set{};
+};
+
+bool PrepareArrayDraw(PixelLocalDraw& data, RDGPrepareContext& ctx) noexcept {
+    if (!data.Step) return true;
+    auto set = ctx.GetSlot().GetDevice().CreateShaderParameterSet({data.Program->Group.get()});
+    if (!set) return false;
+    Nullable<TextureView*> color{nullptr};
+#ifdef RADRAY_ENABLE_VULKAN
+    if (data.Step >= 3) {
+        color = ctx.ResolveInputAttachment(0);
+        if (data.Step == 4) {
+            auto stencil = ctx.ResolveInputAttachment(2);
+            if (!stencil || !set->Set(1, 0, stencil.Get())) return false;
+        }
+    } else
+#endif
+        color = data.Step != 2 ? ctx.ResolvePixelLocal(data.Color) : ctx.ResolveView(data.Image, {.Dim = TextureDimension::Dim2DArray, .Range = {1, 1, 0, 1, TextureAspect::Color}});
+    if (!color || !set->Set(0, 0, color.Get())) return false;
+    if (data.Step == 1) {
+        const auto depth = ctx.ResolvePixelLocal(data.Depth);
+        if (!depth || !set->Set(1, 0, depth.Get())) return false;
+    }
+    data.Set = set.Release();
+    return data.Set->FlushWrites();
+}
+
+bool RecordArrayDraw(const PixelLocalDraw& data, RDGRasterPassContext& ctx) noexcept {
+    auto& enc = ctx.GetEncoder();
+    enc.BindGraphicsPipelineState(data.Program->Pipeline.get());
+    if (data.Set) enc.BindShaderParameterSet(0, data.Set.get());
+    enc.SetViewport({0, 0, float(data.Width), 2.f, 0, 1});
+    enc.SetScissor({0, 0, data.Width, 2});
+    if (data.Step == 1) enc.SetStencilReference(17);
+    enc.Draw(3, 1, 0, 0);
+    return true;
+}
+
+#ifdef RADRAY_ENABLE_VULKAN
+class VulkanRDGDepthInputTest : public gpu::test::GpuTest, public testing::WithParamInterface<std::tuple<bool, VkImageLayout, bool>> {};
+
+TEST_P(VulkanRDGDepthInputTest, ReadsDepthAndStencilThroughIndependentSparseInputSlots) {
+    using namespace vulkan;
+    const auto [coupled, inputLayout, resolve] = GetParam();
+    DisableSeparateDepthStencilLayouts = coupled;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    shader::Client compiler;
+    if (!compiler.SupportsInputAttachments()) GTEST_SKIP() << "native input attachments require shader schema 11";
+    const auto depth = TextureFormat::D32_FLOAT_S8_UINT;
+    const auto color = TextureFormat::RGBA8_UNORM;
+    const auto usage = TextureUse::DepthStencilWrite;
+    const bool separate = device->GetCapabilities().Features.IndependentDepthStencilTransitions;
+    const auto aspect = [separate, inputLayout](TextureAspect a) {
+        AttachmentReferenceVulkan ref{.Attachment = 1, .Layout = inputLayout, .Aspects = a};
+        if (separate && inputLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+            ref.Layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+            ref.StencilLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+        }
+        return ref;
+    };
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = color, .Load = LoadAction::Clear},
+                        {.Format = depth, .Load = LoadAction::Clear, .Store = StoreAction::Discard, .StencilLoad = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+        .Subpasses = {{.DepthStencil = {1}}, {}, {.Colors = {{0}}, .Inputs = {aspect(TextureAspect::Depth), {}, aspect(TextureAspect::Stencil)}}}};
+    if (resolve) {
+        desc.Attachments[1].Load = desc.Attachments[1].StencilLoad = LoadAction::DontCare;
+        desc.Attachments.push_back({.Format = depth, .Samples = 4, .Load = LoadAction::Clear, .Store = StoreAction::Discard, .StencilLoad = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
+        desc.Subpasses[0] = {.DepthStencil = {2}, .DepthStencilResolve = {1}, .DepthResolve = ResolveMode::SampleZero, .StencilResolve = ResolveMode::SampleZero};
+    }
+    if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "depth/stencil input or resolve unsupported";
+    const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    PixelLocalProgram program;
+    program.Target = SubpassTargetVulkan{layout, 2};
+    ASSERT_NO_FATAL_FAILURE(CreateArrayProgram(*device, compiler, 4, depth, 1, program));
+    auto output = device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = color, .Usage = TextureUse::RenderTarget | TextureUse::CopySource}).Unwrap();
+    DeviceContext context{shared_ptr<Device>{device.Get(), [](Device*) {}}, &gpu::test::DirectQueue(*device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto image = graph.ImportTexture(output.get(), TextureState::Undefined, TextureState::RenderTarget);
+        const auto ds = graph.CreateVulkanTexture({{.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = depth, .Usage = usage}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+        RDGTextureHandle msaa{};
+        if (resolve) msaa = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 4, .Format = depth, .Usage = TextureUse::DepthStencilWrite});
+        graph.AddVulkanRenderPass("depth and stencil", layout, [&](RDGVulkanRenderPassBuilder& group) {
+            const VkClearValue clear{.depthStencil = {0.25f, 37}};
+            group.BindAttachment(0, image).BindAttachment(1, ds, {}, resolve ? VkClearValue{} : clear);
+            if (resolve) group.BindAttachment(2, msaa, {}, clear);
+            group.AddSubpass("clear", 0u, RecordEmptySubpass);
+            group.AddSubpass("preserve", 1u, RecordEmptySubpass);
+            group.AddSubpass("sample", PixelLocalDraw{&program, 4, 4, ds}, RecordArrayDraw, PrepareArrayDraw);
+        });
+        graph.MarkOutput(image);
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::ReadTexture(*device, *output, TextureState::RenderTarget)),
+              vector<uint32_t>(8, 0xff002540u));
+}
+INSTANTIATE_TEST_SUITE_P(Layouts, VulkanRDGDepthInputTest,
+                         testing::Combine(testing::Bool(), testing::Values(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL), testing::Bool()));
+#endif
+
+class PixelLocalGpuTest : public gpu::test::GpuTest, public testing::WithParamInterface<std::tuple<int, TextureFormat, uint32_t>> {};
+
+TEST_P(PixelLocalGpuTest, CopiesAndSamplesIndividualValuesInSecondArrayLayer) {
+    const auto [mode, format, samples] = GetParam();
+    DisableSeparateDepthStencilLayouts = mode == 2 || mode == 4;
+    auto selected = OpenDevice(mode == 0 ? GpuBackend::D3D12 : GpuBackend::Vulkan);
+    if (!selected) return;
+    FailOnNativeWarnings = true;
+    auto& device = *selected;
+    const auto dsUsage = TextureUse::DepthStencilRead | TextureUse::DepthStencilWrite | TextureUse::Resource;
+    const auto colorUsage = TextureUse::Resource | TextureUse::RenderTarget | TextureUse::CopySource;
+    const auto supported = [&](TextureFormat fmt, TextureUses uses) {
+        const auto support = device.QueryTextureSupport({TextureDimension::Dim2DArray, fmt, uses});
+        return support.Supported && support.SampleCounts.HasFlag(static_cast<SampleCount>(samples));
+    };
+    if (!supported(format, dsUsage) || !supported(TextureFormat::RGBA8_UNORM, colorUsage)) GTEST_SKIP() << "unsupported format / sample count";
+    if (samples > 1 && !device.GetCapabilities().Features.SampleRateShading) GTEST_SKIP() << "sample-frequency fragment shading unavailable";
+    if (mode == 2) EXPECT_FALSE(device.GetCapabilities().Features.IndependentDepthStencilTransitions);
+    shader::Client compiler;
+    const bool native = mode >= 3;
+    array<PixelLocalProgram, 5> programs;
+    for (uint32_t i = 0; i < 3; ++i) ASSERT_NO_FATAL_FAILURE(CreateArrayProgram(device, compiler, i, format, samples, programs[i]));
+#ifdef RADRAY_ENABLE_VULKAN
+    if (native) {
+        if (!compiler.SupportsInputAttachments()) GTEST_SKIP() << "native input attachments require shader schema 11";
+        if (!vulkan::QueryTextureSupportVulkan(device, {TextureDimension::Dim2DArray, TextureFormat::RGBA8_UNORM, colorUsage}, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT).SampleCounts.HasFlag(static_cast<SampleCount>(samples))) GTEST_SKIP() << "no input attachment support";
+        vulkan::RenderPassDescriptionVulkan desc;
+        desc.Attachments = {
+            {.Format = TextureFormat::RGBA8_UNORM, .Samples = samples, .Load = LoadAction::Load, .Initial = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {.Format = TextureFormat::RGBA8_UNORM, .Samples = samples, .Load = LoadAction::Clear, .Store = StoreAction::Discard, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {.Format = TextureFormat::RGBA8_UNORM, .Samples = samples, .Load = LoadAction::Clear}};
+        desc.Subpasses = {{.Colors = {{1}}, .Inputs = {{0}}}, {.Colors = {{2}}, .Inputs = {{1}}}};
+        const auto layout = vulkan::RenderPassLayoutVulkan::Create(device, desc).Release();
+        ASSERT_TRUE(layout);
+        for (uint32_t i = 0; i < 2; ++i) {
+            programs[i + 3].Target = vulkan::SubpassTargetVulkan{layout, i};
+            ASSERT_NO_FATAL_FAILURE(CreateArrayProgram(device, compiler, 3, format, samples, programs[i + 3]));
+        }
+    }
+#else
+    if (native) GTEST_SKIP() << "Vulkan backend disabled";
+#endif
+    DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &gpu::test::DirectQueue(device)};
+    AsyncReadbackQueue reads{device};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const RDGAttachmentSlice slice{0, 1, 1};
+        const auto make = [&](TextureFormat fmt, TextureUses uses, [[maybe_unused]] bool input = false) {
+            const TextureDescriptor desc{.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 2, .DepthOrArraySize = 2, .MipLevels = 1, .SampleCount = samples, .Format = fmt, .Usage = uses};
+#ifdef RADRAY_ENABLE_VULKAN
+            if (input) return graph.CreateVulkanTexture({desc, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT});
+#endif
+            return graph.CreateTexture(desc);
+        };
+        const auto ds = make(format, dsUsage), color = make(TextureFormat::RGBA8_UNORM, colorUsage, native);
+        graph.AddClearColor(color, {}, RDGAttachmentSlice{0, 0, 1});
+        const auto output = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4 * samples, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget | TextureUse::CopySource});
+        const bool stencil = GetTextureFormatAspects(format).HasFlag(TextureAspect::Stencil);
+        const auto copied = native ? make(TextureFormat::RGBA8_UNORM, colorUsage) : color;
+        if (native) graph.AddClearColor(copied, {}, RDGAttachmentSlice{0, 0, 1});
+        auto readbackSource = color;
+        for (uint32_t i = 0; i < 3; ++i) {
+            auto pass = graph.AddRasterPass("array readback", PixelLocalDraw{&programs[i], i, i == 2 ? 4 * samples : 4, readbackSource}, [&](RDGRasterPassBuilder& pass, PixelLocalDraw& draw) {
+                    if (i == 0) {
+                        pass.WriteColor(0, color, LoadAction::Clear, StoreAction::Store, {}, slice);
+                        pass.SetDepthStencil(ds, TextureState::DepthWrite, LoadAction::Clear, StoreAction::Store,
+                            stencil ? LoadAction::Clear : LoadAction::DontCare, stencil ? StoreAction::Store : StoreAction::Discard, {1, 0}, slice);
+                    } else if (i == 1) {
+                        draw.Color = pass.ReadPixelLocalSnapshot(color, slice);
+                        draw.Depth = pass.ReadPixelLocal(ds, slice);
+                        pass.WriteColor(0, draw.Color);
+                        pass.SetDepthStencil(ds, stencil ? TextureState::DepthReadStencilWrite : TextureState::DepthRead, LoadAction::Load, StoreAction::Store,
+                            stencil ? LoadAction::Load : LoadAction::DontCare, stencil ? StoreAction::Store : StoreAction::Discard, {}, slice);
+                    } else {
+                        pass.ReadTexture(readbackSource).WriteColor(0, output, LoadAction::Clear, StoreAction::Store);
+                    } }, RecordArrayDraw, PrepareArrayDraw);
+            graph.AddOrderBarrier(pass.GetHandle());
+#ifdef RADRAY_ENABLE_VULKAN
+            if (native && i == 1) {
+                const auto temp = make(TextureFormat::RGBA8_UNORM, TextureUse::RenderTarget, true);
+                readbackSource = copied;
+                graph.AddVulkanRenderPass("array copy", programs[3].Target->Layout, [&](RDGVulkanRenderPassBuilder& group) {
+                    group.BindAttachment(0, color, slice).BindAttachment(1, temp, slice).BindAttachment(2, copied, slice);
+                    group.AddSubpass("copy first", PixelLocalDraw{&programs[3], 3, 4, color}, RecordArrayDraw, PrepareArrayDraw);
+                    group.AddSubpass("copy second", PixelLocalDraw{&programs[4], 3, 4, temp}, RecordArrayDraw, PrepareArrayDraw);
+                });
+            }
+#endif
+        }
+        EXPECT_TRUE(reads.EnqueueTexture(graph, 1, output));
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    reads.MarkSubmitted(1);
+    frames->WaitIdle();
+    vector<byte> bytes(2 * 4 * samples * 4);
+    ReadbackResultInfo info{};
+    ASSERT_EQ(reads.Poll(1, 1, info, bytes.data(), bytes.size()), ReadbackStatus::Ready);
+    for (uint32_t i = 0; i < bytes.size() / 4; ++i) {
+        const uint32_t id = i % samples;
+        const bool covered = (i / samples) % 4 < 2;
+        const auto asByte = [&](uint32_t c) { return std::to_integer<int>(bytes[4 * i + c]); };
+        EXPECT_NEAR(asByte(0), (id + 1) * 255. / 8, 0.51) << i;
+        EXPECT_NEAR(asByte(1), covered ? (8 + id) * 255. / 16 : 0., 0.51) << i;
+        EXPECT_EQ(asByte(2), covered ? 255 : 0) << i;
+        EXPECT_EQ(asByte(3), 255) << i;
+    }
+}
+std::string PixelLocalCaseName(const testing::TestParamInfo<PixelLocalGpuTest::ParamType>& param) {
+    const auto [mode, format, samples] = param.param;
+    return std::string{radray::format("{}_{}_{}x", mode == 0 ? "D3D12" : mode == 1 ? "Vulkan"
+                                                                     : mode == 2   ? "VulkanCoupled"
+                                                                     : mode == 3   ? "VulkanNative"
+                                                                                   : "VulkanNativeCoupled",
+                                      format, samples)
+                           .c_str()};
+}
+INSTANTIATE_TEST_SUITE_P(Backends, PixelLocalGpuTest, testing::Combine(testing::Values(0, 1, 2, 3, 4), testing::Values(TextureFormat::D32_FLOAT, TextureFormat::D24_UNORM_S8_UINT, TextureFormat::D32_FLOAT_S8_UINT), testing::Values(1u, 4u)), PixelLocalCaseName);
+
 class VolumeClearTest : public gpu::test::BackendTest {};
 TEST_P(VolumeClearTest, ClearsEverySliceOfSingleMipColorTarget) {
     auto& device = GetDevice();
@@ -246,6 +1538,75 @@ bool RecordBufferCopy(const BufferCopyData& data, RDGCopyPassContext& context) n
     context.GetCommandBuffer().CopyBufferToBuffer(destination.Buffer.Get(), destination.Offset, source.Buffer.Get(), source.Offset, data.Size);
     return true;
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+TEST_F(VulkanBoundaryTest, ManualColorStoreIsVisibleToComputeAndRaster) { StoreToCompute(vulkan::DependencyModeVulkan::Manual); }
+TEST_F(VulkanBoundaryTest, AutomaticColorStoreIsVisibleToComputeAndRaster) { StoreToCompute(vulkan::DependencyModeVulkan::Automatic); }
+
+void VulkanBoundaryTest::StoreToCompute(vulkan::DependencyModeVulkan mode) {
+    using namespace vulkan;
+    auto selected = OpenDevice(GpuBackend::Vulkan);
+    if (!selected) return;
+    FailOnNativeWarnings = true;
+    auto& device = *selected;
+    const auto format = TextureFormat::R32_UINT;
+    const auto usage = TextureUse::RenderTarget | TextureUse::Resource;
+    if (!device.QueryTextureSupport({TextureDimension::Dim2DArray, format, usage}).Supported) GTEST_SKIP();
+    const TextureDescriptor desc{.Dim = TextureDimension::Dim2DArray, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = format, .Usage = usage};
+    auto texture = device.CreateTexture(desc).Unwrap();
+    auto view = device.CreateTextureView({texture.get(), desc.Dim, format, {0, 1, 0, 1}, TextureViewUsage::Resource}).Unwrap();
+    auto render = RenderPassLayoutVulkan::Create(device, {.Attachments = {{.Format = format, .Load = LoadAction::Clear, .Final = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                                                          .Subpasses = {{.Colors = {{0}}}},
+                                                          .Mode = mode})
+                      .Unwrap();
+    constexpr uint64_t byteSize = 16 * sizeof(uint32_t);
+    auto output = device.CreateBuffer({.Size = byteSize, .Usage = BufferUse::UnorderedAccess | BufferUse::CopySource}).Unwrap();
+    auto readback = gpu::test::CreateReadbackBuffer(device, byteSize).Unwrap();
+    const array bindings{
+        BindingDescriptor{.BindingId = 0, .Kind = BindingKind::Texture, .Count = 1, .Stages = ShaderStage::Compute, .D3D12 = D3D12BindingDescriptor{GetBindingRegisterClass(BindingKind::Texture), 0, 0, D3D12BufferPlacement::Table}, .Vulkan = VulkanBindingDescriptor{0, 0}},
+        BindingDescriptor{.BindingId = 1, .Kind = BindingKind::RWStructuredBuffer, .Count = 1, .Stages = ShaderStage::Compute, .D3D12 = D3D12BindingDescriptor{GetBindingRegisterClass(BindingKind::RWStructuredBuffer), 0, 0, D3D12BufferPlacement::Table}, .Vulkan = VulkanBindingDescriptor{0, 1}}};
+    auto group = device.CreateBindingGroupLayout({bindings}).Unwrap();
+    const PipelineLayoutGroupDescriptor layoutGroup{0, group.get()};
+    const PushConstantDescriptor push{.PushId = 0, .Size = 16, .Stages = ShaderStage::Compute, .D3D12 = PushConstantDescriptor::D3D12Location{0, 0}, .Vulkan = PushConstantDescriptor::VulkanLocation{0}};
+    auto layout = device.CreatePipelineLayout({std::span{&layoutGroup, 1}, std::span{&push, 1}}).Unwrap();
+    auto shader = gpu::test::LoadShader(device, "texture_upload", "LoadUploadedTexture", ShaderStage::Compute).Unwrap();
+    auto kernel = device.CreateComputePipelineState({.PipelineLayout = layout.get(), .CS = ShaderEntry{shader.get(), "LoadUploadedTexture"}}).Unwrap();
+    auto parameters = device.CreateShaderParameterSet({group.get()}).Unwrap();
+    ASSERT_TRUE(parameters->Set(0, 0, view.get()));
+    ASSERT_TRUE(parameters->Set(1, 0, ShaderBufferBinding{output.get(), {0, byteSize}, 4}));
+    ASSERT_TRUE(parameters->FlushWrites());
+    DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &gpu::test::DirectQueue(device)};
+    auto pipeline = make_unique<UploadPipeline>(context, 1);
+    pipeline->Build = [&](RDGBuilder& graph, FrameSlot&) {
+        const auto image = graph.ImportTexture(texture.get(), TextureState::Undefined, TextureState::RenderTarget);
+        graph.AddVulkanRenderPass("source", render, [&](RDGVulkanRenderPassBuilder& group) {
+            group.BindAttachment(0, image, {}, {.color = {.uint32 = {37, 0, 0, 0}}});
+            group.AddSubpass("write", 0u, RecordEmptySubpass);
+        });
+        const auto values = graph.ImportBuffer(output.get(), BufferState::Undefined);
+        const auto result = graph.ImportBuffer(readback.get(), BufferState::HostRead, BufferState::HostRead);
+        struct Data {
+            ComputePipelineState* Kernel;
+            ShaderParameterSet* Parameters;
+        };
+        graph.AddComputePass("consume", Data{kernel.get(), parameters.get()}, +[](const Data& data, RDGComputePassContext& ctx) noexcept {
+            auto& encoder = ctx.GetEncoder();
+            encoder.BindComputePipelineState(data.Kernel);
+            encoder.BindShaderParameterSet(0, data.Parameters);
+            const array<uint32_t, 4> selection{0, 0, 4, 0};
+            if (!encoder.SetPushConstants(0, 0, std::as_bytes(std::span{selection}))) return false;
+            encoder.Dispatch(4, 4, 1);
+            return true; }).ReadTexture(image).WriteBuffer(values);
+        graph.AddCopyPass("read back", BufferCopyData{values, result, byteSize}, &RecordBufferCopy).ReadBuffer(values).WriteBuffer(result);
+        graph.AddRasterPass("load", 0u, RecordEmptySubpass).WriteColor(0, image, LoadAction::Load, StoreAction::Store).NeverCull();
+        graph.MarkOutput(result);
+    };
+    auto frames = FrameScheduler::Create(context, std::move(pipeline), 1).Unwrap();
+    ASSERT_EQ(frames->RunFrame(), FrameRunResult::Submitted);
+    frames->WaitIdle();
+    EXPECT_EQ(gpu::test::FromBytes<uint32_t>(gpu::test::MapAndRead(*readback)), vector<uint32_t>(16, 37));
+}
+#endif
 
 class BufferUploadGpuTest : public gpu::test::BackendTest {
 protected:
@@ -741,7 +2102,7 @@ TEST_P(TextureUploadGpuTest, GraphPacksPaddedVolumeSlicesAndCopiesCubeTailBlock)
                 const auto slice = ctx.ResolveBuffer(data.Output);
                 ctx.GetCommandBuffer().CopyTextureToBuffer(slice.Buffer.Get(), slice.Offset, &ctx.Resolve(data.Texture), data.Range);
                 return true;
-            }).ReadTexture(texture).WriteBuffer(result);
+            }).ReadTexture(texture, range).WriteBuffer(result);
             graph.MarkOutput(result);
         };
         read(cubeHandle, *cubeOutput, {5, 1, 2, 1});

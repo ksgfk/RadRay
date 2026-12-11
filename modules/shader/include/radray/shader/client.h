@@ -28,6 +28,7 @@ public:
     Client& operator=(const Client&) = delete;
 
     bool IsAvailable() const noexcept;
+    bool SupportsInputAttachments() const noexcept;
 
     // Identity of the loaded compiler toolchain, validated once at construction. A cache keys compiled
     // artifacts on it, so it has to be observable before anything is compiled.
@@ -55,6 +56,7 @@ private:
 
     DiagnosticResult<vector<byte>> Exchange(uint32_t op, std::span<const byte> request,
                                             std::span<const std::filesystem::path> includePaths) const;
+    uint32_t _schema{};
     mutable std::mutex _mutex;
     mutable unique_ptr<Backend> _backend;
     std::optional<radray::Hash128> _toolchainIdentity;

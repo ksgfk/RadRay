@@ -70,6 +70,7 @@ struct DescriptorCountsVulkan {
     uint64_t DynamicUniformBuffers{0};
     uint64_t StorageBuffers{0};
     uint64_t DynamicStorageBuffers{0};
+    uint64_t InputAttachments{0};
     uint64_t SampledImages{0};
     uint64_t StorageImages{0};
     uint64_t Resources{0};
@@ -89,6 +90,11 @@ struct DescriptorCountsVulkan {
                 if (binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic) DynamicStorageBuffers += binding.Count;
                 break;
             case BindingKind::Texture:
+                if (binding.Vulkan->InputAttachmentIndex) {
+                    InputAttachments += binding.Count;
+                    break;
+                }
+                [[fallthrough]];
             case BindingKind::TypedBuffer: SampledImages += binding.Count; break;
             case BindingKind::RWTexture:
             case BindingKind::RWTypedBuffer: StorageImages += binding.Count; break;
@@ -112,7 +118,8 @@ bool ValidateLayoutLimitsVulkan(const ValidationContext& context, const vulkan::
     const auto fits = [&context](uint64_t count, uint32_t limit, std::string_view name) {
         return count <= limit || context.Reject("CreatePipelineLayout", radray::format("{} exceeds {}", count, name));
     };
-    if (!fits(total.Samplers, limits.maxDescriptorSetSamplers, "maxDescriptorSetSamplers") ||
+    if (!fits(total.InputAttachments, limits.maxDescriptorSetInputAttachments, "maxDescriptorSetInputAttachments") ||
+        !fits(total.Samplers, limits.maxDescriptorSetSamplers, "maxDescriptorSetSamplers") ||
         !fits(total.UniformBuffers - total.DynamicUniformBuffers, limits.maxDescriptorSetUniformBuffers, "maxDescriptorSetUniformBuffers") ||
         !fits(total.DynamicUniformBuffers, limits.maxDescriptorSetUniformBuffersDynamic, "maxDescriptorSetUniformBuffersDynamic") ||
         !fits(total.StorageBuffers - total.DynamicStorageBuffers, limits.maxDescriptorSetStorageBuffers, "maxDescriptorSetStorageBuffers") ||
@@ -120,7 +127,8 @@ bool ValidateLayoutLimitsVulkan(const ValidationContext& context, const vulkan::
         !fits(total.SampledImages, limits.maxDescriptorSetSampledImages, "maxDescriptorSetSampledImages") ||
         !fits(total.StorageImages, limits.maxDescriptorSetStorageImages, "maxDescriptorSetStorageImages")) return false;
     for (const auto& stage : stages) {
-        if (!fits(stage.Samplers, limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers") ||
+        if (!fits(stage.InputAttachments, limits.maxPerStageDescriptorInputAttachments, "maxPerStageDescriptorInputAttachments") ||
+            !fits(stage.Samplers, limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers") ||
             !fits(stage.UniformBuffers, limits.maxPerStageDescriptorUniformBuffers, "maxPerStageDescriptorUniformBuffers") ||
             !fits(stage.StorageBuffers, limits.maxPerStageDescriptorStorageBuffers, "maxPerStageDescriptorStorageBuffers") ||
             !fits(stage.SampledImages, limits.maxPerStageDescriptorSampledImages, "maxPerStageDescriptorSampledImages") ||
@@ -411,6 +419,7 @@ struct BindingInfo {
     uint32_t Binding{0}, Count{0};
     BindingKind Kind{BindingKind::CBuffer};
     bool Dynamic{false}, Immutable{false};
+    std::optional<uint32_t> InputSlot{};
 };
 class BindingGroupLayoutValidation final : public ValidatedObject<BindingGroupLayout> {
 public:
@@ -517,6 +526,12 @@ public:
                 const auto desc = (*input)->GetDesc();
                 const auto target = Lookup(*Context, desc.Target, operation);
                 if (!target) return false;
+                if (binding.InputSlot) {
+#ifdef RADRAY_ENABLE_VULKAN
+                    if (Context->VulkanDevice && vulkan::GetInputLayoutVulkan(**input) != VK_IMAGE_LAYOUT_UNDEFINED) return true;
+#endif
+                    return Context->Reject(operation, "input attachment binding requires an input attachment view");
+                }
                 const auto expected = binding.Kind == BindingKind::RWTexture ? TextureViewUsage::UnorderedAccess : TextureViewUsage::Resource;
                 return desc.Usage == expected || Context->Reject(operation, "texture view usage does not match the binding");
             }
@@ -732,7 +747,11 @@ public:
         --DebugDepth;
     }
     void ResourceBarrier(std::span<const ResourceBarrierDescriptor> barriers) noexcept override;
+    bool CanBeginRenderPass() noexcept;
     Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept override;
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<unique_ptr<GraphicsCommandEncoder>> BeginRenderPass(const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept;
+#endif
     void EndRenderPass(unique_ptr<GraphicsCommandEncoder> encoder) noexcept override;
     Nullable<unique_ptr<ComputeCommandEncoder>> BeginComputePass() noexcept override;
     void EndComputePass(unique_ptr<ComputeCommandEncoder> encoder) noexcept override;
@@ -775,6 +794,38 @@ public:
     CommandBufferValidation* Command;
     Nullable<PipelineLayoutValidation*> Layout{nullptr};
     unordered_map<uint32_t, ShaderParameterSetValidation*> BoundSets;
+    struct AttachmentAccess {
+        Texture* Target;
+        SubresourceRange Range;
+        TextureAspects Written;
+    };
+    vector<AttachmentAccess> Attachments;
+
+    void AddAttachment(TextureView& view, TextureAspects used, TextureAspects written) {
+        const auto desc = view.GetDesc();
+        auto range = NormalizeSubresourceRange(desc.Target->GetDesc(), desc.Range).value();
+        range.Aspects &= used;
+        Attachments.push_back({desc.Target, range, range.Aspects & written});
+    }
+
+    bool AllowsBinding(const ShaderParameterValue& value) const noexcept {
+        const auto* texture = std::get_if<TextureView*>(&value);
+        if (!texture || Attachments.empty()) return true;
+        const auto view = (*texture)->GetDesc();
+        const auto range = NormalizeSubresourceRange(view.Target->GetDesc(), view.Range);
+        if (!range) return false;
+        for (const auto& attachment : Attachments) {
+            const auto& other = attachment.Range;
+            if (view.Target != attachment.Target ||
+                range->BaseMipLevel >= other.BaseMipLevel + other.MipLevelCount ||
+                other.BaseMipLevel >= range->BaseMipLevel + range->MipLevelCount ||
+                range->BaseArrayLayer >= other.BaseArrayLayer + other.ArrayLayerCount ||
+                other.BaseArrayLayer >= range->BaseArrayLayer + range->ArrayLayerCount) continue;
+            const auto conflicting = view.Usage == TextureViewUsage::UnorderedAccess ? other.Aspects : attachment.Written;
+            if (range->Aspects & conflicting) return false;
+        }
+        return true;
+    }
     bool Active(std::string_view operation) const noexcept {
         if (!this->Ready(operation)) return false;
         return (this->Open && Command->State == CommandBufferValidation::RecordingState::Recording && Command->Active.Get() == this) || this->Context->Reject(operation, "encoder is not active on its command buffer");
@@ -808,6 +859,24 @@ public:
                 const auto& value = set.Get()->Values[index][element];
                 if (!value || !set.Get()->ValidateValue(expected, *value, "BindShaderParameterSet")) {
                     this->Context->Reject("BindShaderParameterSet", "required resource is unset or invalid");
+                    return;
+                }
+                if (expected.InputSlot) {
+#ifdef RADRAY_ENABLE_VULKAN
+                    if constexpr (std::is_same_v<T, GraphicsCommandEncoder>) {
+                        if (this->Context->VulkanDevice) {
+                            auto* encoder = static_cast<vulkan::SimulateCommandEncoderVulkan*>(this->Real());
+                            if (encoder->RenderLayout && actual.Get()->InputSlot == expected.InputSlot &&
+                                encoder->CheckInputs(group, set.Get()->Real())) continue;
+                            encoder->Failed = true;
+                        }
+                    }
+#endif
+                    this->Context->Reject("BindShaderParameterSet", "input attachment does not match the current framebuffer slot, mip, layer or aspect");
+                    return;
+                }
+                if (!AllowsBinding(*value)) {
+                    this->Context->Reject("BindShaderParameterSet", "shader texture overlaps a render attachment with conflicting write access");
                     return;
                 }
             }
@@ -909,6 +978,35 @@ public:
     Nullable<GraphicsPipelineValidation*> Pipeline{nullptr};
     unordered_map<uint32_t, VertexBufferView> VertexBuffers;
     std::optional<IndexBufferView> IndexBuffer;
+#ifdef RADRAY_ENABLE_VULKAN
+    vector<TextureView*> FramebufferViews;
+    void EnterSubpass() {
+        const auto* encoder = static_cast<vulkan::SimulateCommandEncoderVulkan*>(Real());
+        const auto& stage = encoder->RenderLayout->GetDesc().Subpasses[encoder->SubpassIndex];
+        Signature = encoder->RenderLayout->GetSignature(encoder->SubpassIndex);
+        DepthUsage = TextureViewUsage::UNKNOWN;
+        Pipeline = nullptr;
+        Layout = nullptr;
+        VertexBuffers.clear();
+        IndexBuffer.reset();
+        BoundSets.clear();
+        Attachments.clear();
+        const auto add = [&](const vulkan::AttachmentReferenceVulkan& ref, TextureAspects writes) {
+            if (ref.Attachment != VK_ATTACHMENT_UNUSED) AddAttachment(*FramebufferViews[ref.Attachment], ref.Aspects, writes);
+        };
+        for (const auto& ref : stage.Colors) add(ref, TextureAspect::Color);
+        for (const auto& ref : stage.Resolves) add(ref, TextureAspect::Color);
+        for (const auto& ref : stage.Inputs) add(ref, {});
+        if (stage.DepthStencil.Attachment != VK_ATTACHMENT_UNUSED) {
+            DepthUsage = vulkan::DepthViewUsageVulkan(stage.DepthStencil);
+            TextureAspects writes{};
+            if (!IsDepthReadOnly(DepthUsage)) writes |= TextureAspect::Depth;
+            if (!IsStencilReadOnly(DepthUsage)) writes |= TextureAspect::Stencil;
+            add(stage.DepthStencil, writes);
+            add(stage.DepthStencilResolve, stage.DepthStencilResolve.Aspects);
+        }
+    }
+#endif
     void SetViewport(Viewport viewport) noexcept override {
         if (!Active("SetViewport")) return;
         if (!std::isfinite(viewport.X) || !std::isfinite(viewport.Y) || !std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) || !std::isfinite(viewport.MinDepth) || !std::isfinite(viewport.MaxDepth) || viewport.Width <= 0 || viewport.Height == 0 || (viewport.Height < 0 && Context->NativeDevice->GetBackend() != GpuBackend::Vulkan) || viewport.MinDepth < 0 || viewport.MaxDepth > 1 || viewport.MinDepth > viewport.MaxDepth) {
@@ -929,6 +1027,17 @@ public:
         if (!Active("BindGraphicsPipelineState")) return;
         const auto pipeline = WrapperOf<GraphicsPipelineValidation>(*Context, input, "BindGraphicsPipelineState");
         if (!pipeline) return;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Context->VulkanDevice) {
+            const auto* pso = static_cast<vulkan::GraphicsPipelineVulkan*>(pipeline.Get()->Real());
+            auto* encoder = static_cast<vulkan::SimulateCommandEncoderVulkan*>(Real());
+            if (pso->Target != vulkan::SubpassTargetVulkan{encoder->RenderLayout, encoder->SubpassIndex}) {
+                encoder->Failed = true;
+                Context->Reject("BindGraphicsPipelineState", "incompatible Vulkan render pass or subpass index");
+                return;
+            }
+        }
+#endif
         if (pipeline.Get()->Signature != Signature) {
             Context->Reject("BindGraphicsPipelineState", "pipeline attachment signature does not match render scope");
             return;
@@ -940,10 +1049,11 @@ public:
         Real()->BindGraphicsPipelineState(pipeline.Get()->Real());
         Command->Track(input);
         AddDependency(pipeline.Get());
-        if (Layout.Get() != pipeline.Get()->Layout) BoundSets.clear();
+        auto* selected = pipeline.Get()->Layout;
+        if (Layout.Get() != selected) BoundSets.clear();
         if (Pipeline.Get() != pipeline.Get()) VertexBuffers.clear();
         Pipeline = pipeline;
-        Layout = pipeline.Get()->Layout;
+        Layout = selected;
     }
     void SetStencilReference(uint8_t reference) noexcept override {
         if (!Active("SetStencilReference")) return;
@@ -998,6 +1108,10 @@ public:
     }
     bool DrawReady(std::string_view operation, bool indexed) const noexcept {
         if (!Active(operation)) return false;
+#ifdef RADRAY_ENABLE_VULKAN
+        if (Context->VulkanDevice && !static_cast<vulkan::SimulateCommandEncoderVulkan*>(Real())->InputsReady())
+            return Context->Reject(operation, "Vulkan subpass pipeline or input attachment group is missing or invalid");
+#endif
         if (!Pipeline || !Context->Find(Pipeline.Get()) || !Pipeline.Get()->Ready(operation)) return Context->Reject(operation, "graphics pipeline is not bound or has been destroyed");
         if (!ParametersReady(operation)) return false;
         for (const auto& binding : Pipeline.Get()->Buffers) {
@@ -1081,12 +1195,45 @@ public:
     }
 };
 
-Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
-    if (!Recording("BeginRenderPass")) return nullptr;
-    if (Allocator->Queue->GetQueueType() != QueueType::Direct) {
-        Context->Reject("BeginRenderPass", "render pass requires a graphics queue");
+bool CommandBufferValidation::CanBeginRenderPass() noexcept {
+    return Recording("BeginRenderPass") &&
+           (Allocator->Queue->GetQueueType() == QueueType::Direct || Context->Reject("BeginRenderPass", "render pass requires a graphics queue"));
+}
+
+#ifdef RADRAY_ENABLE_VULKAN
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(
+    const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept {
+    if (!CanBeginRenderPass()) return nullptr;
+    if (!Context->VulkanDevice) {
+        Context->Reject("BeginRenderPass", "explicit subpasses require a Vulkan device");
         return nullptr;
     }
+    vector<vulkan::BoundAttachmentVulkan> attachments(instance.Attachments.begin(), instance.Attachments.end());
+    for (auto& a : attachments) {
+        const auto view = Lookup(*Context, a.View, "BeginRenderPass");
+        if (!view) return nullptr;
+        a.View = view.Get();
+    }
+    const vulkan::RenderPassInstanceVulkan converted{instance.Layout, attachments};
+    if (!vulkan::ValidateRenderPassInstanceVulkan(desc, converted, *Context->VulkanDevice.Get())) {
+        Context->Reject("BeginRenderPass", "invalid explicit Vulkan render pass attachments or dimensions");
+        return nullptr;
+    }
+    auto native = static_cast<vulkan::CommandBufferVulkan*>(Real())->BeginRenderPass(desc, &converted);
+    if (!native) return nullptr;
+    auto encoder = make_unique<GraphicsEncoderValidation>(Context, native.Release(), this, instance.Layout->GetSignature(0), TextureViewUsage::UNKNOWN);
+    for (const auto& a : instance.Attachments) {
+        encoder->FramebufferViews.push_back(a.View);
+        Pin(Context->Find(a.View).Get());
+    }
+    encoder->EnterSubpass();
+    Active = encoder.get();
+    return encoder;
+}
+#endif
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRenderPass(const RenderPassBeginDescriptor& desc) noexcept {
+    if (!CanBeginRenderPass()) return nullptr;
     vector<RenderPassColorAttachment> colors(desc.Colors.begin(), desc.Colors.end());
     auto converted = desc;
     for (auto& color : colors) {
@@ -1119,10 +1266,24 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRende
     if (!native) return nullptr;
     auto encoder = make_unique<GraphicsEncoderValidation>(Context, native.Release(), this, *signature, desc.DepthStencil ? desc.DepthStencil->View->GetDesc().Usage : TextureViewUsage::UNKNOWN);
     for (const auto& color : desc.Colors) {
+        encoder->AddAttachment(*color.View, TextureAspect::Color, TextureAspect::Color);
+        if (color.ResolveTarget) encoder->AddAttachment(*color.ResolveTarget.Get(), TextureAspect::Color, TextureAspect::Color);
         Pin(Context->Find(color.View).Get());
         if (color.ResolveTarget) Pin(Context->Find(color.ResolveTarget.Get()).Get());
     }
     if (desc.DepthStencil) {
+        const auto& attachment = *desc.DepthStencil;
+        const auto usage = attachment.View->GetDesc().Usage;
+        TextureAspects written;
+        if (!IsDepthReadOnly(usage)) written |= TextureAspect::Depth;
+        if (!IsStencilReadOnly(usage)) written |= TextureAspect::Stencil;
+        encoder->AddAttachment(*attachment.View, TextureAspect::Depth | TextureAspect::Stencil, written);
+        if (attachment.Resolve) {
+            TextureAspects resolved;
+            if (attachment.Resolve->DepthMode != ResolveMode::None) resolved |= TextureAspect::Depth;
+            if (attachment.Resolve->StencilMode != ResolveMode::None) resolved |= TextureAspect::Stencil;
+            encoder->AddAttachment(*attachment.Resolve->Target, resolved, resolved);
+        }
         Pin(Context->Find(desc.DepthStencil->View).Get());
         if (desc.DepthStencil->Resolve) Pin(Context->Find(desc.DepthStencil->Resolve->Target).Get());
     }
@@ -1555,7 +1716,11 @@ void CommandBufferValidation::WriteTimestamp(const QueryTimestampDescriptor& des
     if (!Recording("WriteTimestamp", false)) return;
     const auto pool = Lookup(*Context, desc.Pool, "WriteTimestamp");
     if (!pool) return;
-    if (desc.Index >= desc.Pool->GetCount() || !ValidEnum(desc.Stage)) {
+    uint32_t width = 1;
+#ifdef RADRAY_ENABLE_VULKAN
+    if (Context->VulkanDevice) width = static_cast<vulkan::CommandBufferVulkan*>(Real())->TimestampQueryWidth;
+#endif
+    if (uint64_t{desc.Index} + width > desc.Pool->GetCount() || !ValidEnum(desc.Stage)) {
         Context->Reject("WriteTimestamp", "query index or stage is invalid");
         return;
     }
@@ -1584,19 +1749,19 @@ void CommandBufferValidation::ResolveQueryData(const QueryResolveDescriptor& des
     Real()->ResolveQueryData(converted);
 }
 
-Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<ValidationContext>& context, const TextureViewDescriptor& desc) noexcept {
+Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<ValidationContext>& context, const TextureViewDescriptor& desc, uint32_t inputLayout = 0) noexcept {
     const auto texture = WrapperOf<TextureValidation>(*context, desc.Target, "CreateTextureView");
     if (!texture) return nullptr;
     const auto target = desc.Target->GetDesc();
     auto range = desc.Range;
     if ((desc.Dim == TextureDimension::Dim1D || desc.Dim == TextureDimension::Dim2D || desc.Dim == TextureDimension::Dim3D) && range.ArrayLayerCount == SubresourceRange::All) range.ArrayLayerCount = 1;
     if (!range.Aspects && desc.Usage == TextureViewUsage::Resource && IsDepthStencilFormat(target.Format)) range.Aspects = TextureAspect::Depth;
-    if (!ValidEnum(desc.Dim) || desc.Dim == TextureDimension::UNKNOWN || !ValidEnum(desc.Format) || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Usage) || desc.Usage == TextureViewUsage::UNKNOWN) {
+    if (!ValidEnum(desc.Dim) || desc.Dim == TextureDimension::UNKNOWN || !ValidEnum(desc.Format) || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Usage) || (!inputLayout && desc.Usage == TextureViewUsage::UNKNOWN)) {
         context->Reject("CreateTextureView", "invalid view enum");
         return nullptr;
     }
     const auto normalized = NormalizeSubresourceRange(target, range);
-    if (!normalized || !ValidEnum(desc.Dim) || desc.Dim == TextureDimension::UNKNOWN || NativeDimension(desc.Dim) != NativeDimension(target.Dim) || !ValidEnum(desc.Format) || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Usage) || desc.Usage == TextureViewUsage::UNKNOWN) {
+    if (!normalized || !ValidEnum(desc.Dim) || desc.Dim == TextureDimension::UNKNOWN || NativeDimension(desc.Dim) != NativeDimension(target.Dim) || !ValidEnum(desc.Format) || desc.Format == TextureFormat::UNKNOWN || !ValidEnum(desc.Usage) || (!inputLayout && desc.Usage == TextureViewUsage::UNKNOWN)) {
         context->Reject("CreateTextureView", "invalid texture view dimension, format, usage, or range");
         return nullptr;
     }
@@ -1615,17 +1780,18 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
         context->Reject("CreateTextureView", "Vulkan cube views require a cube-compatible texture dimension");
         return nullptr;
     }
-    const auto usage = desc.Usage == TextureViewUsage::Resource ? TextureUse::Resource : desc.Usage == TextureViewUsage::RenderTarget ? TextureUse::RenderTarget
-                                                                                     : desc.Usage == TextureViewUsage::DepthRead      ? TextureUse::DepthStencilRead
-                                                                                     : IsDepthStencilViewUsage(desc.Usage)            ? TextureUse::DepthStencilWrite
-                                                                                                                                      : TextureUse::UnorderedAccess;
+    const auto usage = desc.Usage == TextureViewUsage::Resource       ? TextureUse::Resource
+                       : desc.Usage == TextureViewUsage::RenderTarget ? TextureUse::RenderTarget
+                       : desc.Usage == TextureViewUsage::DepthRead    ? TextureUse::DepthStencilRead
+                       : IsDepthStencilViewUsage(desc.Usage)          ? TextureUse::DepthStencilWrite
+                                                                      : TextureUse::UnorderedAccess;
     const bool depth = IsDepthStencilViewUsage(desc.Usage);
     const bool mixed = desc.Usage == TextureViewUsage::DepthReadStencilWrite || desc.Usage == TextureViewUsage::DepthWriteStencilRead;
     if (mixed && (!GetTextureFormatAspects(target.Format).HasFlag(TextureAspect::Stencil) || !target.Usage.HasFlag(TextureUse::DepthStencilRead) || !target.Usage.HasFlag(TextureUse::DepthStencilWrite))) {
         context->Reject("CreateTextureView", "mixed permissions require depth/stencil format and read/write usage");
         return nullptr;
     }
-    if (!target.Usage.HasFlag(usage) || (depth && (!IsDepthStencilFormat(desc.Format) || normalized->Aspects != GetTextureFormatAspects(desc.Format))) || (desc.Usage == TextureViewUsage::Resource && normalized->Aspects.HasFlag(TextureAspect::Depth) && normalized->Aspects.HasFlag(TextureAspect::Stencil)) || (desc.Usage == TextureViewUsage::UnorderedAccess && (target.SampleCount != 1 || IsDepthStencilFormat(desc.Format)))) {
+    if ((!inputLayout && !target.Usage.HasFlag(usage)) || (depth && (!IsDepthStencilFormat(desc.Format) || normalized->Aspects != GetTextureFormatAspects(desc.Format))) || (desc.Usage == TextureViewUsage::Resource && normalized->Aspects.HasFlag(TextureAspect::Depth) && normalized->Aspects.HasFlag(TextureAspect::Stencil)) || (desc.Usage == TextureViewUsage::UnorderedAccess && (target.SampleCount != 1 || IsDepthStencilFormat(desc.Format)))) {
         context->Reject("CreateTextureView", "view usage or aspects are incompatible with the texture");
         return nullptr;
     }
@@ -1639,12 +1805,19 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
 #endif
 #if defined(RADRAY_ENABLE_VULKAN)
     if (context->NativeDevice->GetBackend() == GpuBackend::Vulkan)
-        support = static_cast<vulkan::DeviceVulkan*>(context->NativeDevice.get())->ValidateTextureView(converted);
+        support = static_cast<vulkan::DeviceVulkan*>(context->NativeDevice.get())->ValidateTextureView(converted, inputLayout != 0);
 #endif
     if (!support.first) {
         context->Reject("CreateTextureView", support.second);
         return nullptr;
     }
+#ifdef RADRAY_ENABLE_VULKAN
+    if (inputLayout && context->VulkanDevice) {
+        auto result = context->VulkanDevice->CreateTextureView(converted, static_cast<VkImageLayout>(inputLayout));
+        if (!result) return nullptr;
+        return make_unique<TextureViewValidation>(context, result.Release(), desc.Target);
+    }
+#endif
     auto result = context->NativeDevice->CreateTextureView(converted);
     if (!result) return nullptr;
     return make_unique<TextureViewValidation>(context, result.Release(), desc.Target);
@@ -2091,6 +2264,20 @@ public:
         if (!result) return nullptr;
         return make_unique<BufferValidation>(_context, result.Release());
     }
+#ifdef RADRAY_ENABLE_VULKAN
+    Nullable<unique_ptr<Texture>> CreateTextureVulkan(const TextureDescriptor& desc, uint32_t extra) noexcept {
+        if (!Ready("CreateTextureVulkan") || !_context->VulkanDevice) return nullptr;
+        auto result = _context->VulkanDevice->CreateTexture(desc, extra);
+        if (!result) {
+            _context->Reject("CreateTextureVulkan", "invalid or unsupported Vulkan texture");
+            return nullptr;
+        }
+        return make_unique<TextureValidation>(_context, result.Release());
+    }
+    Nullable<unique_ptr<TextureView>> CreateInputView(const TextureViewDescriptor& desc, uint32_t layout) noexcept {
+        return Ready("CreateInputView") && _context->VulkanDevice ? CreateValidatedTextureView(_context, desc, layout) : nullptr;
+    }
+#endif
     Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept override {
         if (!Ready("CreateTexture")) return nullptr;
         const auto [valid, reason] = ValidateTextureDescriptor(desc, *this);
@@ -2151,7 +2338,7 @@ public:
         result->Descriptors.assign(desc.Bindings.begin(), desc.Bindings.end());
         for (const auto& binding : desc.Bindings) result->Bindings.push_back({binding.BindingId, binding.Count, binding.Kind,
                                                                               dx ? binding.D3D12->Placement == D3D12BufferPlacement::RootDescriptor : binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic,
-                                                                              binding.ImmutableSampler.has_value()});
+                                                                              binding.ImmutableSampler.has_value(), dx ? std::nullopt : binding.Vulkan->InputAttachmentIndex});
         return result;
     }
     Nullable<unique_ptr<PipelineLayout>> CreatePipelineLayout(const PipelineLayoutDescriptor& desc) noexcept override {
@@ -2208,6 +2395,20 @@ public:
     }
 
     Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept override {
+#ifdef RADRAY_ENABLE_VULKAN
+        return CreateGraphicsPipelineState(desc, nullptr);
+    }
+
+    Nullable<unique_ptr<GraphicsPipelineState>> CreateGraphicsPipelineState(
+        const GraphicsPipelineStateDescriptor& desc, Nullable<const vulkan::SubpassTargetVulkan*> subpass) noexcept {
+        if (subpass && !_context->VulkanDevice) {
+            _context->Reject("CreateGraphicsPipelineState", "Vulkan subpasses require a Vulkan device");
+            return nullptr;
+        }
+        const bool allowUnusedTargets = bool(subpass);
+#else
+        constexpr bool allowUnusedTargets = false;
+#endif
         if (!Ready("CreateGraphicsPipelineState")) return nullptr;
         const auto layout = WrapperOf<PipelineLayoutValidation>(*_context, desc.PipelineLayout, "CreateGraphicsPipelineState");
         if (!layout) return nullptr;
@@ -2285,7 +2486,7 @@ public:
                 return nullptr;
             }
         for (const auto& target : desc.ColorTargets)
-            if (!ValidEnum(target.Format) || target.Format == TextureFormat::UNKNOWN || IsDepthStencilFormat(target.Format) || (target.WriteMask.value() & ~uint32_t(ColorWrite::All))) {
+            if (!ValidEnum(target.Format) || (target.Format == TextureFormat::UNKNOWN && !allowUnusedTargets) || IsDepthStencilFormat(target.Format) || (target.WriteMask.value() & ~uint32_t(ColorWrite::All))) {
                 _context->Reject("CreateGraphicsPipelineState", "invalid color target format or write mask");
                 return nullptr;
             }
@@ -2293,15 +2494,23 @@ public:
             _context->Reject("CreateGraphicsPipelineState", "depth attachment requires a depth format");
             return nullptr;
         }
+        Nullable<unique_ptr<GraphicsPipelineState>> result = nullptr;
 #ifdef RADRAY_ENABLE_VULKAN
         if (auto native = _context->VulkanDevice) {
+            if (!vulkan::ValidateSubpassPipelineVulkan(converted, subpass, *native.Get())) {
+                _context->Reject("CreateGraphicsPipelineState", "input bindings or attachment signature do not match the selected Vulkan subpass");
+                return nullptr;
+            }
             if (const auto unsupported = vulkan::GetUnsupportedGraphicsStateVulkan(desc, native->EnabledFeatures, native->ExtProperties.ConservativeRasterization.has_value(), native->Properties.limits.strictLines)) {
                 _context->Reject("CreateGraphicsPipelineState", *unsupported);
                 return nullptr;
             }
-        }
+            result = native->CreateGraphicsPipelineState(converted, subpass);
+        } else
 #endif
-        auto result = _context->NativeDevice->CreateGraphicsPipelineState(converted);
+        {
+            result = _context->NativeDevice->CreateGraphicsPipelineState(converted);
+        }
         if (!result) return nullptr;
         return make_unique<GraphicsPipelineValidation>(_context, result.Release(), layout.Get(), desc);
     }
@@ -2423,5 +2632,52 @@ Nullable<shared_ptr<Device>> CreateValidationDevice(shared_ptr<Device> device, c
     context->Options = options;
     return make_shared<DeviceValidation>(std::move(context));
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+bool RecordValidationTextureBarrier(CommandBuffer& command, const vulkan::TextureBarrierVulkan& barrier) noexcept {
+    auto* wrapped = dynamic_cast<CommandBufferValidation*>(&command);
+    if (!wrapped || !wrapped->Recording("TextureBarrierVulkan") || !wrapped->Context->VulkanDevice) return false;
+    const auto native = Lookup(*wrapped->Context, barrier.Target, "TextureBarrierVulkan");
+    if (!native) return false;
+    auto converted = barrier;
+    converted.Target = native.Get();
+    if (!vulkan::TextureBarrierCommandVulkan(*wrapped->Real(), converted))
+        return wrapped->Context->Reject("TextureBarrierVulkan", "invalid texture transition");
+    wrapped->Track(barrier.Target);
+    return true;
+}
+
+Nullable<unique_ptr<Texture>> CreateValidationTextureVulkan(Device& device, const TextureDescriptor& desc, uint32_t extra) noexcept {
+    if (auto* wrapper = dynamic_cast<DeviceValidation*>(&device)) return wrapper->CreateTextureVulkan(desc, extra);
+    return nullptr;
+}
+
+Nullable<unique_ptr<TextureView>> CreateValidationInputView(Device& device, const TextureViewDescriptor& desc, uint32_t layout) noexcept {
+    if (auto* wrapper = dynamic_cast<DeviceValidation*>(&device)) return wrapper->CreateInputView(desc, layout);
+    return nullptr;
+}
+
+Nullable<unique_ptr<GraphicsPipelineState>> CreateValidationSubpassPipeline(
+    Device& device, const GraphicsPipelineStateDescriptor& desc, const vulkan::SubpassTargetVulkan& target) noexcept {
+    if (auto* wrapped = dynamic_cast<DeviceValidation*>(&device)) return wrapped->CreateGraphicsPipelineState(desc, &target);
+    return nullptr;
+}
+
+Nullable<unique_ptr<GraphicsCommandEncoder>> BeginValidationRenderPass(
+    CommandBuffer& command, const RenderPassBeginDescriptor& desc, const vulkan::RenderPassInstanceVulkan& instance) noexcept {
+    if (auto* wrapped = dynamic_cast<CommandBufferValidation*>(&command)) return wrapped->BeginRenderPass(desc, instance);
+    return nullptr;
+}
+
+bool RecordValidationSubpassCommand(GraphicsCommandEncoder& encoder, Nullable<const vulkan::SubpassDependencyVulkan*> barrier) noexcept {
+    auto* wrapped = dynamic_cast<GraphicsEncoderValidation*>(&encoder);
+    if (!wrapped || !wrapped->Active(barrier ? "SubpassBarrier" : "NextSubpass") || !wrapped->Context->VulkanDevice) return false;
+    auto* native = static_cast<vulkan::SimulateCommandEncoderVulkan*>(wrapped->Real());
+    if (barrier) return native->SubpassBarrier(*barrier.Get()) || wrapped->Context->Reject("SubpassBarrier", "barrier exceeds the active self-dependency");
+    if (!native->NextSubpass()) return wrapped->Context->Reject("NextSubpass", "no next Vulkan subpass or a prior binding failed");
+    wrapped->EnterSubpass();
+    return true;
+}
+#endif
 
 }  // namespace radray::gpu::detail

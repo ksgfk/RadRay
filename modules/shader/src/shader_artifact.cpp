@@ -165,7 +165,7 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     ShaderArtifactView result;
     DecodeShaderMetadataEnvelope(blob.first(152), result._envelope);
     const auto schema = result._envelope.SchemaVersion;
-    if (schema != kShaderMetadataSchemaVersion) {
+    if (schema != 10 && schema != kShaderMetadataSchemaVersion) {
         return {std::nullopt, radray::format("unsupported metadata schema: expected {}, got {}", kShaderMetadataSchemaVersion, schema)};
     }
     const WireMetadataEnvelope& envelope = result._envelope;
@@ -238,6 +238,9 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
             entry.InterfaceSize > envelope.Bytecode.Size - entry.InterfaceOffset) {
             return {std::nullopt, radray::format("entry record {} has an invalid name, stage, or bytecode range", index)};
         }
+        if (schema == 10 && options.Target == ShaderTarget::SPIRV &&
+            detail::HasSpirvInputAttachment(result.Bytecode().subspan(entry.InterfaceOffset, entry.InterfaceSize)))
+            return {std::nullopt, "input attachment reflection requires metadata schema 11"};
         for (size_t previous = 0; previous < index; ++previous) {
             const std::optional<std::string_view> previousName = result.GetName(result._entries[previous].Name);
             const std::optional<std::string_view> currentName = result.GetName(entry.Name);
@@ -257,6 +260,11 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
             !kind) {
             return {std::nullopt, radray::format("binding record {} has an invalid name, kind, count, stage mask, or group", index)};
         }
+        if (binding.InputAttachmentIndex &&
+            (schema < 11 || options.Target != ShaderTarget::SPIRV || binding.Count != 1 ||
+             binding.StageMask != static_cast<uint32_t>(gpu::ShaderStage::Pixel) ||
+             binding.Placement != static_cast<uint32_t>(ShaderBindingPlacement::Table)))
+            return {std::nullopt, "invalid Vulkan input attachment record"};
         if (!IsValidPlacement(binding, *kind, static_cast<ShaderTarget>(envelope.Target),
                               result._samplers.size())) {
             return {std::nullopt, radray::format("binding record {} ({}) has an invalid target placement", index, *bindingName)};

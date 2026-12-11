@@ -6,6 +6,7 @@
 
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
+#include <radray/runtime/texture_state_table.h>
 #include <radray/types.h>
 #include <radray/intrusive_ptr.h>
 
@@ -91,6 +92,10 @@ public:
     Nullable<gpu::TextureView*> GetOrCreateView(gpu::Device& device, const GpuTextureViewKey& key);
     const GpuTextureDescriptor& GetDesc() const noexcept;
     // 已提交工作的整资源终态；首次提交前为创建初态，不表示 GPU 已完成或内容已初始化。
+    TextureStateTable& GetSubmittedStates() noexcept;
+    const TextureStateTable& GetSubmittedStates() const noexcept;
+    // Returns UNKNOWN if no single TextureState represents all mip levels, layers and planes.
+    // GetSubmittedStates() preserves the full state and shader stages of each subresource.
     gpu::TextureState GetSubmittedState() const noexcept;
     // 仅更新元数据；全部子资源须处于此交接状态，调用方在实际提交后按队列顺序发布。
     void CommitSubmittedState(gpu::TextureState state) noexcept;
@@ -106,7 +111,7 @@ private:
 #ifdef RADRAY_ENABLE_PROFILER
     uint64_t _viewHits{0}, _viewMisses{0}, _viewCreates{0};
 #endif
-    gpu::TextureState _submittedState{gpu::TextureState::Undefined};
+    TextureStateTable _submittedStates;
 };
 
 // Borrowed 由外部保活到命令存储重置；Owned 在登记时去重持有 wrapper 引用。

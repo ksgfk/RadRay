@@ -1,0 +1,6 @@
+add_executable(bench_rdg_pixel_local bench_rdg_pixel_local.cpp)
+target_link_libraries(bench_rdg_pixel_local PRIVATE RadRay::runtime benchmark::benchmark)
+target_compile_definitions(bench_rdg_pixel_local PRIVATE RADRAY_PROJECT_DIR="${RADRAY_SOURCE_ROOT}")
+radray_default_compile_flags(bench_rdg_pixel_local)
+radray_optimize_flags_binary(bench_rdg_pixel_local)
+radray_set_build_path(bench_rdg_pixel_local)

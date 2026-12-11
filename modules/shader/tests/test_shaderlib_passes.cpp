@@ -69,6 +69,69 @@ TEST(RadRayShaderLibPass, ComputePassHasOneComputeEntry) {
     EXPECT_EQ(discovery.Value->KeywordGroups[0].Name, "COMPUTE_MODE");
 }
 
+TEST(RadRayShaderLibPass, PixelLocalViewsReflectAsIndependentTextures) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
+    const Client client;
+    const auto result = DiscoverAndCompile(client, {"pixel_local.hlsl", ToBytes(R"(
+#include <core/platform.hlsli>
+#include <core/pixel_local.hlsli>
+VK_BINDING(0, 0) Texture2D<float> A : register(t0);
+VK_BINDING(1, 0) Texture2DArray<float> B : register(t1);
+VK_BINDING(2, 0) Texture2DMS<float, 4> C : register(t2);
+VK_BINDING(3, 0) Texture2DMSArray<float, 4> D : register(t3);
+[shader("vertex")] float4 VSMain(uint id : SV_VertexID) : SV_Position { return float4(id, 0, 0, 1); }
+[shader("pixel")] float4 PSMain(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Target {
+    return float4(RR_LOAD_PIXEL_LOCAL(A, pos), RR_LOAD_PIXEL_LOCAL_ARRAY(B, pos),
+                  RR_LOAD_PIXEL_LOCAL_MS(C, pos, s), RR_LOAD_PIXEL_LOCAL_MS_ARRAY(D, pos, s));
+}
+)")});
+    for (auto target : {ShaderTarget::DXIL, ShaderTarget::SPIRV}) {
+        const auto artifact = DecodeLane(result, target);
+        ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+        ASSERT_EQ(artifact.Value->Bindings().size(), 4u);
+        for (const auto& binding : artifact.Value->Bindings())
+            EXPECT_EQ(DecodeBindingKind(binding.Type), gpu::BindingKind::Texture);
+    }
+}
+
+TEST(RadRayShaderLibPass, InputAttachmentSlotSurvivesCompileAndImport) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
+    const Client client;
+    if (!client.SupportsInputAttachments()) GTEST_SKIP() << "requires metadata schema 11";
+    const auto compiled = DiscoverAndCompile(client, {"local.hlsl", ToBytes(R"(
+#include <core/pixel_local.hlsli>
+VK_BINDING(3, 0) RR_PIXEL_LOCAL(float4, Color, 1, t3);
+[shader("vertex")] float4 VSMain(uint id : SV_VertexID) : SV_Position { return float4(id, 0, 0, 1); }
+[shader("pixel")] float4 PSMain(float4 pos : SV_Position) : SV_Target { return RR_LOAD_PIXEL_LOCAL(Color, pos); }
+)"),
+                                                      ShaderTargetMask::SPIRV,
+                                                      {{"RR_NATIVE_PIXEL_LOCAL", "1"}}});
+    ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
+    SpirvImportRequest request;
+    for (const auto& stage : compiled.Value->front().Stages)
+        request.Stages.push_back({stage.Stage, stage.EntryPoint, stage.Bytecode});
+    const auto imported = client.ImportSpirv(request);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    for (const auto* lane : {&compiled.Value->front(), &*imported.Value}) {
+        WireMetadataEnvelope env{};
+        ASSERT_TRUE(DecodeShaderMetadataEnvelope(std::span{lane->Metadata}.first(sizeof(env)), env));
+        const auto artifact = DecodeShaderArtifact(lane->Metadata, {ShaderTarget::SPIRV, env.GpuArtifact, env.ToolchainIdentity});
+        ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+        ASSERT_EQ(artifact.Value->Bindings().size(), 1u);
+        const auto& record = artifact.Value->Bindings().front();
+        EXPECT_EQ(record.Binding, 3u);
+        EXPECT_EQ(record.InputAttachmentIndex, 1u);
+        EXPECT_EQ(record.InputScalarKind, ShaderScalarKind::Float);
+    }
+}
+
+TEST(RadRayShaderLibPass, RejectsIncompleteSpirvModuleOnImport) {
+    const array<uint32_t, 7> words{0x07230203, 0x10000, 0, 1, 0, (2u << 16) | 17, 40};
+    const auto result = Client{}.ImportSpirv({{{ShaderStage::Pixel, "main", std::as_bytes(std::span{words})}}});
+    EXPECT_FALSE(result.Succeeded());
+    EXPECT_FALSE(result.Diagnostics.empty());
+}
+
 TEST(RadRayShaderLibPass, ComputePassPublishesStorageBufferPerTarget) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;

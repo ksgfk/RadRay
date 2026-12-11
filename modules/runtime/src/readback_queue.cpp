@@ -157,11 +157,7 @@ bool AsyncReadbackQueue::EnqueueReserved(RDGBuilder& graph, uint64_t id, RDGText
         RDGTextureHandle Source;
         gpu::TextureBufferCopyRegion Region;
     };
-    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer},
-        +[](const Copy& data, RDGCopyPassContext& context) noexcept {
-            return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region});
-        },
-        +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source).WriteBuffer(dst);
+    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer}, +[](const Copy& data, RDGCopyPassContext& context) noexcept { return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region}); }, +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source, {transfer.Source.ArrayLayer, 1, transfer.Source.MipLevel, 1}).WriteBuffer(dst);
     graph.MarkOutput(dst);
     request.Progress = State::Enqueued;
     _pendingGraph = &graph;

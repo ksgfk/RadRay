@@ -3,6 +3,10 @@
 #include <radray/runtime/material.h>
 #include <radray/runtime/mesh_draw_command.h>
 #include <radray/runtime/pipeline_layout_registry.h>
+#include <radray/runtime/pso_cache.h>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/gpu_impl/backend/vulkan_render_pass.h>
+#endif
 #include <radray/runtime/gpu_pipeline_layout.h>
 #include <radray/shader/shader_compiler_contract.h>
 #include <radray/shader/shader_reflector.h>
@@ -31,7 +35,7 @@ vector<byte> Fixture(std::string_view name, bool dxil) {
 shader::ShaderArtifactDecodeOptions Options(std::span<const byte> bytes, bool dxil) {
     shader::WireMetadataEnvelope envelope{};
     if (bytes.size() >= sizeof(envelope)) shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
+    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
 }
 
 class Pair {
@@ -173,6 +177,56 @@ TEST_P(ShaderLayoutGpuTest, MatrixArrayConstantsAndResourcesReadBack) {
         }
     for (size_t i = 0; i < 4; ++i) EXPECT_FLOAT_EQ(values[24 + i], float((i + 1) * 2));
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+class VulkanPsoCacheTest : public gpu::test::GpuTest {};
+
+TEST_F(VulkanPsoCacheTest, ReusesCompatibleLayoutsAndSeparatesOrdinaryAndIndexedSubpasses) {
+    using namespace gpu;
+    using namespace gpu::vulkan;
+    auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    FailOnNativeWarnings = true;
+    Pair pair{"layout_vertex"};
+    ASSERT_TRUE(pair.DXIL.Succeeded()) << pair.DXIL.Diagnostics;
+    ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
+    auto reflected = shader::ReflectShaderVariant(pair.Variant("Default"));
+    ASSERT_TRUE(reflected.Succeeded()) << reflected.Diagnostics;
+    AssetManager assets;
+    auto value = ShaderAsset::Create(*device, GpuAssetDesc(pair, *reflected.Value, device->GetBackend()));
+    ASSERT_TRUE(value);
+    const auto shader = assets.Emplace(std::move(*value));
+    PipelineLayoutRegistry registry{*device};
+    PsoCache cache{*device, assets, registry};
+    GraphicsPsoKey key{.Shader = shader.GetHandle()};
+    key.VertexLayouts.push_back({0, 24, VertexStepMode::Vertex});
+    key.VertexAttributes = {{0, 8, "COLOR", 0, VertexFormat::FLOAT32X4}, {0, 0, "POSITION", 0, VertexFormat::FLOAT32X2}};
+    key.Primitive.UnclippedDepth = false;
+    key.ColorTargets.push_back(ColorTargetState::Default(TextureFormat::RGBA8_UNORM));
+    auto* ordinary = cache.AcquireGraphics(key).Unwrap();
+    RenderPassDescriptionVulkan desc{
+        .Attachments = {{.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear}},
+        .Subpasses = {{.Colors = {{0}}}, {.Colors = {{0}}}}};
+    const auto original = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    SubpassTargetVulkan target{original, 0};
+    auto* first = cache.AcquireGraphics(key, target).Unwrap();
+    EXPECT_NE(first, ordinary);
+    target.Index = 1;
+    auto* second = cache.AcquireGraphics(key, target).Unwrap();
+    EXPECT_NE(second, first);
+    desc.Attachments[0].Store = StoreAction::Discard;
+    target.Layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_NE(&original->GetPass(), &target.Layout->GetPass());
+    EXPECT_EQ(cache.AcquireGraphics(key, target).Get(), second);
+    desc.Subpasses.push_back({});
+    target.Layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
+    EXPECT_NE(cache.AcquireGraphics(key, target).Unwrap(), second);
+    target.Index = 3;
+    EXPECT_FALSE(cache.AcquireGraphics(key, target));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_EQ(cache.AcquireGraphics(key).Get(), ordinary);
+}
+#endif
 
 TEST_P(ShaderLayoutGpuTest, ResolvedVertexLocationsDrawKnownColor) {
     using namespace gpu;

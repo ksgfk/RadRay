@@ -11,7 +11,7 @@ DeviceFeaturesVulkan SupportEverything() {
     DeviceFeaturesVulkan features;
     auto& core = features.Core;
     core.fullDrawIndexUint32 = core.imageCubeArray = core.depthClamp = core.depthBiasClamp = VK_TRUE;
-    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = VK_TRUE;
+    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = core.sampleRateShading = VK_TRUE;
     core.multiDrawIndirect = core.drawIndirectFirstInstance = core.samplerAnisotropy = VK_TRUE;
     core.vertexPipelineStoresAndAtomics = core.fragmentStoresAndAtomics = core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     core.robustBufferAccess = core.shaderStorageImageReadWithoutFormat = VK_TRUE;
@@ -79,7 +79,7 @@ TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {
     EXPECT_TRUE(selection.Enabled.Vulkan12.imagelessFramebuffer);
     EXPECT_FALSE(selection.Enabled.Core.robustBufferAccess);
     EXPECT_FALSE(selection.Enabled.Core.shaderStorageImageReadWithoutFormat);
-    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
+    EXPECT_TRUE(selection.Enabled.Vulkan11.multiview);
     EXPECT_FALSE(selection.Enabled.Vulkan12.shaderOutputLayer);
     EXPECT_FALSE(selection.Enabled.Vulkan12.descriptorIndexing);
     EXPECT_FALSE(selection.Enabled.Vulkan12.bufferDeviceAddress);
@@ -107,10 +107,12 @@ TEST(VulkanDeviceFeaturePolicy, MissingTimelineSemaphoreIsReportedAsRequired) {
 TEST(VulkanDeviceFeaturePolicy, DisabledRequestIsNotEnabledWhenSupported) {
     auto requests = GetRhiFeatureRequestsVulkan();
     requests.ImagelessFramebuffer = FeatureRequirementVulkan::Disabled;
+    requests.Multiview = FeatureRequirementVulkan::Disabled;
 
     const auto selection = SelectDeviceFeaturesVulkan(SupportEverything(), requests);
 
     EXPECT_FALSE(selection.Enabled.Vulkan12.imagelessFramebuffer);
+    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
 }
 
 }  // namespace

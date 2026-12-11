@@ -128,6 +128,7 @@ public:
 
 private:
     friend class FrameScheduler;
+    friend class RDGBuilder;
 
     static Nullable<unique_ptr<FrameSlot>> Create(DeviceContext& device, uint32_t index, Nullable<std::pmr::memory_resource*> memoryUpstream);
     FrameSlot(DeviceContext& device, uint32_t index, unique_ptr<gpu::CommandAllocator> allocator, Nullable<std::pmr::memory_resource*> memoryUpstream);
@@ -165,6 +166,7 @@ private:
 
     DeviceContext& _device;
     uint64_t _frameId{0};
+    uint64_t _rdgGeneration{0};
     unique_ptr<gpu::CommandAllocator> _allocator;
     TransientParameterSetPool _parameterSets;
     vector<unique_ptr<gpu::CommandBuffer>> _commands;

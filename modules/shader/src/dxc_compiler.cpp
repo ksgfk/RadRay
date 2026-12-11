@@ -20,7 +20,7 @@ namespace {
 
 bool IsValidForkAbi(const RadRayDxcAbiInfo& info) noexcept {
     if (info.AbiVersion != kShaderCompilerAbiVersion ||
-        info.MetadataSchemaVersion != kShaderMetadataSchemaVersion ||
+        (info.MetadataSchemaVersion != 10 && info.MetadataSchemaVersion != kShaderMetadataSchemaVersion) ||
         info.ToolchainMajor != 1 || info.ToolchainMinor != 10) {
         return false;
     }
@@ -77,6 +77,7 @@ DxcCompiler::DxcCompiler(std::string_view library) : _library(library) {
 
     RadRayDxcAbiInfo abi{};
     if (FAILED(_compiler->GetAbiInfo(&abi)) || !IsValidForkAbi(abi)) return;
+    _schema = abi.MetadataSchemaVersion;
     _identity.emplace();
     std::memcpy(_identity->Bytes.data(), abi.ToolchainIdentity.Bytes, _identity->Bytes.size());
 }
@@ -89,12 +90,14 @@ std::optional<Hash128> DxcCompiler::GetToolchainIdentity() const noexcept {
     return _identity;
 }
 
+uint32_t DxcCompiler::GetMetadataSchema() const noexcept { return _schema; }
+
 BinaryWriter DxcCompiler::Dispatch(uint32_t operation, std::span<const byte> payload) const {
     if (!_identity) return {};
     BinaryWriter reply;
     if (operation == ipc::QueryAbi && payload.empty()) {
         reply.U32(kShaderCompilerAbiVersion);
-        reply.U32(kShaderMetadataSchemaVersion);
+        reply.U32(_schema);
         reply.U32(1);
         reply.U32(10);
         reply.Bytes(std::as_bytes(std::span{_identity->Bytes}));
