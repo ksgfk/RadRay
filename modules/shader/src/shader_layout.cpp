@@ -452,7 +452,7 @@ void EncodeLayoutValue(BinaryWriter& writer, const T& value, uint32_t version) {
         writer.Size32(value.size());
         for (const auto& item : value) EncodeLayoutValue(writer, item, version);
     } else {
-        VisitLayoutFields(value, [&](std::string_view name, const auto& field) {
+        VisitLayoutFields(value, [&]([[maybe_unused]] std::string_view name, const auto& field) {
             if constexpr (std::same_as<T, gpu::VulkanBindingDescriptor>)
                 if (version == 1 && name == "InputAttachmentIndex") return true;
             EncodeLayoutValue(writer, field, version);
@@ -471,7 +471,7 @@ size_t MinimumLayoutBytes() {
     else {
         T value{};
         size_t result = 0;
-        VisitLayoutFields(value, [&](std::string_view name, const auto& field) {
+        VisitLayoutFields(value, [&]([[maybe_unused]] std::string_view name, const auto& field) {
             // Version 1 has no slot field, so it establishes the lower bound.
             if constexpr (std::same_as<T, gpu::VulkanBindingDescriptor>)
                 if (name == "InputAttachmentIndex") return true;
@@ -521,7 +521,7 @@ bool DecodeLayoutValue(BinaryReader& reader, T& value, uint32_t version) {
             if (!DecodeLayoutValue(reader, item, version)) return false;
         return true;
     } else
-        return VisitLayoutFields(value, [&](std::string_view name, auto& field) {
+        return VisitLayoutFields(value, [&]([[maybe_unused]] std::string_view name, auto& field) {
             if constexpr (std::same_as<T, gpu::VulkanBindingDescriptor>)
                 if (version == 1 && name == "InputAttachmentIndex") return true;
             return DecodeLayoutValue(reader, field, version);

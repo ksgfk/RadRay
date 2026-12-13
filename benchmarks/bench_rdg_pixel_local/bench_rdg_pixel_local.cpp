@@ -23,6 +23,7 @@
 #include <radray/runtime/rdg.h>
 #include <radray/shader/client.h>
 #include <radray/shader/shader_artifact.h>
+#include <radray/shader/shader_compiler_contract.h>
 
 namespace {
 using namespace radray;
@@ -122,10 +123,8 @@ bool CreateStep(Device& device, const shader::Client& compiler, uint32_t index, 
         bindings.push_back({.BindingId = i, .Kind = BindingKind::Texture, .Stages = ShaderStage::Pixel, .D3D12 = D3D12BindingDescriptor{BindingRegisterClass::SRV, i}, .Vulkan = VulkanBindingDescriptor{0, i}});
     if (step.Target && step.Target->Layout->IsNativeTiled()) {
         const auto& lane = compiled.Value->front();
-        shader::WireMetadataEnvelope envelope;
-        if (lane.Metadata.size() < 152 || !shader::DecodeShaderMetadataEnvelope(std::span{lane.Metadata}.first(152), envelope)) return false;
         const auto artifact = shader::DecodeSpirvShaderArtifact(lane.Metadata,
-                                                                {shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)});
+                                                                {lane.Target, lane.Envelope.GpuArtifact, shader::kShaderToolchainIdentity});
         if (!artifact.Succeeded()) return false;
         for (auto& binding : bindings) {
             const auto entries = artifact.Value->Generic().Bindings();
@@ -381,11 +380,12 @@ bool RunCase(const Workload& cfg, Nullable<benchmark::State*> timing, std::ostre
     if (!ctx) return false;
     auto& device = ctx->GetDevice();
     shader::Client compiler;
+    if (!compiler.IsAvailable()) return false;
     array<Step, 6> steps;
     double layoutUs = 0, psoUs = 0;
     {
         const auto start = std::chrono::steady_clock::now();
-        if (!CreateOITLayout(device, cfg, steps) || (steps[4].Target->Layout->IsNativeTiled() && !compiler.SupportsInputAttachments())) return false;
+        if (!CreateOITLayout(device, cfg, steps)) return false;
         layoutUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
     }
     const array formats{TextureFormat::RGBA8_UNORM, TextureFormat::RG32_FLOAT, TextureFormat::RG32_FLOAT,
@@ -450,7 +450,7 @@ bool Compare(const vector<byte>& a, const vector<byte>& b, uint32_t width, bool 
     return true;
 }
 
-bool Verify(std::span<const GpuBackend> backends, std::ostream& output, bool inputAttachments) {
+bool Verify(std::span<const GpuBackend> backends, std::ostream& output) {
     for (uint32_t layers : {4u, 16u}) {
         array<vector<byte>, 12> otherBackend;
         for (auto backend : backends) {
@@ -461,7 +461,7 @@ bool Verify(std::span<const GpuBackend> backends, std::ostream& output, bool inp
                     Workload cfg{backend, 32, 16, layers, bool(mode & 1), bool(mode & 2), order};
                     vector<byte> pixels;
                     if (!RunCase(cfg, nullptr, output, pixels)) return false;
-                    if (backend == GpuBackend::Vulkan && inputAttachments) {
+                    if (backend == GpuBackend::Vulkan) {
                         cfg.Subpasses = true;
                         vector<byte> merged;
                         if (!RunCase(cfg, nullptr, output, merged) || merged != pixels) return false;
@@ -503,9 +503,6 @@ int main(int argc, char** argv) {
             argv[retained++] = argv[i];
     }
     argc = retained;
-    const bool inputAttachments = std::ranges::find(backends, GpuBackend::Vulkan) != backends.end() && shader::Client{}.SupportsInputAttachments();
-    if (!inputAttachments && std::ranges::find(backends, GpuBackend::Vulkan) != backends.end())
-        std::cerr << "SKIP Vulkan input attachment cases: shader compiler requires schema 11.\n";
     if (verify) {
         std::atomic_bool validationError{};
         SetLogCallback([](LogLevel level, std::string_view message, void* data) {
@@ -513,7 +510,7 @@ int main(int argc, char** argv) {
                 static_cast<std::atomic_bool*>(data)->store(true, std::memory_order_relaxed);
         },
                        &validationError);
-        const bool matched = !backends.empty() && Verify(backends, std::cout, inputAttachments);
+        const bool matched = !backends.empty() && Verify(backends, std::cout);
         ClearLogCallback();
         return matched && !validationError.load(std::memory_order_relaxed) ? 0 : 1;
     }
@@ -526,7 +523,7 @@ int main(int argc, char** argv) {
     for (auto backend : backends) {
         for (uint32_t height : {1080u, 1440u}) {
             for (uint32_t layers : {4u, 16u}) {
-                for (uint32_t mode = 0; mode < (backend == GpuBackend::Vulkan && inputAttachments ? 8u : 4u); ++mode) {
+                for (uint32_t mode = 0; mode < (backend == GpuBackend::Vulkan ? 8u : 4u); ++mode) {
                     Workload cfg{backend, height * 16 / 9, height, layers, bool(mode & 1), bool(mode & 2), 0, bool(mode & 4)};
                     const auto name = radray::format("PixelLocal/{}/{}p/{}L/{}", backend, height, layers, mode);
                     benchmark::RegisterBenchmark(name.c_str(), [&, cfg](benchmark::State& state) {

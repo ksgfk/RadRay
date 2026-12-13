@@ -2,22 +2,22 @@
     "Artifacts": [
         {
             "Name": "radray_dxc",
-            "Version": "1.10.2611.radray.2",
+            "Version": "1.10.2611.radray.4",
             "Url": "https://github.com/ksgfk/dxc-autobuild/releases/download/latest/dxc-{Platform}-{Arch}-{Version}.zip",
             "EnforceHash": true,
             "Triplets": [
                 {
                     "Platform": "linux",
                     "Arch": "x64",
-                    "Hash": "b9e1f330268a3370dcbe2c776c1724064b4aae9b951a1e96cee6392cbfb36dd1",
-                    "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "lib/libdxcompiler.so", "lib/libdxil.so"],
-                    "Executables": ["bin/dxc"]
+                    "Hash": "1cf217e0dd4db3bd60b3140fd217d4793d56b80e20469a326a4db709926f1c52",
+                    "ValidationFiles": ["include/dxc/WinAdapter.h", "include/dxc/dxcapi.h", "include/dxc/dxcapi_radrayext.h", "include/dxc/radray_metadata.h", "include/dxc/radray_records.h", "include/dxc/radray_visitors.h", "include/dxc/radray_requests.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "lib/libdxcompiler.so", "lib/libdxil.so"],
+                    "Executables": ["bin/dxc", "bin/radray_wire_probe"]
                 },
                 {
                     "Platform": "windows",
                     "Arch": "x64",
-                    "Hash": "a855d4a9b026881c1b7fedce8932fb1f24fe46595e7e6e08f9b670f49a233ab7",
-                    "ValidationFiles": ["include/dxc/dxcapi_radrayext.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "bin/dxc.exe", "bin/dxcompiler.dll", "bin/dxil.dll"]
+                    "Hash": "744e27952f2e4841ae826d5617dd3222f610dedf1ebfa0678d0708a40a1eb612",
+                    "ValidationFiles": ["include/dxc/dxcapi.h", "include/dxc/dxcapi_radrayext.h", "include/dxc/radray_metadata.h", "include/dxc/radray_records.h", "include/dxc/radray_visitors.h", "include/dxc/radray_requests.h", "lib/cmake/RadRayDXC/RadRayDXCConfig.cmake", "bin/dxc.exe", "bin/radray_wire_probe.exe", "bin/dxcompiler.dll", "bin/dxil.dll"]
                 }
             ]
         }

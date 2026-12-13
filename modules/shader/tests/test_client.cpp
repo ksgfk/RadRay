@@ -1,4 +1,6 @@
 #include <radray/shader/client.h>
+#include <radray/shader/shader_artifact.h>
+#include <radray/shader/shader_compiler_contract.h>
 #include <radray/shader/shader_reflector.h>
 
 #include "compiler_test_utils.h"
@@ -119,9 +121,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     ASSERT_EQ(imported.Value->Stages.size(), 1u);
     EXPECT_EQ(imported.Value->Stages.front().EntryPoint, stage.EntryPoint);
     const auto options = [](const CompileTargetLane& lane) {
-        WireMetadataEnvelope envelope{};
-        DecodeShaderMetadataEnvelope(std::span{lane.Metadata}.first(sizeof(envelope)), envelope);
-        return ShaderArtifactDecodeOptions{lane.Target, envelope.GpuArtifact, ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
+        return ShaderArtifactDecodeOptions{lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity};
     };
     auto dx = DecodeDxilShaderArtifact(dxLane->Metadata, options(*dxLane));
     auto vk = DecodeSpirvShaderArtifact(vkLane->Metadata, options(*vkLane));
@@ -129,7 +129,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     for (const auto* artifact : {&dx.Value->Generic(), &vk.Value->Generic()}) {
         SCOPED_TRACE(static_cast<uint32_t>(artifact->Envelope().Target));
-        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, ShaderToolchainIdentityForSchema(artifact->Envelope().SchemaVersion));
+        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, kShaderToolchainIdentity);
         EXPECT_EQ(artifact->Envelope().StageMask, kVertexBit);
         const auto constants = artifact->FindBinding("Constants");
         ASSERT_TRUE(constants.has_value());
@@ -163,11 +163,11 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
     std::memcpy(declaration.data(), &opcode, 4);
     std::memcpy(declaration.data() + 4, extension, sizeof(extension));
     extended.insert(extended.begin() + at, declaration.begin(), declaration.end());
-    auto forbidden = input;
-    forbidden.Stages[0].Bytecode = extended;
-    auto denied = client.ImportSpirv(forbidden);
-    EXPECT_FALSE(denied.Succeeded());
-    EXPECT_NE(denied.Diagnostics.find("SPV_GOOGLE"), string::npos);
+    auto annotated = input;
+    annotated.Stages[0].Bytecode = extended;
+    auto preserved = client.ImportSpirv(annotated);
+    ASSERT_TRUE(preserved.Succeeded()) << preserved.Diagnostics;
+    EXPECT_EQ(preserved.Value->Bytecode, extended);
     auto invalid = input;
     invalid.Stages[0].Bytecode = invalid.Stages[0].Bytecode.first(8);
     EXPECT_FALSE(client.ImportSpirv(invalid).Succeeded());
@@ -183,6 +183,76 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
         EXPECT_EQ(after.sa_sigaction, before[i].sa_sigaction);
     }
 #endif
+}
+
+TEST(RadRayShaderCompilerClient, ImportsGraphicsModulesInCallerOrder) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+    Client client;
+    auto input = Graphics(ShaderTargetMask::SPIRV);
+    input.Policy.SpirvTargetEnv = SpirvTargetEnvironment::Vulkan1_3;
+    const auto compiled = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
+    const auto& source = compiled.Value->front();
+    ASSERT_EQ(source.Stages.size(), 2u);
+    EXPECT_EQ(source.Stages[0].Stage, ShaderStage::Vertex);
+    EXPECT_EQ(source.Stages[1].Stage, ShaderStage::Pixel);
+
+    SpirvImportRequest request{
+        {{ShaderStage::Pixel, "PSMain", source.Stages[1].Bytecode},
+         {ShaderStage::Vertex, {}, source.Stages[0].Bytecode}},
+        {{0, "POSITION", 0}},
+        SpirvTargetEnvironment::Vulkan1_3};
+    const auto imported = client.ImportSpirv(request);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    const auto& lane = *imported.Value;
+    EXPECT_EQ(lane.Envelope.SchemaVersion, kShaderMetadataSchemaVersion);
+    EXPECT_EQ(lane.Envelope.StageMask, source.Envelope.StageMask);
+    EXPECT_NE(lane.Envelope.Flags, source.Envelope.Flags);
+    ASSERT_EQ(lane.Stages.size(), source.Stages.size());
+    auto artifact = DecodeShaderArtifact(lane.Metadata, {lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity});
+    ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+    for (size_t i = 0; i < lane.Stages.size(); ++i) {
+        const auto& expected = source.Stages[1 - i];
+        EXPECT_EQ(lane.Stages[i].Stage, expected.Stage);
+        EXPECT_EQ(lane.Stages[i].EntryPoint, expected.EntryPoint);
+        EXPECT_EQ(lane.Stages[i].Bytecode, expected.Bytecode);
+        const auto code = artifact.Value->FindStageBytecode(expected.Stage);
+        ASSERT_TRUE(code);
+        EXPECT_TRUE(std::ranges::equal(*code, expected.Bytecode));
+    }
+
+    request.Stages.front().EntryPoint = "WrongEntry";
+    EXPECT_FALSE(client.ImportSpirv(request).Succeeded());
+    EXPECT_TRUE(client.IsAvailable());
+}
+
+TEST(RadRayShaderCompilerClient, PreservesIdenticallyNamedEntriesInDifferentSpirvModules) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+    Client client;
+    auto input = Graphics(ShaderTargetMask::SPIRV);
+    input.Defines = {{"VSMain", "main"}};
+    const auto vs = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(vs.Succeeded()) << vs.Diagnostics;
+    input.Defines = {{"PSMain", "main"}};
+    const auto ps = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(ps.Succeeded()) << ps.Diagnostics;
+    const auto& vertex = vs.Value->front().Stages.front();
+    const auto& pixel = ps.Value->front().Stages.back();
+    SpirvImportRequest request{{{ShaderStage::Pixel, "main", pixel.Bytecode}}};
+    const auto single = client.ImportSpirv(request);
+    ASSERT_TRUE(single.Succeeded()) << single.Diagnostics;
+    EXPECT_EQ(single.Value->Envelope.StageMask, kPixelBit);
+    request.Stages.push_back({ShaderStage::Vertex, "main", vertex.Bytecode});
+    const auto imported = client.ImportSpirv(request);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    const auto& lane = *imported.Value;
+    const auto artifact = DecodeShaderArtifact(lane.Metadata, {lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity});
+    ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+    for (const auto& module : request.Stages) {
+        const auto code = artifact.Value->FindStageBytecode(module.Stage);
+        ASSERT_TRUE(code);
+        EXPECT_TRUE(std::ranges::equal(*code, module.Bytecode));
+    }
 }
 
 #ifndef RADRAY_PLATFORM_WINDOWS
@@ -209,7 +279,7 @@ TEST(RadRayShaderCompilerClient, LoadsCanonicalCompilerLibrary) {
 #ifdef RADRAY_PLATFORM_WINDOWS
         EXPECT_NE(GetModuleHandleW(L"dxcompiler.dll"), nullptr);
 #endif
-        EXPECT_TRUE(identity->ToHex() == "1a020a017261647261792d312e313000" || identity->ToHex() == "19020a017261647261792d312e313000");
+        EXPECT_EQ(identity->ToHex(), "1b020a017261647261792d312e313000");
     }
 }
 
@@ -580,7 +650,7 @@ TEST(RadRayShaderCompilerClient, AcceptsEverySupportedHlslVersion) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
     ASSERT_TRUE(client.IsAvailable());
-    for (const uint32_t version : {2016u, 2017u, 2018u, 2021u}) {
+    for (const uint32_t version : {2016u, 2017u, 2018u, 2021u, 2029u}) {
         VariantInput input = VertexOnly();
         input.Policy.HlslVersion = version;
 
@@ -602,7 +672,7 @@ TEST(RadRayShaderCompilerClient, RejectsUnsupportedPolicyValues) {
         {.DebugInfo = 2},
         {.AllResourcesBound = 2},
         {.Warnings = static_cast<shader::WarningPolicy>(2)},
-        {.SpirvTargetEnv = static_cast<shader::SpirvTargetEnvironment>(1)},
+        {.SpirvTargetEnv = static_cast<shader::SpirvTargetEnvironment>(2)},
         {.HlslVersion = 2020},
         {.Reserved = 1},
     };

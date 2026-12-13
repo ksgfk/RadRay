@@ -127,7 +127,7 @@ private:
 };
 
 std::optional<gpu::SamplerDescriptor> Sampler(const shader::ShaderArtifactSamplerRecord& source) {
-    // Direct casts below depend on these schema 10 codes.
+    // The projected sampler fields use Vulkan enumerants.
     static_assert(static_cast<uint32_t>(gpu::FilterMode::Nearest) == 0 &&
                   static_cast<uint32_t>(gpu::FilterMode::Linear) == 1);
     static_assert(static_cast<uint32_t>(gpu::CompareFunction::Never) == 0 &&

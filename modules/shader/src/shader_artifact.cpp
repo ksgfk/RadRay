@@ -1,10 +1,9 @@
 #include <radray/shader/shader_artifact.h>
 #include <radray/gpu/types.h>
+#include "dxc_metadata.h"
 #include "record_validation.h"
 #include <radray/shader/shader_compiler_contract.h>
 
-#include <cstring>
-#include <iterator>
 #include <utility>
 
 #include <radray/logger.h>
@@ -16,39 +15,6 @@ constexpr uint32_t kStageMask =
     (1u << static_cast<uint8_t>(ShaderStage::Vertex)) |
     (1u << static_cast<uint8_t>(ShaderStage::Pixel)) |
     (1u << static_cast<uint8_t>(ShaderStage::Compute));
-
-bool IsRangeAfterHeader(const WireBlobRange& range, uint32_t headerSize) noexcept {
-    return range.Size == 0 || range.Offset >= headerSize;
-}
-
-bool RangesOverlap(
-    const WireBlobRange& lhs,
-    const WireBlobRange& rhs) noexcept {
-    if (lhs.Size == 0 || rhs.Size == 0) {
-        return false;
-    }
-    const uint64_t lhsEnd = static_cast<uint64_t>(lhs.Offset) + lhs.Size;
-    const uint64_t rhsEnd = static_cast<uint64_t>(rhs.Offset) + rhs.Size;
-    return lhs.Offset < rhsEnd && rhs.Offset < lhsEnd;
-}
-
-template <typename T>
-bool CopyRecords(
-    std::span<const byte> blob,
-    const WireBlobRange& range,
-    vector<T>& records) {
-    if (range.Size == 0) {
-        return true;
-    }
-    const auto stride = GetShaderMetadataRecordSize(T{});
-    if (range.Size % stride != 0 || range.Offset > blob.size() || range.Size > blob.size() - range.Offset) {
-        return false;
-    }
-    records.resize(range.Size / stride);
-    for (size_t i = 0; i < records.size(); ++i)
-        if (!DecodeShaderMetadataRecord(blob.subspan(range.Offset + i * stride, stride), records[i])) return false;
-    return true;
-}
 
 // Placement legality mirrors the compiler's 2122 check, so a hand-built or tampered artifact
 // cannot ask a backend to do something the policy frontend would have rejected.
@@ -158,76 +124,20 @@ std::optional<ShaderArtifactBindingView> ShaderArtifactView::FindBinding(
 DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
     std::span<const byte> blob,
     const ShaderArtifactDecodeOptions& options) {
-    if (blob.size() < sizeof(WireMetadataEnvelope)) {
-        return {std::nullopt, radray::format("metadata envelope is truncated: expected at least {} bytes, got {}", sizeof(WireMetadataEnvelope), blob.size())};
-    }
-
     ShaderArtifactView result;
-    DecodeShaderMetadataEnvelope(blob.first(152), result._envelope);
-    const auto schema = result._envelope.SchemaVersion;
-    if (schema != 10 && schema != kShaderMetadataSchemaVersion) {
-        return {std::nullopt, radray::format("unsupported metadata schema: expected {}, got {}", kShaderMetadataSchemaVersion, schema)};
-    }
+    const detail::ArtifactRecords records{result._envelope, result._entries, result._bindings, result._types,
+                                          result._rootConstants, result._vertexInputs, result._samplers};
     const WireMetadataEnvelope& envelope = result._envelope;
-    if (envelope.Target > static_cast<uint8_t>(ShaderTarget::SPIRV)) {
-        return {std::nullopt, radray::format("artifact target does not match the requested decoder: requested {}", static_cast<uint32_t>(options.Target))};
+    if (auto issue = detail::ReadDxcArtifact(blob, records); !issue.empty()) {
+        return {std::nullopt, std::move(issue)};
     }
-    // The carrier belongs to DXIL and the sampler records belong to SPIR-V. Neither lane may
-    // publish the other's form of the same policy.
-    if (envelope.Target == static_cast<uint8_t>(ShaderTarget::SPIRV) &&
-        envelope.RootSignature.Size != 0) {
-        return {std::nullopt, "root signature carrier is invalid for this target or lies outside the payload"};
-    }
-    if (envelope.Target == static_cast<uint8_t>(ShaderTarget::DXIL) &&
-        envelope.SamplerRecords.Size != 0) {
-        return {std::nullopt, "sampler records are invalid for this target or contain unsupported sampler state"};
-    }
-    if (!ValidateWireMetadataEnvelope(blob, options.Target, options.ExpectedGpuArtifact)) {
-        return {std::nullopt, "metadata envelope magic, size, target, artifact identity, or payload range is invalid"};
-    }
+    if (envelope.Target != static_cast<uint8_t>(options.Target) || envelope.GpuArtifact != options.ExpectedGpuArtifact)
+        return {std::nullopt, "metadata target or GPU artifact identity mismatch"};
     if (options.ExpectedToolchainIdentity != 0 &&
         envelope.ToolchainIdentity != options.ExpectedToolchainIdentity) {
         return {std::nullopt, radray::format("toolchain identity mismatch: expected {:#x}, got {:#x}", options.ExpectedToolchainIdentity, envelope.ToolchainIdentity)};
     }
     result._blob.assign(blob.begin(), blob.end());
-    // Every section must sit past the header and no two may overlap: sections are copied out by
-    // offset, so an overlap would let one record array reinterpret another's bytes.
-    const WireBlobRange sections[]{
-        envelope.EntryRecords,
-        envelope.BindingRecords,
-        envelope.TypeRecords,
-        envelope.RootConstantRecords,
-        envelope.VertexInputRecords,
-        envelope.SamplerRecords,
-        envelope.RootSignature,
-        envelope.Bytecode};
-    if (envelope.HeaderSize != sizeof(WireMetadataEnvelope)) {
-        return {std::nullopt, radray::format("metadata header size mismatch: expected {}, got {}", sizeof(WireMetadataEnvelope), envelope.HeaderSize)};
-    }
-    for (size_t index = 0; index < std::size(sections); ++index) {
-        if (!IsRangeAfterHeader(sections[index], envelope.HeaderSize)) {
-            return {std::nullopt, radray::format("metadata section {} overlaps header: offset {}, size {}", index, sections[index].Offset, sections[index].Size)};
-        }
-        for (size_t previous = 0; previous < index; ++previous) {
-            if (RangesOverlap(sections[previous], sections[index])) {
-                return {std::nullopt, radray::format("metadata section {} overlaps section {}", index, previous)};
-            }
-        }
-    }
-    if (envelope.RootSignature.Size != 0 &&
-        (!envelope.RootSignature.IsWithin(static_cast<uint32_t>(blob.size())) ||
-         envelope.RootSignature.Offset < envelope.HeaderSize)) {
-        return {std::nullopt, "root signature carrier is invalid for this target or lies outside the payload"};
-    }
-
-    if (!CopyRecords(blob, envelope.EntryRecords, result._entries) ||
-        !CopyRecords(blob, envelope.BindingRecords, result._bindings) ||
-        !CopyRecords(blob, envelope.TypeRecords, result._types) ||
-        !CopyRecords(blob, envelope.RootConstantRecords, result._rootConstants) ||
-        !CopyRecords(blob, envelope.VertexInputRecords, result._vertexInputs) ||
-        !CopyRecords(blob, envelope.SamplerRecords, result._samplers)) {
-        return {std::nullopt, "metadata record range is misaligned or outside the payload"};
-    }
 
     for (size_t index = 0; index < result._entries.size(); ++index) {
         const ShaderArtifactEntryRecord& entry = result._entries[index];
@@ -237,16 +147,6 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
             entry.InterfaceOffset > envelope.Bytecode.Size ||
             entry.InterfaceSize > envelope.Bytecode.Size - entry.InterfaceOffset) {
             return {std::nullopt, radray::format("entry record {} has an invalid name, stage, or bytecode range", index)};
-        }
-        if (schema == 10 && options.Target == ShaderTarget::SPIRV &&
-            detail::HasSpirvInputAttachment(result.Bytecode().subspan(entry.InterfaceOffset, entry.InterfaceSize)))
-            return {std::nullopt, "input attachment reflection requires metadata schema 11"};
-        for (size_t previous = 0; previous < index; ++previous) {
-            const std::optional<std::string_view> previousName = result.GetName(result._entries[previous].Name);
-            const std::optional<std::string_view> currentName = result.GetName(entry.Name);
-            if (previousName.has_value() && currentName.has_value() && previousName == currentName) {
-                return {std::nullopt, radray::format("duplicate entry name at record {}: {}", index, *currentName)};
-            }
         }
     }
 
@@ -261,7 +161,7 @@ DiagnosticResult<ShaderArtifactView> DecodeShaderArtifact(
             return {std::nullopt, radray::format("binding record {} has an invalid name, kind, count, stage mask, or group", index)};
         }
         if (binding.InputAttachmentIndex &&
-            (schema < 11 || options.Target != ShaderTarget::SPIRV || binding.Count != 1 ||
+            (options.Target != ShaderTarget::SPIRV || binding.Count != 1 ||
              binding.StageMask != static_cast<uint32_t>(gpu::ShaderStage::Pixel) ||
              binding.Placement != static_cast<uint32_t>(ShaderBindingPlacement::Table)))
             return {std::nullopt, "invalid Vulkan input attachment record"};

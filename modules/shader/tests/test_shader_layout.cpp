@@ -229,6 +229,7 @@ TEST(ShaderLayout, BinaryRejectsEveryTruncatedPrefixAndExcessiveCountsWithoutCha
         EXPECT_FALSE(shader::ReadShaderPipelineLayoutBinary(std::span{*bytes}.first(count), output));
     }
     auto corrupted = *bytes;
+    ASSERT_GE(corrupted.size(), 16u);
     std::fill(corrupted.begin() + 12, corrupted.begin() + 16, byte{0xff});
     EXPECT_FALSE(shader::ReadShaderPipelineLayoutBinary(corrupted, output));
     EXPECT_EQ(shader::WriteShaderPipelineLayoutBinary(output), bytes);

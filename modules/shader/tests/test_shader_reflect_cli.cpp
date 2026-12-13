@@ -43,7 +43,7 @@ protected:
             ASSERT_TRUE(WriteBinaryFile(_directory / name, *bytes));
             shader::WireMetadataEnvelope envelope{};
             ASSERT_GE(bytes->size(), sizeof(envelope));
-            ASSERT_TRUE(shader::DecodeShaderMetadataEnvelope(std::span<const byte>{*bytes}.first(152), envelope));
+            ASSERT_TRUE(shader::DecodeShaderMetadataEnvelope(*bytes, envelope));
             auto target = variant.AddObject(dxil ? "dxil" : "spirv");
             target.AddString("path", name);
             target.AddString("gpuArtifactHash", incorrectHash ? string(32, '0') : envelope.GpuArtifact.ToHex());
@@ -140,11 +140,11 @@ void CSMain() {
     for (const auto& lane : *compiled.Value) {
         if (lane.Target == ShaderTarget::DXIL) {
             dxBytes = lane.Metadata;
-            ASSERT_TRUE(DecodeShaderMetadataEnvelope(std::span<const byte>{dxBytes}.first(152), dxEnv));
+            ASSERT_TRUE(DecodeShaderMetadataEnvelope(dxBytes, dxEnv));
             ASSERT_TRUE(WriteBinaryFile(_directory / "promoted.dxil.bin", dxBytes));
         } else {
             vkBytes = lane.Metadata;
-            ASSERT_TRUE(DecodeShaderMetadataEnvelope(std::span<const byte>{vkBytes}.first(152), vkEnv));
+            ASSERT_TRUE(DecodeShaderMetadataEnvelope(vkBytes, vkEnv));
             ASSERT_TRUE(WriteBinaryFile(_directory / "promoted.spirv.bin", vkBytes));
         }
     }
@@ -188,8 +188,8 @@ void CSMain() {
     writeManifest(false);
     ASSERT_EQ(RunCli(), 0);
 
-    auto dxDecoded = DecodeDxilShaderArtifact(dxBytes, {ShaderTarget::DXIL, dxEnv.GpuArtifact, ShaderToolchainIdentityForSchema(dxEnv.SchemaVersion)});
-    auto vkDecoded = DecodeSpirvShaderArtifact(vkBytes, {ShaderTarget::SPIRV, vkEnv.GpuArtifact, ShaderToolchainIdentityForSchema(vkEnv.SchemaVersion)});
+    auto dxDecoded = DecodeDxilShaderArtifact(dxBytes, {ShaderTarget::DXIL, dxEnv.GpuArtifact, kShaderToolchainIdentity});
+    auto vkDecoded = DecodeSpirvShaderArtifact(vkBytes, {ShaderTarget::SPIRV, vkEnv.GpuArtifact, kShaderToolchainIdentity});
     ASSERT_TRUE(dxDecoded.Succeeded() && vkDecoded.Succeeded());
     ShaderReflectionPolicy expectedPolicy;
     expectedPolicy.PushConstants.push_back({.Name = "SharedPush", .PushId = 1, .PromoteDxilCBufferToRootConstants = true});

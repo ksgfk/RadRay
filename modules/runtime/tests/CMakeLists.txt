@@ -40,7 +40,7 @@ radray_default_compile_flags(test_radray_runtime)
 radray_optimize_flags_binary(test_radray_runtime)
 radray_set_build_path(test_radray_runtime)
 radray_use_test_shaders(test_radray_runtime)
-gtest_discover_tests(test_radray_runtime)
+radray_discover_shader_tests(test_radray_runtime)
 
 if (NOT RADRAY_ENABLE_MIMALLOC)
     # 独立进程映像替换全局 operator new/delete，用于 O1/O2/M2 零堆分配验收。

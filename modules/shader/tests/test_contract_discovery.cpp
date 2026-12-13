@@ -66,7 +66,7 @@ TEST(RadRayContractDiscovery, RejectsHashThatDoesNotMatchContents) {
 }
 
 TEST(RadRayContractDiscovery, AcceptsPublishedComputeDigest) {
-    // Digest from the schema 10 compute fixture at 7f53d3e1.
+    // Published source contract for a single CSMain compute entry.
     constexpr ContractHash digest{{0x0b, 0xce, 0x77, 0x13, 0x88, 0x92, 0xf0, 0x2a,
                                    0xa3, 0x65, 0xbb, 0x0b, 0x59, 0xa5, 0xf6, 0x20}};
     const auto blob = MakeContractBlob(kShaderContractWireMagic, static_cast<uint8_t>(ShaderKind::Compute), digest);

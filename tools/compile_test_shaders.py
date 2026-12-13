@@ -78,12 +78,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, help="Configured shader-enabled RadRay build directory")
     parser.add_argument("--config", default="Debug", choices=("Debug", "Release"))
-    parser.add_argument("--output-dir", type=Path, default=root / "build/test_shaders")
-    parser.add_argument("--dxc", type=Path, default=root / "SDKs/radray_dxc/extracted/bin" / ("dxc.exe" if os.name == "nt" else "dxc"))
+    parser.add_argument("--output-dir", type=Path, help="Override the configured RADRAY_TEST_SHADER_DIR")
+    parser.add_argument("--dxc", type=Path, help="Override the DXC executable from the configured SDK")
     parser.add_argument("--check", action="store_true", help="Check fixtures without building or loading DXC")
     parser.add_argument("--force", action="store_true", help="Recompile even when all inputs and outputs match")
     args = parser.parse_args()
-    output = args.output_dir.resolve()
+    cache_path = args.build_dir / "CMakeCache.txt" if args.build_dir else None
+    cache = read_cache(cache_path) if cache_path and cache_path.is_file() else {}
+    output = (args.output_dir or Path(cache.get("RADRAY_TEST_SHADER_DIR", root / "build/test_shaders"))).resolve()
     sources = source_hash(root)
     if args.check:
         problem = check_outputs(output, sources)
@@ -94,11 +96,10 @@ def main():
         print(f"Test shader fixtures verified: {output}")
         return
 
-    if args.build_dir is None or not (args.build_dir / "CMakeCache.txt").is_file():
+    if not cache:
         parser.error("--build-dir must be a configured RadRay directory with "
                      "RADRAY_BUILD_SHADER=ON and RADRAY_BUILD_TESTS=ON. Configure first; no dependencies are downloaded.")
     build = args.build_dir.resolve()
-    cache = read_cache(build / "CMakeCache.txt")
     if Path(cache.get("RadRay_SOURCE_DIR", "")).resolve() != root:
         parser.error("--build-dir must belong to this RadRay checkout")
     for option in ("RADRAY_BUILD_SHADER", "RADRAY_BUILD_TESTS"):
@@ -108,7 +109,8 @@ def main():
     configurations = cache.get("CMAKE_CONFIGURATION_TYPES", cache.get("CMAKE_BUILD_TYPE", "")).split(";")
     if args.config not in configurations:
         parser.error(f"{args.config} is not configured in {build}: {configurations}")
-    dxc = args.dxc.resolve()
+    sdk = Path(cache.get("RADRAY_DXC_ROOT") or root / "SDKs/radray_dxc/extracted")
+    dxc = (args.dxc or sdk / "bin" / ("dxc.exe" if os.name == "nt" else "dxc")).resolve()
     if os.name == "nt":
         library_dir = dxc.parent
         libraries = ["dxcompiler.dll", "dxil.dll"]

@@ -97,7 +97,7 @@ VK_BINDING(3, 0) Texture2DMSArray<float, 4> D : register(t3);
 TEST(RadRayShaderLibPass, InputAttachmentSlotSurvivesCompileAndImport) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
-    if (!client.SupportsInputAttachments()) GTEST_SKIP() << "requires metadata schema 11";
+    ASSERT_TRUE(client.IsAvailable());
     const auto compiled = DiscoverAndCompile(client, {"local.hlsl", ToBytes(R"(
 #include <core/pixel_local.hlsli>
 VK_BINDING(3, 0) RR_PIXEL_LOCAL(float4, Color, 1, t3);
@@ -114,7 +114,7 @@ VK_BINDING(3, 0) RR_PIXEL_LOCAL(float4, Color, 1, t3);
     ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
     for (const auto* lane : {&compiled.Value->front(), &*imported.Value}) {
         WireMetadataEnvelope env{};
-        ASSERT_TRUE(DecodeShaderMetadataEnvelope(std::span{lane->Metadata}.first(sizeof(env)), env));
+        ASSERT_TRUE(DecodeShaderMetadataEnvelope(lane->Metadata, env));
         const auto artifact = DecodeShaderArtifact(lane->Metadata, {ShaderTarget::SPIRV, env.GpuArtifact, env.ToolchainIdentity});
         ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
         ASSERT_EQ(artifact.Value->Bindings().size(), 1u);

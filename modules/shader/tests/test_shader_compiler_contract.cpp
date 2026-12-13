@@ -1,28 +1,22 @@
 #include <radray/shader/shader_compiler_contract.h>
 
-#include "compiler_test_utils.h"
-
-#include <cstring>
 #include <algorithm>
+#include <iterator>
+#include <span>
+
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+// dxcapi.h expects the Win32 COM declarations to be available.
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <objidl.h>                // IWYU pragma: keep
+#endif
+#include <dxc/radray_metadata.h>
+#include <dxc/radray_requests.h>
 
 #include <gtest/gtest.h>
 
 namespace radray::shader {
 namespace {
-
-constexpr GpuArtifactHash kArtifact{{0x42, 0x17}};
-
-vector<byte> MakeEnvelope(ShaderTarget target) {
-    WireMetadataEnvelope envelope{};
-    envelope.Target = static_cast<uint8_t>(target);
-    envelope.StageMask = 1;
-    envelope.TotalSize = sizeof(envelope) + 4;
-    envelope.Bytecode = {sizeof(envelope), 4};
-    envelope.GpuArtifact = kArtifact;
-    vector<byte> blob(envelope.TotalSize, byte{0});
-    EncodeShaderMetadataEnvelope(envelope, std::span<byte>{blob}.first(152));
-    return blob;
-}
 
 CompileVariantRequest MakeVariantRequest() {
     return CompileVariantRequest{
@@ -47,29 +41,36 @@ TEST(RadRayShaderContract, BaselineRequestEncoding) {
     const auto discovery = EncodeSourceContractRequest(MakeDiscoveryRequest());
     const auto compiled = EncodeCanonicalCompileVariantRequest(variant);
     ASSERT_TRUE(discovery.Succeeded() && compiled.Succeeded());
-    constexpr uint8_t discoveryBytes[]{
-        0x52, 0x44, 0x52, 0x44, 0x03, 0x00, 0x13, 0x00, 0x00, 0x00, 0x70, 0x61, 0x73, 0x73, 0x65, 0x73,
-        0x2f, 0x66, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x2e, 0x68, 0x6c, 0x73, 0x6c, 0x01, 0x00, 0x00,
-        0x00, 0x01, 0x03, 0x3c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe5,
-        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x44,
-        0x45, 0x42, 0x55, 0x47, 0x5f, 0x56, 0x49, 0x45, 0x57, 0x01, 0x00, 0x00, 0x00, 0x30, 0x0b, 0x00,
-        0x00, 0x00, 0x55, 0x53, 0x45, 0x5f, 0x53, 0x48, 0x41, 0x44, 0x4f, 0x57, 0x53, 0x01, 0x00, 0x00,
-        0x00, 0x31,
-    };
-    constexpr uint8_t compileBytes[]{
-        0x52, 0x44, 0x52, 0x59, 0x02, 0x00, 0x13, 0x00, 0x00, 0x00, 0x70, 0x61, 0x73, 0x73, 0x65, 0x73,
-        0x2f, 0x66, 0x6f, 0x72, 0x77, 0x61, 0x72, 0x64, 0x2e, 0x68, 0x6c, 0x73, 0x6c, 0x01, 0x00, 0x00,
-        0x00, 0x01, 0x03, 0x3c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe5,
-        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x44,
-        0x45, 0x42, 0x55, 0x47, 0x5f, 0x56, 0x49, 0x45, 0x57, 0x01, 0x00, 0x00, 0x00, 0x30, 0x0b, 0x00,
-        0x00, 0x00, 0x55, 0x53, 0x45, 0x5f, 0x53, 0x48, 0x41, 0x44, 0x4f, 0x57, 0x53, 0x01, 0x00, 0x00,
-        0x00, 0x31, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x41, 0x4c, 0x50, 0x48, 0x41, 0x5f,
-        0x54, 0x45, 0x53, 0x54, 0x03, 0x00, 0x00, 0x00, 0x6f, 0x66, 0x66, 0x07, 0x00, 0x00, 0x00, 0x51,
-        0x55, 0x41, 0x4c, 0x49, 0x54, 0x59, 0x04, 0x00, 0x00, 0x00, 0x68, 0x69, 0x67, 0x68,
-    };
+    RadRaySourceRequest reference;
+    reference.SourceName = "passes/forward.hlsl";
+    reference.Source.assign(1, '\x01');
+    reference.Defines = {{"DEBUG_VIEW", "0"}, {"USE_SHADOWS", "1"}};
+    reference.ExpectedContract.Bytes[0] = 0x5a;
+    reference.Assignments = {{"ALPHA_TEST", "off"}, {"QUALITY", "high"}};
+    const auto discoveryBytes = reference.Discovery();
+    const auto compileBytes = reference.Compile();
     EXPECT_TRUE(std::ranges::equal(*discovery.Value, std::as_bytes(std::span{discoveryBytes})));
     EXPECT_TRUE(std::ranges::equal(*compiled.Value, std::as_bytes(std::span{compileBytes})));
+}
+
+TEST(RadRayShaderContract, SpirvImportMatchesSdkBuilder) {
+    constexpr uint8_t code[]{0x03, 0x02, 0x23, 0x07};
+    SpirvImportRequest request{
+        .Stages = {{ShaderStage::Vertex, "VSMain", std::as_bytes(std::span{code})}},
+        .VertexSemantics = {{4, "COLOR", 2}},
+        .SpirvTargetEnv = SpirvTargetEnvironment::Vulkan1_3};
+    const auto encoded = EncodeSpirvImportRequest(request);
+    ASSERT_TRUE(encoded.Succeeded()) << encoded.Diagnostics;
+    RadRaySpirvRequest reference;
+    reference.Environment = RadRayVulkanEnvironment::Vulkan13;
+    reference.Mappings.push_back({4, 2, "COLOR"});
+    reference.Modules.push_back({{std::begin(code), std::end(code)}, metadata::Stage::Vertex, "VSMain"});
+    const auto bytes = reference.Import();
+    EXPECT_TRUE(std::ranges::equal(*encoded.Value, std::as_bytes(std::span{bytes})));
+    request.Stages.push_back(request.Stages.front());
+    EXPECT_FALSE(EncodeSpirvImportRequest(request).Succeeded());
+    request.Stages.back().Stage = ShaderStage::Compute;
+    EXPECT_FALSE(EncodeSpirvImportRequest(request).Succeeded());
 }
 
 TEST(RadRayShaderContract, LogicalSourceNameAcceptsRelativePath) {
@@ -212,86 +213,6 @@ TEST(RadRayShaderContract, DiscoveryEncodingRejectsEmptyTargets) {
 
     EXPECT_FALSE(encoded.Succeeded());
     EXPECT_NE(encoded.Diagnostics.find("Targets"), string::npos);
-}
-
-TEST(RadRayShaderContract, EnvelopeAcceptsMatchingTargetAndArtifact) {
-    EXPECT_TRUE(ValidateWireMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), ShaderTarget::DXIL, kArtifact));
-    EXPECT_TRUE(ValidateWireMetadataEnvelope(MakeEnvelope(ShaderTarget::SPIRV), ShaderTarget::SPIRV, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsTruncatedHeader) {
-    vector<byte> blob = MakeEnvelope(ShaderTarget::DXIL);
-    blob.resize(sizeof(WireMetadataEnvelope) - 1);
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsWrongMagic) {
-    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
-        envelope.Magic = kShaderDiscoveryWireMagic;
-    });
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsOtherSchemaVersions) {
-    for (const uint16_t schema : {uint16_t{7}, uint16_t{9}, uint16_t{kShaderMetadataSchemaVersion + 1}}) {
-        const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [schema](WireMetadataEnvelope& envelope) {
-            envelope.SchemaVersion = schema;
-        });
-
-        EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact)) << schema;
-    }
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsOtherTarget) {
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), ShaderTarget::SPIRV, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsUnexpectedGpuArtifact) {
-    GpuArtifactHash other = kArtifact;
-    other.Bytes[15] ^= 1;
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), ShaderTarget::DXIL, other));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsTotalSizeDifferentFromBlob) {
-    vector<byte> blob = MakeEnvelope(ShaderTarget::DXIL);
-    blob.push_back(byte{0});
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsRangeOutsideBlob) {
-    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
-        envelope.Bytecode.Offset = envelope.TotalSize - 1;
-    });
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsEmptyBytecode) {
-    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
-        envelope.Bytecode.Size = 0;
-    });
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsRootSignatureOnSpirv) {
-    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::SPIRV), [](WireMetadataEnvelope& envelope) {
-        envelope.RootSignature = envelope.Bytecode;
-    });
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::SPIRV, kArtifact));
-}
-
-TEST(RadRayShaderContract, EnvelopeRejectsSamplerRecordsOnDxil) {
-    const auto blob = test::PatchMetadataEnvelope(MakeEnvelope(ShaderTarget::DXIL), [](WireMetadataEnvelope& envelope) {
-        envelope.SamplerRecords = envelope.Bytecode;
-    });
-
-    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, ShaderTarget::DXIL, kArtifact));
 }
 
 }  // namespace

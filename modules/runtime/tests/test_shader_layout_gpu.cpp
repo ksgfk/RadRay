@@ -36,8 +36,8 @@ vector<byte> Fixture(std::string_view name, bool dxil) {
 
 shader::ShaderArtifactDecodeOptions Options(std::span<const byte> bytes, bool dxil) {
     shader::WireMetadataEnvelope envelope{};
-    if (bytes.size() >= sizeof(envelope)) shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
+    EXPECT_TRUE(shader::DecodeShaderMetadataEnvelope(bytes, envelope));
+    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
 }
 
 class Pair {

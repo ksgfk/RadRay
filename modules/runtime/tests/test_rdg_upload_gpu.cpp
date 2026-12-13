@@ -1438,7 +1438,7 @@ TEST_P(VulkanRDGDepthInputTest, ReadsDepthAndStencilThroughIndependentSparseInpu
     if (!device) return;
     FailOnNativeWarnings = true;
     shader::Client compiler;
-    if (!compiler.SupportsInputAttachments()) GTEST_SKIP() << "RadRay DXC input attachment support unavailable";
+    if (!compiler.IsAvailable()) GTEST_SKIP() << "RadRay DXC runtime unavailable";
     const auto depth = TextureFormat::D32_FLOAT_S8_UINT;
     const auto color = TextureFormat::RGBA8_UNORM;
     const auto usage = TextureUse::DepthStencilWrite;
@@ -1519,7 +1519,6 @@ TEST_P(PixelLocalGpuTest, CopiesAndSamplesIndividualValuesInSecondArrayLayer) {
     for (uint32_t i = 0; i < 3; ++i) ASSERT_NO_FATAL_FAILURE(CreateArrayProgram(device, compiler, i, format, samples, programs[i]));
 
     {
-        if (native && !compiler.SupportsInputAttachments()) GTEST_SKIP() << "RadRay DXC input attachment support unavailable";
         if (native && !supported(TextureFormat::RGBA8_UNORM, colorUsage | TextureUse::PixelLocal)) GTEST_SKIP() << "no input attachment support";
         TiledPassLayoutDesc desc;
         desc.Mode = native ? TiledPassMode::Auto : TiledPassMode::ForceMultiPassLowering;

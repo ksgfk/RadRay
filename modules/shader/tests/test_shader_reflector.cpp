@@ -4,33 +4,32 @@
 
 #include "compiler_test_utils.h"
 #include "dxc_test_environment.h"
+#include "metadata_fixture.h"
 
 #include <algorithm>
-#include <cstring>
-#include <filesystem>
-#include <radray/file.h>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
+
+#include <dxc/radray_records.h>
 #include <gtest/gtest.h>
+#include <radray/types.h>
 
 namespace radray::shader {
 namespace {
 
-vector<byte> Fixture(std::string_view name, bool dxil) {
-    const auto path = std::filesystem::path{RADRAY_TEST_SHADER_DIR} / "shader_artifacts" /
-                      (string{name} + (dxil ? ".dxil.bin" : ".spirv.bin"));
-    auto bytes = ReadBinaryFile(path);
-    EXPECT_TRUE(bytes) << path.string();
-    return bytes.value_or(vector<byte>{});
-}
-
 shader::ShaderArtifactDecodeOptions Options(std::span<const byte> bytes, bool dxil) {
     shader::WireMetadataEnvelope envelope{};
-    if (bytes.size() >= sizeof(envelope)) shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
+    EXPECT_TRUE(shader::DecodeShaderMetadataEnvelope(bytes, envelope));
+    return {dxil ? shader::ShaderTarget::DXIL : shader::ShaderTarget::SPIRV, envelope.GpuArtifact, shader::kShaderToolchainIdentity};
 }
 
 class Pair {
 public:
-    explicit Pair(std::string_view name) : DxBytes(Fixture(name, true)), VkBytes(Fixture(name, false)),
+    explicit Pair(std::string_view name) : DxBytes(test::ReadMetadataFixture(name, ShaderTarget::DXIL)),
+                                           VkBytes(test::ReadMetadataFixture(name, ShaderTarget::SPIRV)),
                                            DXIL(shader::DecodeDxilShaderArtifact(DxBytes, Options(DxBytes, true))),
                                            SPIRV(shader::DecodeSpirvShaderArtifact(VkBytes, Options(VkBytes, false))) {}
     ShaderVariantArtifacts Variant(string name) const {
@@ -42,50 +41,33 @@ public:
     shader::DiagnosticResult<shader::SpirvShaderArtifactView> SPIRV;
 };
 
-vector<byte> ReorderTypesWithUnusedRoot(vector<byte> bytes) {
-    shader::WireMetadataEnvelope envelope{};
-    shader::DecodeShaderMetadataEnvelope(std::span<const byte>{bytes}.first(152), envelope);
-    vector<shader::ShaderArtifactTypeRecord> types(envelope.TypeRecords.Size / shader::GetShaderMetadataRecordSize(shader::ShaderArtifactTypeRecord{}));
-    for (size_t i = 0; i < types.size(); ++i) EXPECT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{bytes}.subspan(envelope.TypeRecords.Offset + i * 44, 44), types[i]));
-    const auto root = std::find_if(types.begin(), types.end(), [](const auto& t) { return t.ParentIndex == shader::kShaderNoType; });
-    if (root == types.end()) return bytes;
+vector<byte> ReorderTypesWithUnusedRoot(const vector<byte>& bytes) {
+    const test::MetadataFixture edited{bytes};
+    auto types = edited.Records<metadata::Type>();
+    const auto root = std::ranges::find_if(types, [&](const auto& t) { return edited.Name(t.Name) == "NestedLeaf"; });
+    if (root == types.end()) {
+        ADD_FAILURE() << "expected nested leaf";
+        return {};
+    }
     const auto oldRoot = static_cast<uint32_t>(root - types.begin());
     const auto extraRoot = static_cast<uint32_t>(types.size());
-    vector<shader::ShaderArtifactTypeRecord> extra{*root};
-    for (const auto& child : types)
-        if (child.ParentIndex == oldRoot) {
-            auto copy = child;
-            copy.ParentIndex = extraRoot;
-            extra.push_back(copy);
-        }
-    types.insert(types.end(), extra.begin(), extra.end());
-    const auto reverseIndex = [&](uint32_t& index) { if (index != shader::kShaderNoType) index = static_cast<uint32_t>(types.size() - 1 - index); };
-    for (auto& t : types) {
-        reverseIndex(t.ParentIndex);
-        reverseIndex(t.TypeIndex);
+    types.push_back(*root);
+    for (uint32_t i = 0; i < extraRoot; ++i) {
+        if (types[i].ParentIndex != oldRoot) continue;
+        types.push_back(types[i]);
+        types.back().ParentIndex = extraRoot;
     }
-    std::reverse(types.begin(), types.end());
-    for (uint32_t offset = envelope.BindingRecords.Offset; offset < envelope.BindingRecords.Offset + envelope.BindingRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactBindingRecord{})) {
-        shader::ShaderArtifactBindingRecord b{};
-        EXPECT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{bytes}.subspan(offset, 36), b));
-        reverseIndex(b.TypeIndex);
-        EXPECT_TRUE(shader::EncodeShaderMetadataRecord(b, std::span<byte>{bytes}.subspan(offset, 36)));
+    const auto reverseIndex = [&](uint32_t& index) {
+        if (index != metadata::Unknown) index = static_cast<uint32_t>(types.size() - 1 - index);
+    };
+    for (auto& type : types) {
+        reverseIndex(type.ParentIndex);
+        reverseIndex(type.TypeIndex);
     }
-    for (uint32_t offset = envelope.RootConstantRecords.Offset; offset < envelope.RootConstantRecords.Offset + envelope.RootConstantRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactRootConstantRecord{})) {
-        shader::ShaderArtifactRootConstantRecord p{};
-        EXPECT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{bytes}.subspan(offset, 32), p));
-        reverseIndex(p.TypeIndex);
-        EXPECT_TRUE(shader::EncodeShaderMetadataRecord(p, std::span<byte>{bytes}.subspan(offset, 32)));
-    }
-    vector<byte> encodedTypes(types.size() * 44);
-    for (size_t i = 0; i < types.size(); ++i) EXPECT_TRUE(shader::EncodeShaderMetadataRecord(types[i], std::span<byte>{encodedTypes}.subspan(i * 44, 44)));
-    const auto size = static_cast<uint32_t>(types.size() * shader::GetShaderMetadataRecordSize(shader::ShaderArtifactTypeRecord{}));
-    bytes.insert(bytes.begin() + envelope.Bytecode.Offset, encodedTypes.begin(), encodedTypes.end());
-    envelope.TypeRecords = {envelope.Bytecode.Offset, size};
-    envelope.Bytecode.Offset += size;
-    envelope.TotalSize += size;
-    shader::EncodeShaderMetadataEnvelope(envelope, std::span<byte>{bytes}.first(152));
-    return bytes;
+    std::ranges::reverse(types);
+    auto bindings = edited.Records<metadata::Binding>();
+    for (auto& binding : bindings) reverseIndex(binding.TypeIndex);
+    return edited.Encode(types, bindings);
 }
 
 TEST(ShaderReflector, ReflectsOwnedFamilyWithoutCompiler) {
@@ -122,19 +104,46 @@ TEST(ShaderReflector, RemapsReorderedTypeTablesAndIgnoresUnusedRoots) {
     EXPECT_EQ(member->AbsoluteOffset, 92u);
 }
 
+TEST(ShaderReflector, RejectsDifferentConstantLayoutsForOneBindingAcrossModules) {
+    const test::MetadataFixture edited{"nested_types", ShaderTarget::SPIRV};
+    auto types = edited.Records<metadata::Type>();
+    auto field = std::ranges::find_if(types, [&](const auto& t) {
+        return t.ModuleIndex == 1 && edited.Name(t.Name) == "Weight";
+    });
+    ASSERT_NE(field, types.end());
+    field->ScalarKind = static_cast<uint32_t>(ShaderScalarKind::UnsignedInteger);
+    const auto bytes = edited.Encode(types);
+    const auto vk = DecodeSpirvShaderArtifact(bytes, Options(bytes, false));
+    EXPECT_FALSE(vk.Succeeded());
+    EXPECT_NE(vk.Diagnostics.find("incompatible declarations"), string::npos) << vk.Diagnostics;
+}
+
+TEST(ShaderReflector, RejectsRecursiveConstantLayoutInModule) {
+    const test::MetadataFixture edited{"nested_types", ShaderTarget::SPIRV};
+    auto types = edited.Records<metadata::Type>();
+    auto field = std::ranges::find_if(types, [&](const auto& t) { return edited.Name(t.Name) == "Data"; });
+    ASSERT_NE(field, types.end());
+    ASSERT_NE(field->ParentIndex, metadata::Unknown);
+    field->TypeIndex = field->ParentIndex;
+    const auto bytes = edited.Encode(types);
+    const auto vk = DecodeSpirvShaderArtifact(bytes, Options(bytes, false));
+    EXPECT_FALSE(vk.Succeeded());
+    EXPECT_NE(vk.Diagnostics.find("cyclic"), string::npos) << vk.Diagnostics;
+}
+
 TEST(ShaderReflector, RejectsRealScalarTypeDisagreement) {
     Pair pair{"nested_types"};
-    shader::WireMetadataEnvelope envelope{};
-    shader::DecodeShaderMetadataEnvelope(std::span<const byte>{pair.VkBytes}.first(152), envelope);
-    for (uint32_t offset = envelope.TypeRecords.Offset; offset < envelope.TypeRecords.Offset + envelope.TypeRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactTypeRecord{})) {
-        shader::ShaderArtifactTypeRecord t{};
-        ASSERT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{pair.VkBytes}.subspan(offset, 44), t));
-        if (t.Kind == static_cast<uint32_t>(shader::ShaderTypeKind::Scalar)) {
-            t.ScalarKind = static_cast<uint32_t>(shader::ShaderScalarKind::UnsignedInteger);
-            ASSERT_TRUE(shader::EncodeShaderMetadataRecord(t, std::span<byte>{pair.VkBytes}.subspan(offset, 44)));
-            break;
-        }
+    ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
+    const test::MetadataFixture edited{pair.VkBytes};
+    auto types = edited.Records<metadata::Type>();
+    bool changed = false;
+    for (auto& type : types) {
+        if (edited.Name(type.Name) != "Weight") continue;
+        type.ScalarKind = static_cast<uint32_t>(ShaderScalarKind::UnsignedInteger);
+        changed = true;
     }
+    ASSERT_TRUE(changed);
+    pair.VkBytes = edited.Encode(types);
     auto vk = shader::DecodeSpirvShaderArtifact(pair.VkBytes, Options(pair.VkBytes, false));
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     auto input = pair.Variant("Default");
@@ -145,18 +154,16 @@ TEST(ShaderReflector, RejectsRealScalarTypeDisagreement) {
 TEST(ShaderReflector, RejectsValidButDifferentMemberOffsets) {
     Pair pair{"layout_constants"};
     ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
-    const auto& artifact = pair.SPIRV.Value->Generic();
-    const auto envelope = artifact.Envelope();
+    const test::MetadataFixture edited{pair.VkBytes};
+    auto types = edited.Records<metadata::Type>();
     bool changed = false;
-    for (uint32_t offset = envelope.TypeRecords.Offset; offset < envelope.TypeRecords.Offset + envelope.TypeRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactTypeRecord{})) {
-        shader::ShaderArtifactTypeRecord type{};
-        ASSERT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{pair.VkBytes}.subspan(offset, 44), type));
-        if (artifact.GetName(type.Name) != "Gain") continue;
+    for (auto& type : types) {
+        if (edited.Name(type.Name) != "Gain") continue;
         type.Offset = 4;
-        ASSERT_TRUE(shader::EncodeShaderMetadataRecord(type, std::span<byte>{pair.VkBytes}.subspan(offset, 44)));
         changed = true;
     }
     ASSERT_TRUE(changed);
+    pair.VkBytes = edited.Encode(types);
     auto vk = shader::DecodeSpirvShaderArtifact(pair.VkBytes, Options(pair.VkBytes, false));
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     auto input = pair.Variant("OffsetMismatch");
@@ -167,32 +174,22 @@ TEST(ShaderReflector, RejectsValidButDifferentMemberOffsets) {
 TEST(ShaderReflector, RejectsValidButDifferentMatrixAndArrayStrides) {
     Pair pair{"layout_constants"};
     ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
-    const auto& artifact = pair.SPIRV.Value->Generic();
-    const auto block = artifact.FindBinding("MatrixBlock");
-    ASSERT_TRUE(block);
-    const auto envelope = artifact.Envelope();
-    bool changed = false;
-    for (uint32_t index = 0; index < artifact.Types().size(); ++index) {
-        auto type = artifact.Types()[index];
-        if (artifact.GetName(type.Name) == "Matrices") {
+    const test::MetadataFixture edited{pair.VkBytes};
+    auto types = edited.Records<metadata::Type>();
+    for (auto& type : types) {
+        if (edited.Name(type.Name) == "Matrices") {
             type.MatrixStride = 20;
             type.ElementSize = 52;
             type.Stride = 64;
             type.Size = 116;
-            changed = true;
-        } else if (index == block->Record.TypeIndex) {
+        } else if (edited.Name(type.Name) == "MatrixData") {
             type.Size = type.ElementSize = 116;
         }
-        ASSERT_TRUE(shader::EncodeShaderMetadataRecord(type, std::span<byte>{pair.VkBytes}.subspan(envelope.TypeRecords.Offset + index * 44, 44)));
     }
-    ASSERT_TRUE(changed);
-    for (uint32_t offset = envelope.BindingRecords.Offset; offset < envelope.BindingRecords.Offset + envelope.BindingRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactBindingRecord{})) {
-        shader::ShaderArtifactBindingRecord binding{};
-        ASSERT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{pair.VkBytes}.subspan(offset, 36), binding));
-        if (binding.TypeIndex != block->Record.TypeIndex) continue;
-        binding.BufferByteSize = 128;
-        ASSERT_TRUE(shader::EncodeShaderMetadataRecord(binding, std::span<byte>{pair.VkBytes}.subspan(offset, 36)));
-    }
+    auto bindings = edited.Records<metadata::Binding>();
+    for (auto& binding : bindings)
+        if (edited.Name(binding.Name) == "MatrixBlock") binding.BufferByteSize = 128;
+    pair.VkBytes = edited.Encode(types, bindings);
     auto vk = shader::DecodeSpirvShaderArtifact(pair.VkBytes, Options(pair.VkBytes, false));
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     auto input = pair.Variant("StrideMismatch");
@@ -245,16 +242,14 @@ namespace radray::shader {
 namespace {
 TEST(ShaderReflector, StructRootNamesDoNotDefineAbiIdentity) {
     Pair pair{"nested_types"};
-    ASSERT_TRUE(pair.SPIRV.Succeeded());
-    shader::WireMetadataEnvelope envelope{};
-    shader::DecodeShaderMetadataEnvelope(std::span<const byte>{pair.VkBytes}.first(152), envelope);
-    for (uint32_t offset = envelope.TypeRecords.Offset; offset < envelope.TypeRecords.Offset + envelope.TypeRecords.Size; offset += shader::GetShaderMetadataRecordSize(shader::ShaderArtifactTypeRecord{})) {
-        shader::ShaderArtifactTypeRecord type{};
-        ASSERT_TRUE(shader::DecodeShaderMetadataRecord(std::span<const byte>{pair.VkBytes}.subspan(offset, 44), type));
-        if (type.ParentIndex != shader::kShaderNoType) continue;
-        type.Name = pair.SPIRV.Value->Generic().Bindings()[0].Name;
-        ASSERT_TRUE(shader::EncodeShaderMetadataRecord(type, std::span<byte>{pair.VkBytes}.subspan(offset, 44)));
-    }
+    ASSERT_TRUE(pair.SPIRV.Succeeded()) << pair.SPIRV.Diagnostics;
+    const test::MetadataFixture edited{pair.VkBytes};
+    auto types = edited.Records<metadata::Type>();
+    const auto bindings = edited.Records<metadata::Binding>();
+    ASSERT_FALSE(bindings.empty());
+    for (auto& type : types)
+        if (type.ParentIndex == metadata::Unknown) type.Name = bindings.front().Name;
+    pair.VkBytes = edited.Encode(types);
     auto vk = shader::DecodeSpirvShaderArtifact(pair.VkBytes, Options(pair.VkBytes, false));
     ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
     auto variant = pair.Variant("Renamed");
@@ -296,9 +291,7 @@ std::optional<CompiledDualVariant> CompileDual(const Client& client, std::string
     if (!compiled.Succeeded()) return std::nullopt;
     CompiledDualVariant out;
     for (const auto& lane : *compiled.Value) {
-        WireMetadataEnvelope envelope{};
-        if (lane.Metadata.size() >= sizeof(envelope)) DecodeShaderMetadataEnvelope(std::span<const byte>{lane.Metadata}.first(152), envelope);
-        const ShaderArtifactDecodeOptions opts{lane.Target, envelope.GpuArtifact, ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
+        const ShaderArtifactDecodeOptions opts{lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity};
         if (lane.Target == ShaderTarget::DXIL) {
             out.DxBytes = lane.Metadata;
             auto decoded = DecodeDxilShaderArtifact(out.DxBytes, opts);
@@ -314,6 +307,33 @@ std::optional<CompiledDualVariant> CompileDual(const Client& client, std::string
         }
     }
     return out;
+}
+
+TEST(ShaderReflector, MergesCompatibleImagesAndRejectsConflictingDimensionsAcrossStages) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
+    Client client;
+    const auto pair = CompileDual(client, "reflector/shared_image.hlsl", R"hlsl(
+#include <core/platform.hlsli>
+VK_BINDING(0, 0) Texture2D<float4> Image : register(t0);
+[shader("vertex")] float4 VSMain() : SV_Position { return Image.Load(int3(0, 0, 0)); }
+[shader("pixel")] float4 PSMain() : SV_Target0 { return Image.Load(int3(1, 0, 0)); }
+)hlsl");
+    ASSERT_TRUE(pair);
+    ASSERT_TRUE(pair->DXIL);
+    ASSERT_TRUE(pair->SPIRV);
+    for (const auto* artifact : {&pair->DXIL->Generic(), &pair->SPIRV->Generic()}) {
+        ASSERT_EQ(artifact->Bindings().size(), 1u);
+        EXPECT_EQ(artifact->Bindings()[0].StageMask, artifact->Envelope().StageMask);
+    }
+    const test::MetadataFixture edited{pair->VkBytes};
+    auto bindings = edited.Records<metadata::Binding>();
+    ASSERT_EQ(bindings.size(), 2u);
+    ASSERT_EQ(bindings[0].Dimension, bindings[1].Dimension);
+    ++bindings[1].Dimension;
+    const auto bytes = edited.Encode(bindings);
+    const auto vk = DecodeSpirvShaderArtifact(bytes, Options(bytes, false));
+    EXPECT_FALSE(vk.Succeeded());
+    EXPECT_NE(vk.Diagnostics.find("incompatible native shapes"), string::npos) << vk.Diagnostics;
 }
 
 TEST(ShaderReflector, PromotesDxilCBufferToRootConstantsWithExactRootTypeSizeAndFixedArrays) {

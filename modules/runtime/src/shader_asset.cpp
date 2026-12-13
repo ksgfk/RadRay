@@ -4,6 +4,8 @@
 #include <radray/file.h>
 #include <radray/json.h>
 #include <radray/logger.h>
+#include <radray/shader/shader_artifact.h>
+#include <radray/shader/shader_compiler_contract.h>
 
 namespace radray {
 namespace {
@@ -110,11 +112,8 @@ shader::DiagnosticResult<ShaderAsset> ShaderAsset::Compile(
         shader::AppendDiagnostic(diagnostics, compiled.Diagnostics);
         if (!compiled.Succeeded() || compiled.Value->size() != 1) return failure(radray::format("compiling variant {}", variant.Name));
         auto& lane = compiled.Value->front();
-        shader::WireMetadataEnvelope envelope{};
         const std::span<const byte> metadata{lane.Metadata};
-        if (metadata.size() < sizeof(envelope) || !shader::DecodeShaderMetadataEnvelope(metadata.first(sizeof(envelope)), envelope))
-            return failure("invalid compiler metadata envelope");
-        shader::ShaderArtifactDecodeOptions options{target, envelope.GpuArtifact, shader::ShaderToolchainIdentityForSchema(envelope.SchemaVersion)};
+        const shader::ShaderArtifactDecodeOptions options{target, lane.Envelope.GpuArtifact, shader::kShaderToolchainIdentity};
         shader::ShaderVariantArtifacts reflected{variant.Name};
         if (dxil) {
             auto result = shader::DecodeDxilShaderArtifact(metadata, options);

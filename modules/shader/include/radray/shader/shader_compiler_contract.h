@@ -15,20 +15,20 @@ namespace radray::shader {
 // These values are part of the persisted compiler/render boundary. Do not reuse them for
 // a different wire layout; bump the schema version instead.
 inline constexpr uint32_t kShaderWireMagic = 0x59524452u;  // "RDRY" in little-endian bytes.
-inline constexpr uint16_t kShaderWireSchemaVersion = 2;
+inline constexpr uint16_t kShaderWireSchemaVersion = 3;
 inline constexpr uint32_t kShaderDiscoveryWireMagic = 0x44524452u;  // "RDRD" in little-endian bytes.
-inline constexpr uint16_t kShaderDiscoveryWireSchemaVersion = 3;
+inline constexpr uint16_t kShaderDiscoveryWireSchemaVersion = 4;
 inline constexpr uint32_t kShaderContractWireMagic = 0x54434452u;  // "RDCT" in little-endian bytes.
-inline constexpr uint16_t kShaderContractWireSchemaVersion = 1;
+inline constexpr uint16_t kShaderContractWireSchemaVersion = 2;
 inline constexpr uint16_t kShaderCompilerAbiVersion = 6;
-inline constexpr uint16_t kShaderMetadataSchemaVersion = 11;
-inline constexpr uint64_t kShaderToolchainIdentity = 0x00000000010a021aull;
+inline constexpr uint16_t kShaderMetadataSchemaVersion = 12;
+inline constexpr uint64_t kShaderToolchainIdentity = 0x00000000010a021bull;
 inline constexpr uint32_t kShaderNoType = 0xffffffffu;
 inline constexpr uint32_t kShaderNoSampler = 0xffffffffu;
 inline constexpr uint32_t kShaderTypeFlagRowMajor = 0x1u;
 inline constexpr uint32_t kShaderTypeFlagMask = kShaderTypeFlagRowMajor;
 
-// Schema 10 sampler fields encode Vulkan enumerants. The reflector converts them to the RHI sampler state.
+// Projected sampler fields encode Vulkan enumerants. The reflector converts them to the RHI sampler state.
 inline constexpr uint32_t kShaderSamplerMaxFilter = 1;         // NEAREST, LINEAR
 inline constexpr uint32_t kShaderSamplerMaxMipmapMode = 1;     // NEAREST, LINEAR
 inline constexpr uint32_t kShaderSamplerMaxAddressMode = 4;    // REPEAT .. MIRROR_CLAMP_TO_EDGE
@@ -108,11 +108,12 @@ enum class WarningPolicy : uint8_t {
 
 enum class SpirvTargetEnvironment : uint32_t {
     Vulkan1_2 = 0,
+    Vulkan1_3 = 1,
 };
 
 using ContractHash = Hash128;
 using BytecodeHash = Hash128;
-// Digest of the target-independent layout the compiler published. The resolved, target-typed
+// Digest of the target interface published by the compiler. The resolved, target-typed
 // layout is derived from it and digested separately, so this is not a program identity on its own.
 using BasePipelineLayoutHash = Hash128;
 using GpuArtifactHash = Hash128;
@@ -128,12 +129,12 @@ struct WireBlobRange {
     }
 };
 
-// Metadata envelope and decoded logical records.
+// Logical view of a verified SDK blob. Offsets include its header and section directory.
 struct WireMetadataEnvelope {
     uint32_t Magic{kShaderWireMagic};
     uint16_t SchemaVersion{kShaderMetadataSchemaVersion};
-    uint16_t HeaderSize{152};
-    uint32_t TotalSize{152};
+    uint16_t HeaderSize{128};
+    uint32_t TotalSize{128};
     uint8_t Target{static_cast<uint8_t>(ShaderTarget::DXIL)};
     uint8_t StageMask{0};
     uint16_t Flags{0};
@@ -142,8 +143,7 @@ struct WireMetadataEnvelope {
     WireBlobRange TypeRecords{};
     WireBlobRange RootConstantRecords{};
     WireBlobRange VertexInputRecords{};
-    // Immutable sampler states in policy slot order, referenced by
-    // ShaderArtifactBindingRecord::SamplerIndex. Published on the SPIR-V lane only.
+    // Raw sampler section. The projected immutable sampler list is SPIR-V only.
     WireBlobRange SamplerRecords{};
     // Serialized root signature carrier. Published on the DXIL lane only, where it stays the
     // sole authority for explicit topology.
@@ -159,7 +159,6 @@ struct WireMetadataEnvelope {
 struct ShaderArtifactEntryRecord {
     WireBlobRange Name{};
     uint8_t Stage{0};
-    uint8_t Flags{0};
     uint32_t InterfaceOffset{0};
     uint32_t InterfaceSize{0};
 };
@@ -168,12 +167,11 @@ struct ShaderArtifactBindingRecord {
     WireBlobRange Name{};
     uint32_t Group{0};
     uint32_t Binding{0};
-    uint32_t Type{0};  // Schema 10 binding kind code. See DecodeBindingKind and EncodeBindingKind.
+    uint32_t Type{0};  // SDK binding kind code. See DecodeBindingKind.
     uint32_t Count{0};
     uint32_t StageMask{0};
     uint32_t Placement{static_cast<uint32_t>(ShaderBindingPlacement::Table)};
     uint32_t SamplerIndex{kShaderNoSampler};
-    uint32_t Flags{0};
     // Lane-local root struct that owns this declaration's CPU payload.
     uint32_t TypeIndex{kShaderNoType};
     uint32_t BufferByteSize{0};
@@ -249,12 +247,7 @@ struct ShaderArtifactVertexInputRecord {
     uint32_t Location{0};
     uint32_t ComponentType{0};
     uint32_t ComponentCount{0};
-    uint32_t Flags{0};
 };
-
-static_assert(sizeof(WireBlobRange) == 8);
-static_assert(sizeof(WireMetadataEnvelope) == 152);
-static_assert(std::is_trivially_copyable_v<WireMetadataEnvelope>);
 
 struct KeywordGroup {
     string Name;
@@ -322,6 +315,7 @@ struct SpirvVertexSemanticMapping {
 struct SpirvImportRequest {
     vector<SpirvStageInput> Stages{};
     vector<SpirvVertexSemanticMapping> VertexSemantics{};
+    SpirvTargetEnvironment SpirvTargetEnv{SpirvTargetEnvironment::Vulkan1_2};
 };
 
 DiagnosticResult<vector<byte>> EncodeSpirvImportRequest(const SpirvImportRequest& request);
@@ -346,13 +340,15 @@ struct CompileTargetLane {
     ShaderTarget Target{ShaderTarget::DXIL};
     vector<CompileStageArtifact> Stages;
     vector<byte> Bytecode;
+    // Complete schema 12 SDK blob and its verified envelope. Consumers can pass
+    // the returned identity to an artifact decoder without reading the blob twice.
     vector<byte> Metadata;
+    WireMetadataEnvelope Envelope{};
 };
 
 using DiscoveryResult = DiagnosticResult<ShaderContract>;
 using CompileVariantResult = DiagnosticResult<vector<CompileTargetLane>>;
 
-uint64_t ShaderToolchainIdentityForSchema(uint16_t schema) noexcept;
 bool IsLogicalSourceName(std::string_view sourceName) noexcept;
 
 bool HasDuplicateNames(const vector<Define>& values) noexcept;
@@ -367,42 +363,21 @@ DiagnosticResult<vector<byte>> EncodeCanonicalCompileVariantRequest(
 DiagnosticResult<vector<byte>> EncodeSourceContractRequest(
     const SourceContractRequest& request);
 
-DiscoveryResult DecodeWireShaderContract(std::span<const byte> blob);
+// Source contracts are canonicalized by stage. SPIR-V contracts preserve the
+// caller's module order and may describe a single pixel shader.
+enum class ShaderContractOrigin : uint8_t {
+    Source,
+    SpirvImport,
+};
 
-// Convert between the schema 10 code in ShaderArtifactBindingRecord::Type and a GPU kind. Unknown inputs return nullopt.
+DiscoveryResult DecodeWireShaderContract(
+    std::span<const byte> blob, ShaderContractOrigin origin = ShaderContractOrigin::Source);
+
+// Map a projected binding to its GPU kind. Unsupported SDK kinds return nullopt.
 std::optional<gpu::BindingKind> DecodeBindingKind(uint32_t wireCode) noexcept;
-std::optional<uint32_t> EncodeBindingKind(gpu::BindingKind kind) noexcept;
 
-// Schema 10, explicit little-endian encoding. No C++ object layout is persisted.
-// Record encoders check representable ranges; artifact validation checks semantic constraints.
-// Input/output spans must match the record size. Failure leaves output unchanged.
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactEntryRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactEntryRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactEntryRecord& output) noexcept;
-
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactBindingRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactBindingRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactBindingRecord& output) noexcept;
-
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactTypeRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactTypeRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactTypeRecord& output) noexcept;
-
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactRootConstantRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactRootConstantRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactRootConstantRecord& output) noexcept;
-
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactVertexInputRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactVertexInputRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactVertexInputRecord& output) noexcept;
-
-uint32_t GetShaderMetadataRecordSize(const ShaderArtifactSamplerRecord& record) noexcept;
-bool EncodeShaderMetadataRecord(const ShaderArtifactSamplerRecord& record, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataRecord(std::span<const byte> input, ShaderArtifactSamplerRecord& output) noexcept;
-
-bool EncodeShaderMetadataEnvelope(const WireMetadataEnvelope& envelope, std::span<byte> output) noexcept;
-bool DecodeShaderMetadataEnvelope(std::span<const byte> input, WireMetadataEnvelope& output) noexcept;
-
+// Both operations validate the complete SDK blob, including references and digests.
+bool DecodeShaderMetadataEnvelope(std::span<const byte> blob, WireMetadataEnvelope& output) noexcept;
 bool ValidateWireMetadataEnvelope(std::span<const byte> blob, ShaderTarget expectedTarget, const GpuArtifactHash& expectedGpuArtifact) noexcept;
 
 }  // namespace radray::shader

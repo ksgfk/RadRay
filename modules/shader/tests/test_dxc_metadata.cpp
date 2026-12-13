@@ -51,7 +51,7 @@ float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position
         const auto artifact = DecodeLane(result, lane.Target);
         ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
         EXPECT_EQ(artifact.Value->Envelope().Contract, discovery.Value->Hash);
-        EXPECT_EQ(artifact.Value->Envelope().ToolchainIdentity, shader::ShaderToolchainIdentityForSchema(artifact.Value->Envelope().SchemaVersion));
+        EXPECT_EQ(artifact.Value->Envelope().ToolchainIdentity, shader::kShaderToolchainIdentity);
         EXPECT_TRUE(std::ranges::equal(artifact.Value->Bytecode(), lane.Bytecode));
     }
 }
@@ -81,7 +81,7 @@ struct Second { float Value; };
     }
 }
 
-TEST(RadRayDxcMetadata, InterfaceIdentityIgnoresCpuTypeNamesShapeAndTableOrder) {
+TEST(RadRayDxcMetadata, InterfaceIdentityIncludesTypeLayoutButIgnoresDeclarationOrder) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
     ASSERT_TRUE(client.IsAvailable());
@@ -107,11 +107,12 @@ TEST(RadRayDxcMetadata, InterfaceIdentityIgnoresCpuTypeNamesShapeAndTableOrder) 
             const auto a = DecodeLane(baseline, target), b = DecodeLane(changed, target);
             ASSERT_TRUE(a.Succeeded()) << a.Diagnostics;
             ASSERT_TRUE(b.Succeeded()) << b.Diagnostics;
-            EXPECT_EQ(a.Value->Envelope().BasePipelineLayoutDigest, b.Value->Envelope().BasePipelineLayoutDigest);
-            // GPU identity additionally includes the actual bytecode; a compiler may retain type information there.
+            const bool reorderedOnly = declarations.starts_with("struct Second");
+            EXPECT_EQ(a.Value->Envelope().BasePipelineLayoutDigest == b.Value->Envelope().BasePipelineLayoutDigest, reorderedOnly);
+            EXPECT_EQ(a.Value->Envelope().GpuArtifact == b.Value->Envelope().GpuArtifact, reorderedOnly);
             if (std::ranges::equal(a.Value->Bytecode(), b.Value->Bytecode())) {
                 comparedIdenticalBytecode = true;
-                EXPECT_EQ(a.Value->Envelope().GpuArtifact, b.Value->Envelope().GpuArtifact);
+                EXPECT_EQ(a.Value->Envelope().BytecodeDigest, b.Value->Envelope().BytecodeDigest);
             }
         }
     }
@@ -370,7 +371,7 @@ float4 PSMain() : SV_Target0 { return Shared.Load(int3(0, 0, 0)); }
     EXPECT_FALSE(result.Diagnostics.empty());
 }
 
-TEST(RadRayDxcMetadata, ActiveDeclarationOutsideContractFails) {
+TEST(RadRayDxcMetadata, UnsupportedBindingRemainsInspectableButHasNoRhiProjection) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
     ASSERT_TRUE(client.IsAvailable());
@@ -385,8 +386,12 @@ VK_BINDING(0, 0) TextureBuffer<Data> Unsupported : register(t0);
 float4 VSMain(float3 position : POSITION) : SV_Position { return Unsupported.Value + float4(position, 1.0); }
 )hlsl"));
 
-    EXPECT_FALSE(result.Succeeded());
-    EXPECT_FALSE(result.Diagnostics.empty());
+    ASSERT_TRUE(result.Succeeded()) << result.Diagnostics;
+    for (auto target : kTargets) {
+        const auto decoded = DecodeLane(result, target);
+        EXPECT_FALSE(decoded.Succeeded());
+        EXPECT_NE(decoded.Diagnostics.find("unsupported binding"), string::npos);
+    }
 }
 
 // --- CBuffer type payload ---
@@ -494,7 +499,7 @@ float4 PSMain() : SV_Target0 { return ReadEverything(); }
     }
 }
 
-TEST(RadRayDxcMetadata, CrossLaneTypePayloadDisagreementFailsClosed) {
+TEST(RadRayDxcMetadata, CrossLanePayloadPreservesSourceBoolAndPhysicalOffsets) {
     struct Disputed {
         std::string_view Declarations;
         std::string_view Read;
@@ -528,11 +533,20 @@ float4 VSMain() : SV_Position {{ return mul(SharedData.Transform, float4(1, 1, 1
 
         const auto result = DiscoverAndCompile(client, Source("metadata/cbuffer_disputed.hlsl", source));
 
-        if (disputed.Declarations == "bool Disputed;") {
-            EXPECT_FALSE(result.Succeeded());
-            EXPECT_FALSE(result.Diagnostics.empty());
-        } else {
-            EXPECT_TRUE(result.Succeeded()) << result.Diagnostics;
+        ASSERT_TRUE(result.Succeeded()) << result.Diagnostics;
+        for (auto target : kTargets) {
+            const auto decoded = DecodeLane(result, target);
+            ASSERT_TRUE(decoded.Succeeded()) << decoded.Diagnostics;
+            const auto binding = decoded.Value->FindBinding("SharedData");
+            ASSERT_TRUE(binding);
+            const auto field = FindType(*decoded.Value, binding->Record.TypeIndex, "Disputed");
+            ASSERT_TRUE(field);
+            const auto& type = decoded.Value->Types()[*field];
+            EXPECT_EQ(type.Offset, 64u);
+            if (disputed.Declarations == "bool Disputed;") {
+                EXPECT_EQ(type.Size, 4u);
+                EXPECT_EQ(type.ScalarKind, static_cast<uint32_t>(ShaderScalarKind::Bool));
+            }
         }
     }
 }
@@ -691,7 +705,7 @@ std::optional<shader::ShaderArtifactRootConstantRecord> FindRootConstant(const s
     return std::nullopt;
 }
 
-TEST(RadRayDxcMetadata, PolicyRootConstantsPublishOneRecordPerParameter) {
+TEST(RadRayDxcMetadata, ActiveRootConstantsMergeUsesAcrossModules) {
     if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
     ASSERT_TRUE(client.IsAvailable());
@@ -708,11 +722,11 @@ ConstantBuffer<MaterialData> MaterialConstants : register(b1, space0);
 
 [shader("vertex")]
 [RootSignature(RS)]
-float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position, 1.0); }
+float4 VSMain(float3 position : POSITION) : SV_Position { return mul(ObjectConstants.Transform, float4(position, 1.0)); }
 
 [shader("pixel")]
 [RootSignature(RS)]
-float4 PSMain() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
+float4 PSMain() : SV_Target0 { return MaterialConstants.Tint + ObjectConstants.Transform[0]; }
 )hlsl",
                                                                        ShaderTargetMask::DXIL),
                                                         {}),
@@ -731,6 +745,25 @@ float4 PSMain() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
     EXPECT_EQ(material->RegisterSpace, 0u);
     EXPECT_EQ(material->Register, 1u);
     EXPECT_EQ(material->Size, 16u);
+    EXPECT_EQ(material->StageMask, kPixelBit);
+}
+
+TEST(RadRayDxcMetadata, UnusedRootConstantsStayInTheDxilSignature) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
+    const Client client;
+    auto result = DiscoverAndCompile(client, Source("metadata/unused_root.hlsl", R"hlsl(
+struct DrawData { float4 Tint; };
+ConstantBuffer<DrawData> Draw : register(b0);
+[RootSignature("RootConstants(num32BitConstants=4, b0)")]
+[shader("vertex")]
+float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position, 1.0); }
+)hlsl",
+                                                    ShaderTargetMask::DXIL));
+    const auto artifact = DecodeLane(result, ShaderTarget::DXIL);
+    ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+    EXPECT_FALSE(artifact.Value->SerializedRootSignature().empty());
+    EXPECT_TRUE(artifact.Value->RootConstants().empty());
+    EXPECT_TRUE(artifact.Value->Bindings().empty());
 }
 
 TEST(RadRayDxcMetadata, RootConstantStageMaskFollowsAuthoredVisibility) {
@@ -746,7 +779,7 @@ ConstantBuffer<VertexData> VertexConstants : register(b0, space0);
 
 [shader("vertex")]
 [RootSignature(RS)]
-float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position, 1.0); }
+float4 VSMain(float3 position : POSITION) : SV_Position { return float4(position, 1.0) + VertexConstants.Offset; }
 
 [shader("pixel")]
 [RootSignature(RS)]

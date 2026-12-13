@@ -249,9 +249,7 @@ int main(int argc, char** argv) {
         std::filesystem::path output = args->OutputPrefix;
         output += suffix;
         if (!args->Manifest.empty()) {
-            shader::WireMetadataEnvelope envelope{};
-            if (lane.Metadata.size() < sizeof(envelope)) return 1;
-            shader::DecodeShaderMetadataEnvelope(std::span<const byte>{lane.Metadata}.first(152), envelope);
+            const auto& envelope = lane.Envelope;
             std::error_code error;
             const auto relative = std::filesystem::relative(output, args->Manifest.parent_path().empty() ? "." : args->Manifest.parent_path(), error);
             if (error) {
