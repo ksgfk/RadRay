@@ -2858,6 +2858,22 @@ void CmdListD3D12::ResourceBarrier(std::span<const ResourceBarrierDescriptor> ba
             } else {
                 raw.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 raw.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                // A completed mapped page is CPU-written before this submission. Its
+                // HostWrite intermediate state has no D3D12 buffer access of its own.
+                // Fold only an adjacent read -> HostWrite -> read pair on GPU upload memory.
+                if (buf->HeapType == D3D12_HEAP_TYPE_GPU_UPLOAD && bb->Before == BufferSyncState::HostWrite() &&
+                    (after & D3D12_RESOURCE_STATE_GENERIC_READ) == after && !rawBarriers.empty()) {
+                    auto& last = rawBarriers.back();
+                    if (last.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && last.Transition.pResource == buf->Buf.Get() &&
+                        last.Transition.StateAfter == before &&
+                        (last.Transition.StateBefore & D3D12_RESOURCE_STATE_GENERIC_READ) == last.Transition.StateBefore) {
+                        if (last.Transition.StateBefore == after)
+                            rawBarriers.pop_back();
+                        else
+                            last.Transition.StateAfter = after;
+                        continue;
+                    }
+                }
                 raw.Transition.pResource = buf->Buf.Get();
                 raw.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 raw.Transition.StateBefore = before;
