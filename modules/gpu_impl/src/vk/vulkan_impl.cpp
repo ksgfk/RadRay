@@ -3027,6 +3027,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         caps.Features = {
             .TimestampQueries = false,
             .IndirectDraw = true,
+            .IndirectDrawCount = deviceR->EnabledFeatures.Vulkan12.drawIndirectCount == VK_TRUE,
             .IndirectFirstInstance = deviceR->EnabledFeatures.Core.drawIndirectFirstInstance == VK_TRUE,
             .IndirectDispatch = true,
             .SubresourceBarriers = true,
@@ -4237,6 +4238,10 @@ void SimulateCommandEncoderVulkan::DrawIndexedIndirect(Buffer* argumentBuffer, u
             sizeof(DrawIndexedIndirectArguments));
         firstDraw += batchSize;
     }
+}
+
+void SimulateCommandEncoderVulkan::DrawIndexedIndirectCount(Buffer* argumentBuffer, uint64_t argumentOffset, Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept {
+    Device->Ftb.vkCmdDrawIndexedIndirectCount(CmdBuffer->CmdBuffer, CastVkObject(argumentBuffer)->Buffer, argumentOffset, CastVkObject(countBuffer)->Buffer, countOffset, maxDrawCount, sizeof(DrawIndexedIndirectArguments));
 }
 
 SimulateComputeEncoderVulkan::SimulateComputeEncoderVulkan(

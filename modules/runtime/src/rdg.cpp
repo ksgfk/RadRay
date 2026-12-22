@@ -4144,6 +4144,11 @@ std::span<const VisibleMeshDrawCommand> RDGCopyPassContext::GetVisibleCommands(M
 gpu::Texture& RDGCopyPassContext::Resolve(RDGTextureHandle handle) const noexcept { return ResolveTexture(_execution, handle); }
 RDGBufferSlice RDGCopyPassContext::ResolveBuffer(RDGBufferHandle handle) const noexcept { return radray::ResolveBuffer(_execution, handle); }
 
+RDGRasterPassBuilder& RDGRasterPassBuilder::ReadIndexedIndirectCount(RDGBufferHandle arguments, RDGBufferHandle count) {
+    ReadBuffer(arguments, gpu::BufferSyncState::Indirect());
+    if (arguments != count) ReadBuffer(count, gpu::BufferSyncState::Indirect());
+    return *this;
+}
 RDGRasterPassBuilder& RDGRasterPassBuilder::ReadBuffer(RDGBufferHandle handle, gpu::BufferSyncState state) {
     BufferAccess(_data, _pass, handle, state, true, false);
     return *this;

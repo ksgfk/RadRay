@@ -1150,6 +1150,22 @@ public:
         }
         Real()->DrawIndexed(count, instances, first, vertexOffset, firstInstance);
     }
+    void DrawIndexedIndirectCount(Buffer* argumentBuffer, uint64_t argumentOffset, Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept override {
+        constexpr auto operation = "DrawIndexedIndirectCount";
+        if (!DrawReady(operation, true)) return;
+        const auto& caps = Context->NativeDevice->GetCapabilities();
+        if (!caps.Features.IndirectDrawCount || maxDrawCount > caps.Limits.MaxDrawIndirectCount) {
+            CheckStage(Context->Reject(operation, "unsupported counted draw or maximum exceeds the device limit"));
+            return;
+        }
+        auto args = Indirect(argumentBuffer, argumentOffset, uint64_t{maxDrawCount} * sizeof(DrawIndexedIndirectArguments), operation);
+        if (!CheckStage(bool(args))) return;
+        auto count = Indirect(countBuffer, countOffset, sizeof(uint32_t), operation);
+        if (!CheckStage(bool(count))) return;
+        Real()->DrawIndexedIndirectCount(args.Get(), argumentOffset, count.Get(), countOffset, maxDrawCount);
+        Command->Track(argumentBuffer);
+        Command->Track(countBuffer);
+    }
     void RecordIndirect(Buffer* buffer, uint64_t offset, uint32_t count, bool indexed) noexcept {
         const auto operation = indexed ? "DrawIndexedIndirect" : "DrawIndirect";
         if (!DrawReady(operation, indexed)) return;

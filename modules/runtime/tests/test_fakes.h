@@ -183,6 +183,14 @@ public:
         Order.emplace_back("draw_indirect");
         IndirectDraws.push_back({buffer, offset, count});
     }
+    void DrawIndexedIndirectCount(gpu::Buffer* argumentBuffer, uint64_t argumentOffset, gpu::Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept override {
+        (void)argumentBuffer;
+        (void)argumentOffset;
+        (void)countBuffer;
+        (void)countOffset;
+        Order.emplace_back("draw_indexed_indirect_count");
+        IndexedIndirectDraws.push_back({argumentBuffer, argumentOffset, maxDrawCount});
+    }
     void DrawIndexedIndirect(gpu::Buffer* buffer, uint64_t offset, uint32_t count) noexcept override {
         Order.emplace_back("draw_indexed_indirect");
         IndexedIndirectDraws.push_back({buffer, offset, count});

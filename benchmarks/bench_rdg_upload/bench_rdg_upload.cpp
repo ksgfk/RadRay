@@ -46,6 +46,13 @@ public:
         DrawnIndices += uint64_t{vertexCount} * instanceCount;
     }
     void DrawIndirect(gpu::Buffer*, uint64_t, uint32_t count) noexcept override { IndirectDraws += count; }
+    void DrawIndexedIndirectCount(gpu::Buffer* argumentBuffer, uint64_t argumentOffset, gpu::Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept override {
+        (void)argumentBuffer;
+        (void)argumentOffset;
+        (void)countBuffer;
+        (void)countOffset;
+        IndirectDraws += maxDrawCount;
+    }
     void DrawIndexedIndirect(gpu::Buffer*, uint64_t, uint32_t count) noexcept override { IndirectDraws += count; }
 
     uint64_t PipelineBinds{0};

@@ -549,6 +549,7 @@ public:
                                      gpu::StoreAction store = gpu::StoreAction::Store, gpu::ColorClearValue clear = {});
     RDGRasterPassBuilder& SetRenderArea(Rect area);
     RDGRasterPassBuilder& UseMeshPass(MeshPassId pass);
+    RDGRasterPassBuilder& ReadIndexedIndirectCount(RDGBufferHandle arguments, RDGBufferHandle count);
     RDGRasterPassBuilder& ReadBuffer(RDGBufferHandle handle, gpu::BufferSyncState state);
     RDGRasterPassBuilder& WriteBuffer(RDGBufferHandle handle, gpu::BufferSyncState state = gpu::BufferSyncState::StorageWrite(gpu::PipelineStage::PixelShader));
     RDGRasterPassBuilder& ReadWriteBuffer(RDGBufferHandle handle, gpu::BufferSyncState state = gpu::BufferSyncState::StorageReadWrite(gpu::PipelineStage::PixelShader));

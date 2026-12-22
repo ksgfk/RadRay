@@ -973,6 +973,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     caps.Features = {
         .TimestampQueries = true,
         .IndirectDraw = true,
+        .IndirectDrawCount = true,
         .IndirectFirstInstance = true,
         .IndirectDispatch = true,
         .SubresourceBarriers = true,
@@ -3606,6 +3607,10 @@ void CmdRenderPassD3D12::DrawIndexedIndirect(Buffer* argumentBuffer, uint64_t ar
         argumentOffset,
         nullptr,
         0);
+}
+
+void CmdRenderPassD3D12::DrawIndexedIndirectCount(Buffer* argumentBuffer, uint64_t argumentOffset, Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept {
+    CmdList->CmdList->ExecuteIndirect(CmdList->Device->DrawIndexedIndirectSignature.Get(), maxDrawCount, CastD3D12Object(argumentBuffer)->Buf.Get(), argumentOffset, CastD3D12Object(countBuffer)->Buf.Get(), countOffset);
 }
 
 CmdComputePassD3D12::CmdComputePassD3D12(CmdListD3D12* cmdList) noexcept

@@ -118,6 +118,7 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .DualSrcBlend = Requirement::Optional,
         .SampleRateShading = Requirement::Optional,
         .MultiDrawIndirect = Requirement::Optional,
+        .DrawIndirectCount = Requirement::Optional,
         .DrawIndirectFirstInstance = Requirement::Optional,
         .SamplerAnisotropy = Requirement::Optional,
         .VertexPipelineStoresAndAtomics = Requirement::Optional,
@@ -160,6 +161,7 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("vertexPipelineStoresAndAtomics", requested.VertexPipelineStoresAndAtomics, supported.Core.vertexPipelineStoresAndAtomics, core.vertexPipelineStoresAndAtomics);
     select("fragmentStoresAndAtomics", requested.FragmentStoresAndAtomics, supported.Core.fragmentStoresAndAtomics, core.fragmentStoresAndAtomics);
     select("shaderStorageImageWriteWithoutFormat", requested.ShaderStorageImageWriteWithoutFormat, supported.Core.shaderStorageImageWriteWithoutFormat, core.shaderStorageImageWriteWithoutFormat);
+    select("drawIndirectCount", requested.DrawIndirectCount, supported.Vulkan12.drawIndirectCount, vulkan12.drawIndirectCount);
     select("timelineSemaphore", requested.TimelineSemaphore, supported.Vulkan12.timelineSemaphore, vulkan12.timelineSemaphore);
     select("samplerMirrorClampToEdge", requested.SamplerMirrorClampToEdge, supported.Vulkan12.samplerMirrorClampToEdge, vulkan12.samplerMirrorClampToEdge);
     select("samplerFilterMinmax", requested.SamplerFilterMinmax, supported.Vulkan12.samplerFilterMinmax, vulkan12.samplerFilterMinmax);

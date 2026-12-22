@@ -1317,6 +1317,7 @@ struct DeviceLimits {
 struct DeviceFeatures {
     bool TimestampQueries{false};
     bool IndirectDraw{false};
+    bool IndirectDrawCount{false};
     bool IndirectFirstInstance{false};  // Nonzero firstInstance is enabled for indirect draws.
     bool IndirectDispatch{false};
     bool SubresourceBarriers{false};
@@ -1653,6 +1654,7 @@ public:
 
     virtual void DrawIndirect(Buffer* argumentBuffer, uint64_t argumentOffset, uint32_t drawCount = 1) noexcept = 0;
 
+    virtual void DrawIndexedIndirectCount(Buffer* argumentBuffer, uint64_t argumentOffset, Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept = 0;
     virtual void DrawIndexedIndirect(Buffer* argumentBuffer, uint64_t argumentOffset, uint32_t drawCount = 1) noexcept = 0;
 };
 

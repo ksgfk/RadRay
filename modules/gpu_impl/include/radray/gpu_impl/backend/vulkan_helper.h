@@ -68,6 +68,7 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan DualSrcBlend{};
     FeatureRequirementVulkan SampleRateShading{};
     FeatureRequirementVulkan MultiDrawIndirect{};
+    FeatureRequirementVulkan DrawIndirectCount{};
     FeatureRequirementVulkan DrawIndirectFirstInstance{};
     FeatureRequirementVulkan SamplerAnisotropy{};
     FeatureRequirementVulkan VertexPipelineStoresAndAtomics{};

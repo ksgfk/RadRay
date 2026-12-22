@@ -114,6 +114,16 @@ DeviceFeaturesVulkan SupportEverything() {
     return features;
 }
 
+TEST(VulkanDeviceFeaturePolicy, IndirectCountRequiresExplicitDeviceSupport) {
+    auto features = SupportEverything();
+    auto requests = GetRhiFeatureRequestsVulkan();
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
+    features.Vulkan12.drawIndirectCount = VK_TRUE;
+    EXPECT_TRUE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
+    requests.DrawIndirectCount = FeatureRequirementVulkan::Disabled;
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
+}
+
 TEST(VulkanColorWriteMask, PreservesAllSixteenChannelSubsets) {
     auto target = ColorTargetState::Default(TextureFormat::RGBA8_UNORM);
     const GraphicsPipelineStateDescriptor desc{.ColorTargets = {&target, 1}};
