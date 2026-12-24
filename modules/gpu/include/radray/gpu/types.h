@@ -1312,6 +1312,9 @@ struct DeviceLimits {
     float MaxSamplerAnisotropy{1};
     float MinSamplerLodBias{0}, MaxSamplerLodBias{0};
     uint64_t HostCoherentAtomSize{1};
+    uint32_t MaxShaderModel{0};
+    uint32_t MinWaveLaneCount{0};
+    uint32_t MaxWaveLaneCount{0};
 };
 
 struct DeviceFeatures {
@@ -1333,6 +1336,21 @@ struct DeviceFeatures {
     bool SupportsMemorylessAttachments{false};
     ResolveModes DepthResolveModes{}, StencilResolveModes{};
     uint32_t MaxMultiviewViewCount{};
+    bool ShaderDemoteToHelperInvocation{false};
+    bool ShaderFloat16{false};
+    bool ShaderInt16{false};
+    bool ShaderInt8{false};
+    bool ShaderInt64{false};
+    bool StorageBuffer16BitAccess{false};
+    bool StorageBuffer8BitAccess{false};
+    bool ShaderBufferInt64Atomics{false};
+    bool ShaderSharedInt64Atomics{false};
+    bool SubgroupBasic{false};
+    bool SubgroupVote{false};
+    bool SubgroupArithmetic{false};
+    bool SubgroupBallot{false};
+    bool SubgroupShuffle{false};
+    bool DescriptorIndexing{false};
 };
 
 struct DeviceMemoryInfo {

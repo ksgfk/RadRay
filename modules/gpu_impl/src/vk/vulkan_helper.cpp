@@ -76,7 +76,8 @@ bool DeviceFeaturesVulkan::SupportsNarrowQuadrilateralLines(bool strictLines) co
     return strictLines || RectangularLines;
 }
 
-FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features, bool queryLineRasterization) noexcept
+FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features, bool queryLineRasterization,
+                                       bool queryDemoteToHelperInvocation) noexcept
     : Vulkan11(features.Vulkan11), Vulkan12(features.Vulkan12) {
     Core.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     Core.features = features.Core;
@@ -84,9 +85,23 @@ FeatureChainVulkan::FeatureChainVulkan(const DeviceFeaturesVulkan& features, boo
     Vulkan11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     Vulkan11.pNext = &Vulkan12;
     Vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    Vulkan12.pNext = (queryLineRasterization || features.RectangularLines) ? &LineRasterization : nullptr;
+    Vulkan12.pNext = nullptr;
     LineRasterization.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT;
+    LineRasterization.pNext = nullptr;
     LineRasterization.rectangularLines = features.RectangularLines;
+    ShaderDemoteToHelperInvocation.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT;
+    ShaderDemoteToHelperInvocation.pNext = nullptr;
+    ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation = features.ShaderDemoteToHelperInvocation;
+
+    void** tail = &Vulkan12.pNext;
+    if (queryLineRasterization || features.RectangularLines) {
+        *tail = &LineRasterization;
+        tail = &LineRasterization.pNext;
+    }
+    if (queryDemoteToHelperInvocation || features.ShaderDemoteToHelperInvocation) {
+        *tail = &ShaderDemoteToHelperInvocation;
+        tail = &ShaderDemoteToHelperInvocation.pNext;
+    }
 }
 
 DeviceFeaturesVulkan FeatureChainVulkan::Snapshot() const noexcept {
@@ -97,6 +112,7 @@ DeviceFeaturesVulkan FeatureChainVulkan::Snapshot() const noexcept {
     result.Vulkan11.pNext = nullptr;
     result.Vulkan12.pNext = nullptr;
     result.RectangularLines = LineRasterization.rectangularLines;
+    result.ShaderDemoteToHelperInvocation = ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation;
     return result;
 }
 
@@ -124,13 +140,26 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .VertexPipelineStoresAndAtomics = Requirement::Optional,
         .FragmentStoresAndAtomics = Requirement::Optional,
         .ShaderStorageImageWriteWithoutFormat = Requirement::Optional,
+        .ShaderInt16 = Requirement::Optional,
+        .ShaderInt64 = Requirement::Optional,
+        .ShaderSampledImageArrayDynamicIndexing = Requirement::Optional,
+        .ShaderStorageBufferArrayDynamicIndexing = Requirement::Optional,
+        .StorageBuffer16BitAccess = Requirement::Optional,
         .TimelineSemaphore = Requirement::Required,
         .SamplerMirrorClampToEdge = Requirement::Optional,
         .SamplerFilterMinmax = Requirement::Optional,
         .Multiview = Requirement::Optional,
         .ImagelessFramebuffer = Requirement::Optional,
         .SeparateDepthStencilLayouts = Requirement::Optional,
-        .RectangularLines = Requirement::Optional};
+        .ShaderFloat16 = Requirement::Optional,
+        .ShaderInt8 = Requirement::Optional,
+        .StorageBuffer8BitAccess = Requirement::Optional,
+        .ShaderBufferInt64Atomics = Requirement::Optional,
+        .ShaderSharedInt64Atomics = Requirement::Optional,
+        .ShaderSampledImageArrayNonUniformIndexing = Requirement::Optional,
+        .ShaderStorageBufferArrayNonUniformIndexing = Requirement::Optional,
+        .RectangularLines = Requirement::Optional,
+        .ShaderDemoteToHelperInvocation = Requirement::Optional};
 }
 
 FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& supported, const FeatureRequestsVulkan& requested) {
@@ -145,6 +174,7 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
         }
     };
     auto& core = result.Enabled.Core;
+    auto& vulkan11 = result.Enabled.Vulkan11;
     auto& vulkan12 = result.Enabled.Vulkan12;
     select("fullDrawIndexUint32", requested.FullDrawIndexUint32, supported.Core.fullDrawIndexUint32, core.fullDrawIndexUint32);
     select("imageCubeArray", requested.ImageCubeArray, supported.Core.imageCubeArray, core.imageCubeArray);
@@ -161,14 +191,27 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("vertexPipelineStoresAndAtomics", requested.VertexPipelineStoresAndAtomics, supported.Core.vertexPipelineStoresAndAtomics, core.vertexPipelineStoresAndAtomics);
     select("fragmentStoresAndAtomics", requested.FragmentStoresAndAtomics, supported.Core.fragmentStoresAndAtomics, core.fragmentStoresAndAtomics);
     select("shaderStorageImageWriteWithoutFormat", requested.ShaderStorageImageWriteWithoutFormat, supported.Core.shaderStorageImageWriteWithoutFormat, core.shaderStorageImageWriteWithoutFormat);
+    select("shaderInt16", requested.ShaderInt16, supported.Core.shaderInt16, core.shaderInt16);
+    select("shaderInt64", requested.ShaderInt64, supported.Core.shaderInt64, core.shaderInt64);
+    select("shaderSampledImageArrayDynamicIndexing", requested.ShaderSampledImageArrayDynamicIndexing, supported.Core.shaderSampledImageArrayDynamicIndexing, core.shaderSampledImageArrayDynamicIndexing);
+    select("shaderStorageBufferArrayDynamicIndexing", requested.ShaderStorageBufferArrayDynamicIndexing, supported.Core.shaderStorageBufferArrayDynamicIndexing, core.shaderStorageBufferArrayDynamicIndexing);
+    select("storageBuffer16BitAccess", requested.StorageBuffer16BitAccess, supported.Vulkan11.storageBuffer16BitAccess, vulkan11.storageBuffer16BitAccess);
     select("drawIndirectCount", requested.DrawIndirectCount, supported.Vulkan12.drawIndirectCount, vulkan12.drawIndirectCount);
     select("timelineSemaphore", requested.TimelineSemaphore, supported.Vulkan12.timelineSemaphore, vulkan12.timelineSemaphore);
     select("samplerMirrorClampToEdge", requested.SamplerMirrorClampToEdge, supported.Vulkan12.samplerMirrorClampToEdge, vulkan12.samplerMirrorClampToEdge);
     select("samplerFilterMinmax", requested.SamplerFilterMinmax, supported.Vulkan12.samplerFilterMinmax, vulkan12.samplerFilterMinmax);
-    select("multiview", requested.Multiview, supported.Vulkan11.multiview, result.Enabled.Vulkan11.multiview);
+    select("multiview", requested.Multiview, supported.Vulkan11.multiview, vulkan11.multiview);
     select("imagelessFramebuffer", requested.ImagelessFramebuffer, supported.Vulkan12.imagelessFramebuffer, vulkan12.imagelessFramebuffer);
     select("separateDepthStencilLayouts", requested.SeparateDepthStencilLayouts, supported.Vulkan12.separateDepthStencilLayouts, vulkan12.separateDepthStencilLayouts);
+    select("shaderFloat16", requested.ShaderFloat16, supported.Vulkan12.shaderFloat16, vulkan12.shaderFloat16);
+    select("shaderInt8", requested.ShaderInt8, supported.Vulkan12.shaderInt8, vulkan12.shaderInt8);
+    select("storageBuffer8BitAccess", requested.StorageBuffer8BitAccess, supported.Vulkan12.storageBuffer8BitAccess, vulkan12.storageBuffer8BitAccess);
+    select("shaderBufferInt64Atomics", requested.ShaderBufferInt64Atomics, supported.Vulkan12.shaderBufferInt64Atomics, vulkan12.shaderBufferInt64Atomics);
+    select("shaderSharedInt64Atomics", requested.ShaderSharedInt64Atomics, supported.Vulkan12.shaderSharedInt64Atomics, vulkan12.shaderSharedInt64Atomics);
+    select("shaderSampledImageArrayNonUniformIndexing", requested.ShaderSampledImageArrayNonUniformIndexing, supported.Vulkan12.shaderSampledImageArrayNonUniformIndexing, vulkan12.shaderSampledImageArrayNonUniformIndexing);
+    select("shaderStorageBufferArrayNonUniformIndexing", requested.ShaderStorageBufferArrayNonUniformIndexing, supported.Vulkan12.shaderStorageBufferArrayNonUniformIndexing, vulkan12.shaderStorageBufferArrayNonUniformIndexing);
     select("rectangularLines", requested.RectangularLines, supported.RectangularLines, result.Enabled.RectangularLines);
+    select("shaderDemoteToHelperInvocation", requested.ShaderDemoteToHelperInvocation, supported.ShaderDemoteToHelperInvocation, result.Enabled.ShaderDemoteToHelperInvocation);
     return result;
 }
 

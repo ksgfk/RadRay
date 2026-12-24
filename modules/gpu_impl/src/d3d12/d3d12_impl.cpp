@@ -952,6 +952,34 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
                 hr);
         }
     }
+    const auto mapShaderModel = [](D3D_SHADER_MODEL sm) noexcept -> uint32_t {
+        switch (sm) {
+            case D3D_SHADER_MODEL_5_1: return 0x51u;
+            case D3D_SHADER_MODEL_6_0: return 0x60u;
+            case D3D_SHADER_MODEL_6_1: return 0x61u;
+            case D3D_SHADER_MODEL_6_2: return 0x62u;
+            case D3D_SHADER_MODEL_6_3: return 0x63u;
+            case D3D_SHADER_MODEL_6_4: return 0x64u;
+            case D3D_SHADER_MODEL_6_5: return 0x65u;
+            case D3D_SHADER_MODEL_6_6: return 0x66u;
+            case D3D_SHADER_MODEL_6_7: return 0x67u;
+#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 606)
+            case D3D_SHADER_MODEL_6_8: return 0x68u;
+#endif
+#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 612)
+            case D3D_SHADER_MODEL_6_9: return 0x69u;
+#endif
+            default: return 0u;
+        }
+    };
+    const bool hasFeatureSupport = SUCCEEDED(fs.GetStatus());
+    const uint32_t maxShaderModel = hasFeatureSupport ? mapShaderModel(fs.HighestShaderModel()) : 0u;
+    const bool waveOps = hasFeatureSupport && fs.WaveOps() != FALSE;
+    const bool native16 = hasFeatureSupport && fs.Native16BitShaderOpsSupported() != FALSE;
+    const bool int64Ops = hasFeatureSupport && fs.Int64ShaderOps() != FALSE;
+    const bool bufferInt64Atomics = maxShaderModel >= 0x66u && int64Ops;
+    const bool sharedInt64Atomics = bufferInt64Atomics && fs.AtomicInt64OnGroupSharedSupported() != FALSE;
+
     auto& caps = result->Capabilities;
     caps.CanRetainParameterBindings = true;
     caps.Limits = {
@@ -969,7 +997,10 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
         .TextureDataPlacementAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
         .TextureDataPitchAlignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
         .CBufferOffsetAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        .StorageBufferOffsetAlignment = 4};
+        .StorageBufferOffsetAlignment = 4,
+        .MaxShaderModel = maxShaderModel,
+        .MinWaveLaneCount = waveOps ? fs.WaveLaneCountMin() : 0u,
+        .MaxWaveLaneCount = waveOps ? fs.WaveLaneCountMax() : 0u};
     caps.Features = {
         .TimestampQueries = true,
         .IndirectDraw = true,
@@ -980,8 +1011,23 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
         .IndependentDepthStencilTransitions = true,
         .SampleRateShading = true,
         .UavWriteStages = gpu::ShaderStage::Pixel | gpu::ShaderStage::Compute,
-        .IsLayeredRenderingFromVertexShaderSupported = layeredRenderingFromVS};
-    if (SUCCEEDED(fs.GetStatus()) &&
+        .IsLayeredRenderingFromVertexShaderSupported = layeredRenderingFromVS,
+        .ShaderDemoteToHelperInvocation = maxShaderModel >= 0x60u,
+        .ShaderFloat16 = native16,
+        .ShaderInt16 = native16,
+        .ShaderInt8 = maxShaderModel >= 0x69u,
+        .ShaderInt64 = int64Ops,
+        .StorageBuffer16BitAccess = native16,
+        .StorageBuffer8BitAccess = maxShaderModel >= 0x69u,
+        .ShaderBufferInt64Atomics = bufferInt64Atomics,
+        .ShaderSharedInt64Atomics = sharedInt64Atomics,
+        .SubgroupBasic = waveOps,
+        .SubgroupVote = waveOps,
+        .SubgroupArithmetic = waveOps,
+        .SubgroupBallot = waveOps,
+        .SubgroupShuffle = waveOps,
+        .DescriptorIndexing = maxShaderModel >= 0x60u};
+    if (hasFeatureSupport &&
         fs.MaxSupportedFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) {
         caps.Features.UavWriteStages |= gpu::ShaderStage::Vertex;
     }

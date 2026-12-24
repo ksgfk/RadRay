@@ -2849,7 +2849,8 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     const auto externalExtensions = GetVulkanExternalExtensions(deviceExtsAvailable);
     for (const char* extension : externalExtensions) needExts.emplace(extension);
     const bool hasLineRasterization = IsValidateExtensions(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME, deviceExtsAvailable);
-    FeatureChainVulkan supportedChain{{}, hasLineRasterization};
+    const bool hasDemoteToHelper = IsValidateExtensions(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME, deviceExtsAvailable);
+    FeatureChainVulkan supportedChain{{}, hasLineRasterization, hasDemoteToHelper};
     vkGetPhysicalDeviceFeatures2(selectPhyDevice.Device, &supportedChain.Core);
     const auto supportedFeatures = supportedChain.Snapshot();
     const auto selection = SelectDeviceFeaturesVulkan(supportedFeatures, requestedFeatures);
@@ -2858,6 +2859,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         return nullptr;
     }
     if (selection.Enabled.RectangularLines) needExts.emplace(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+    if (selection.Enabled.ShaderDemoteToHelperInvocation) needExts.emplace(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME);
     FeatureChainVulkan enabledChain{selection.Enabled};
     PresentationFeaturesVulkan presentation;
     if (needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
@@ -3023,7 +3025,10 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
             .CBufferOffsetAlignment = limits.minUniformBufferOffsetAlignment,
             .StorageBufferOffsetAlignment = limits.minStorageBufferOffsetAlignment,
             .TexelBufferOffsetAlignment = limits.minTexelBufferOffsetAlignment,
-            .HostCoherentAtomSize = std::max<uint64_t>(1, limits.nonCoherentAtomSize)};
+            .HostCoherentAtomSize = std::max<uint64_t>(1, limits.nonCoherentAtomSize),
+            .MaxShaderModel = 0,
+            .MinWaveLaneCount = deviceR->ExtProperties.Vulkan11.subgroupSize,
+            .MaxWaveLaneCount = deviceR->ExtProperties.Vulkan11.subgroupSize};
         caps.Features = {
             .TimestampQueries = false,
             .IndirectDraw = true,
@@ -3051,6 +3056,29 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         caps.Features.DepthResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedDepthResolveModes};
         caps.Features.StencilResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedStencilResolveModes};
         caps.Features.MaxMultiviewViewCount = deviceR->EnabledFeatures.Vulkan11.multiview ? deviceR->ExtProperties.Vulkan11.maxMultiviewViewCount : 0;
+        caps.Features.ShaderDemoteToHelperInvocation = deviceR->EnabledFeatures.ShaderDemoteToHelperInvocation != 0;
+        caps.Features.ShaderFloat16 = deviceR->EnabledFeatures.Vulkan12.shaderFloat16 != 0;
+        caps.Features.ShaderInt16 = deviceR->EnabledFeatures.Core.shaderInt16 != 0;
+        caps.Features.ShaderInt8 = deviceR->EnabledFeatures.Vulkan12.shaderInt8 != 0;
+        caps.Features.ShaderInt64 = deviceR->EnabledFeatures.Core.shaderInt64 != 0;
+        caps.Features.StorageBuffer16BitAccess = deviceR->EnabledFeatures.Vulkan11.storageBuffer16BitAccess != 0;
+        caps.Features.StorageBuffer8BitAccess = deviceR->EnabledFeatures.Vulkan12.storageBuffer8BitAccess != 0;
+        caps.Features.ShaderBufferInt64Atomics = deviceR->EnabledFeatures.Vulkan12.shaderBufferInt64Atomics != 0;
+        caps.Features.ShaderSharedInt64Atomics = deviceR->EnabledFeatures.Vulkan12.shaderSharedInt64Atomics != 0;
+        const VkSubgroupFeatureFlags subgroupOps =
+            (deviceR->ExtProperties.Vulkan11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                ? deviceR->ExtProperties.Vulkan11.subgroupSupportedOperations
+                : 0u;
+        caps.Features.SubgroupBasic = (subgroupOps & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+        caps.Features.SubgroupVote = (subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0;
+        caps.Features.SubgroupArithmetic = (subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+        caps.Features.SubgroupBallot = (subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+        caps.Features.SubgroupShuffle = (subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+        caps.Features.DescriptorIndexing =
+            deviceR->EnabledFeatures.Core.shaderSampledImageArrayDynamicIndexing != 0 &&
+            deviceR->EnabledFeatures.Core.shaderStorageBufferArrayDynamicIndexing != 0 &&
+            deviceR->EnabledFeatures.Vulkan12.shaderSampledImageArrayNonUniformIndexing != 0 &&
+            deviceR->EnabledFeatures.Vulkan12.shaderStorageBufferArrayNonUniformIndexing != 0;
         if (deviceR->EnabledFeatures.Core.fragmentStoresAndAtomics) {
             caps.Features.UavWriteStages |= gpu::ShaderStage::Pixel;
         }

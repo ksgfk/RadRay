@@ -47,6 +47,7 @@ struct DeviceFeaturesVulkan {
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
     VkBool32 RectangularLines{};
+    VkBool32 ShaderDemoteToHelperInvocation{};
 
     bool SupportsNarrowQuadrilateralLines(bool strictLines) const noexcept;
 };
@@ -74,13 +75,26 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan VertexPipelineStoresAndAtomics{};
     FeatureRequirementVulkan FragmentStoresAndAtomics{};
     FeatureRequirementVulkan ShaderStorageImageWriteWithoutFormat{};
+    FeatureRequirementVulkan ShaderInt16{};
+    FeatureRequirementVulkan ShaderInt64{};
+    FeatureRequirementVulkan ShaderSampledImageArrayDynamicIndexing{};
+    FeatureRequirementVulkan ShaderStorageBufferArrayDynamicIndexing{};
+    FeatureRequirementVulkan StorageBuffer16BitAccess{};
     FeatureRequirementVulkan TimelineSemaphore{};
     FeatureRequirementVulkan SamplerMirrorClampToEdge{};
     FeatureRequirementVulkan SamplerFilterMinmax{};
     FeatureRequirementVulkan Multiview{};
     FeatureRequirementVulkan ImagelessFramebuffer{};
     FeatureRequirementVulkan SeparateDepthStencilLayouts{};
+    FeatureRequirementVulkan ShaderFloat16{};
+    FeatureRequirementVulkan ShaderInt8{};
+    FeatureRequirementVulkan StorageBuffer8BitAccess{};
+    FeatureRequirementVulkan ShaderBufferInt64Atomics{};
+    FeatureRequirementVulkan ShaderSharedInt64Atomics{};
+    FeatureRequirementVulkan ShaderSampledImageArrayNonUniformIndexing{};
+    FeatureRequirementVulkan ShaderStorageBufferArrayNonUniformIndexing{};
     FeatureRequirementVulkan RectangularLines{};
+    FeatureRequirementVulkan ShaderDemoteToHelperInvocation{};
 };
 
 struct FeatureSelectionVulkan {
@@ -91,7 +105,8 @@ struct FeatureSelectionVulkan {
 
 class FeatureChainVulkan {
 public:
-    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}, bool queryLineRasterization = false) noexcept;
+    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}, bool queryLineRasterization = false,
+                                bool queryDemoteToHelperInvocation = false) noexcept;
     FeatureChainVulkan(const FeatureChainVulkan&) = delete;
     FeatureChainVulkan& operator=(const FeatureChainVulkan&) = delete;
 
@@ -103,6 +118,7 @@ public:
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
     VkPhysicalDeviceLineRasterizationFeaturesEXT LineRasterization{};
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT ShaderDemoteToHelperInvocation{};
 };
 
 FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept;

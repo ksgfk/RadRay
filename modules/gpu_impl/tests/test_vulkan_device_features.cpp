@@ -104,13 +104,19 @@ DeviceFeaturesVulkan SupportEverything() {
     core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = core.sampleRateShading = VK_TRUE;
     core.multiDrawIndirect = core.drawIndirectFirstInstance = core.samplerAnisotropy = VK_TRUE;
     core.vertexPipelineStoresAndAtomics = core.fragmentStoresAndAtomics = core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    core.shaderInt16 = core.shaderInt64 = VK_TRUE;
+    core.shaderSampledImageArrayDynamicIndexing = core.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
     core.robustBufferAccess = core.shaderStorageImageReadWithoutFormat = VK_TRUE;
-    features.Vulkan11.multiview = VK_TRUE;
+    features.Vulkan11.multiview = features.Vulkan11.storageBuffer16BitAccess = VK_TRUE;
     auto& v12 = features.Vulkan12;
     v12.timelineSemaphore = v12.samplerMirrorClampToEdge = v12.samplerFilterMinmax = VK_TRUE;
     v12.imagelessFramebuffer = v12.separateDepthStencilLayouts = VK_TRUE;
+    v12.shaderFloat16 = v12.shaderInt8 = v12.storageBuffer8BitAccess = VK_TRUE;
+    v12.shaderBufferInt64Atomics = v12.shaderSharedInt64Atomics = VK_TRUE;
+    v12.shaderSampledImageArrayNonUniformIndexing = v12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
     v12.shaderOutputLayer = v12.descriptorIndexing = v12.bufferDeviceAddress = VK_TRUE;
     features.RectangularLines = VK_TRUE;
+    features.ShaderDemoteToHelperInvocation = VK_TRUE;
     return features;
 }
 
@@ -154,6 +160,36 @@ TEST(VulkanDeviceFeaturePolicy, RectangularLinesOnlyEnableTheAdvertisedExtension
     EXPECT_FALSE(SelectDeviceFeaturesVulkan(SupportEverything(), requests).Enabled.RectangularLines);
 }
 
+TEST(VulkanDeviceFeaturePolicy, DemoteToHelperInvocationChainsAndRoundTripsThroughSnapshot) {
+    auto requests = GetRhiFeatureRequestsVulkan();
+    ASSERT_EQ(requests.ShaderDemoteToHelperInvocation, FeatureRequirementVulkan::Optional);
+    for (bool lineExt : {false, true}) {
+        for (bool demoteExt : {false, true}) {
+            FeatureChainVulkan query{{}, lineExt, demoteExt};
+            query.Vulkan12.timelineSemaphore = VK_TRUE;
+            if (lineExt) query.LineRasterization.rectangularLines = VK_TRUE;
+            if (demoteExt) query.ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation = VK_TRUE;
+            const auto snapshot = query.Snapshot();
+            EXPECT_EQ(snapshot.RectangularLines, lineExt);
+            EXPECT_EQ(snapshot.ShaderDemoteToHelperInvocation, demoteExt);
+            const auto selection = SelectDeviceFeaturesVulkan(snapshot, requests);
+            EXPECT_TRUE(selection.MissingRequired.empty());
+            EXPECT_EQ(selection.Enabled.RectangularLines, lineExt);
+            EXPECT_EQ(selection.Enabled.ShaderDemoteToHelperInvocation, demoteExt);
+            FeatureChainVulkan enable{selection.Enabled};
+            if (lineExt) {
+                EXPECT_EQ(enable.Vulkan12.pNext, &enable.LineRasterization);
+                EXPECT_EQ(enable.LineRasterization.pNext, demoteExt ? &enable.ShaderDemoteToHelperInvocation : nullptr);
+            } else {
+                EXPECT_EQ(enable.Vulkan12.pNext, demoteExt ? &enable.ShaderDemoteToHelperInvocation : nullptr);
+            }
+            EXPECT_EQ(enable.ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation, demoteExt);
+        }
+    }
+    requests.ShaderDemoteToHelperInvocation = FeatureRequirementVulkan::Disabled;
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(SupportEverything(), requests).Enabled.ShaderDemoteToHelperInvocation);
+}
+
 TEST(VulkanDeviceFeaturePolicy, NarrowLinesRequireCoreStrictLinesOrEnabledRectangularLines) {
     auto features = SupportEverything();
     GraphicsPipelineStateDescriptor desc{};
@@ -174,7 +210,20 @@ TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {
     EXPECT_TRUE(selection.MissingRequired.empty());
     EXPECT_TRUE(selection.Enabled.Vulkan12.timelineSemaphore);
     EXPECT_TRUE(selection.Enabled.Core.samplerAnisotropy);
+    EXPECT_TRUE(selection.Enabled.Core.shaderInt16);
+    EXPECT_TRUE(selection.Enabled.Core.shaderInt64);
+    EXPECT_TRUE(selection.Enabled.Core.shaderSampledImageArrayDynamicIndexing);
+    EXPECT_TRUE(selection.Enabled.Core.shaderStorageBufferArrayDynamicIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan11.storageBuffer16BitAccess);
     EXPECT_TRUE(selection.Enabled.Vulkan12.imagelessFramebuffer);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderFloat16);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderInt8);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.storageBuffer8BitAccess);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderBufferInt64Atomics);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSharedInt64Atomics);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSampledImageArrayNonUniformIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderStorageBufferArrayNonUniformIndexing);
+    EXPECT_TRUE(selection.Enabled.ShaderDemoteToHelperInvocation);
     EXPECT_FALSE(selection.Enabled.Core.robustBufferAccess);
     EXPECT_FALSE(selection.Enabled.Core.shaderStorageImageReadWithoutFormat);
     EXPECT_TRUE(selection.Enabled.Vulkan11.multiview);
