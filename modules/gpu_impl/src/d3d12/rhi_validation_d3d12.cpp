@@ -109,17 +109,19 @@ bool SupportsTexelBuffer(const DeviceD3D12& device, TextureFormat format, Bindin
 }
 
 bool CompatibleGroups(const BindingGroupLayoutD3D12& destination, const BindingGroupLayoutD3D12& source) noexcept {
-    if (destination.Tables.size() != source.Tables.size() || destination.Entries.size() != source.Entries.size()) return false;
+    if (destination.Tables.size() != source.Tables.size() || destination.Entries.size() != source.Entries.size() ||
+        destination.HasVariableCount != source.HasVariableCount || destination.VariableMaxCount != source.VariableMaxCount) return false;
     // A table can be rebound to a different register space. Its heap, packing and logical slot mapping must agree.
     for (size_t i = 0; i < destination.Tables.size(); ++i) {
         const auto& a = destination.Tables[i];
         const auto& b = source.Tables[i];
-        if (a.HeapType != b.HeapType || a.DescriptorCount != b.DescriptorCount || a.Visibility != b.Visibility) return false;
+        if (a.HeapType != b.HeapType || a.DescriptorCount != b.DescriptorCount || a.Visibility != b.Visibility ||
+            a.HasVariableCount != b.HasVariableCount || a.VariableMaxCount != b.VariableMaxCount) return false;
     }
     for (size_t i = 0; i < destination.Entries.size(); ++i) {
         const auto& a = destination.Entries[i];
         const auto& b = source.Entries[i];
-        if (a.Binding != b.Binding || a.LogicalKind != b.LogicalKind || a.Count != b.Count ||
+        if (a.Binding != b.Binding || a.LogicalKind != b.LogicalKind || a.Count != b.Count || a.Flags != b.Flags ||
             a.Placement != b.Placement || a.RootIndex != b.RootIndex || a.TableIndex != b.TableIndex || a.TableOffset != b.TableOffset ||
             destination.Bindings[i].ImmutableSampler != source.Bindings[i].ImmutableSampler) return false;
     }
@@ -135,9 +137,9 @@ bool ValidRootMappings(const PipelineLayoutDescriptor& layout) {
         D3D12_SHADER_VISIBILITY Visibility;
     };
     vector<Range> ranges;
-    const auto insert = [&](BindingRegisterClass type, uint32_t space, uint32_t start, uint32_t count, ShaderStages stages) {
+    const auto insert = [&](BindingRegisterClass type, uint32_t space, uint32_t start, uint32_t count, bool unbounded, ShaderStages stages) {
         const auto visibility = MapShaderStages(stages);
-        const auto end = uint64_t{start} + count;
+        const auto end = unbounded ? std::numeric_limits<uint64_t>::max() : uint64_t{start} + count;
         for (const auto& range : ranges) {
             if (range.Type == type && range.Space == space && start < range.End && range.Start < end &&
                 (range.Visibility == visibility || range.Visibility == D3D12_SHADER_VISIBILITY_ALL || visibility == D3D12_SHADER_VISIBILITY_ALL))
@@ -147,12 +149,12 @@ bool ValidRootMappings(const PipelineLayoutDescriptor& layout) {
         return true;
     };
     for (const auto& push : layout.PushConstants) {
-        if (!insert(BindingRegisterClass::CBV, push.D3D12->Space, push.D3D12->Register, 1, push.Stages)) return false;
+        if (!insert(BindingRegisterClass::CBV, push.D3D12->Space, push.D3D12->Register, 1, false, push.Stages)) return false;
     }
     for (const auto& group : layout.Groups) {
         for (const auto& binding : group.Layout->GetDesc().Bindings) {
             const auto& native = *binding.D3D12;
-            if (!insert(native.RegisterType, native.Space, native.Register, binding.Count, binding.Stages)) return false;
+            if (!insert(native.RegisterType, native.Space, native.Register, binding.Count, binding.Flags.HasFlag(BindingFlag::VariableCount), binding.Stages)) return false;
         }
     }
     return true;

@@ -64,9 +64,7 @@ protected:
     }
 
     unique_ptr<Buffer> CreateOutput() {
-        return GetDevice().CreateBuffer({.Size = OutputCount * sizeof(uint32_t), .Memory = MemoryType::DeviceLocal,
-                                         .Usage = BufferUse::UnorderedAccess | BufferUse::CopySource})
-            .Unwrap();
+        return GetDevice().CreateBuffer({.Size = OutputCount * sizeof(uint32_t), .Memory = MemoryType::DeviceLocal, .Usage = BufferUse::UnorderedAccess | BufferUse::CopySource}).Unwrap();
     }
 
     unique_ptr<Buffer> CreateInput(std::span<const uint32_t> values, BufferUses usage) {
@@ -244,9 +242,7 @@ TEST_P(ComputeBindingTest, PushConstantsAreVisible) {
     const BindingDescriptor binding = MakeBinding(OutputId, BindingKind::RWStructuredBuffer, OutputSlot);
     auto group = device.CreateBindingGroupLayout({std::span{&binding, 1}}).Unwrap();
     const PipelineLayoutGroupDescriptor groups[]{{0, group.get()}};
-    const PushConstantDescriptor push{.PushId = 5, .Size = 8, .Stages = ShaderStage::Compute,
-                                      .D3D12 = PushConstantDescriptor::D3D12Location{PushRegister, 0},
-                                      .Vulkan = PushConstantDescriptor::VulkanLocation{0}};
+    const PushConstantDescriptor push{.PushId = 5, .Size = 8, .Stages = ShaderStage::Compute, .D3D12 = PushConstantDescriptor::D3D12Location{PushRegister, 0}, .Vulkan = PushConstantDescriptor::VulkanLocation{0}};
     auto kernel = CreateKernel("ReadPushConstants", groups, std::span{&push, 1});
     auto output = CreateOutput();
     auto set = CreateSet(*group);
@@ -308,14 +304,12 @@ TEST_P(ComputeBindingTest, TextureIsSampledThroughSampler) {
     const PipelineLayoutGroupDescriptor groups[]{{0, group.get()}};
     auto kernel = CreateKernel("SampleImage", groups);
     auto output = CreateOutput();
-    auto texture = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 2, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1,
-                                         .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource | TextureUse::CopyDestination})
+    auto texture = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 2, .Height = 2, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource | TextureUse::CopyDestination})
                        .Unwrap();
     const uint32_t texels[]{0xff302010, 0xff605040, 0xff908070, 0xffc0b0a0};
     test::UploadTexture(device, *texture, TextureSyncState::Undefined(), std::as_bytes(std::span{texels}));
     auto view = device.CreateTextureView({texture.get(), TextureDimension::Dim2D, TextureFormat::RGBA8_UNORM, {0, 1, 0, 1}, TextureViewUsage::Resource}).Unwrap();
-    auto sampler = device.CreateSampler({.AddressS = AddressMode::ClampToEdge, .AddressT = AddressMode::ClampToEdge, .AddressR = AddressMode::ClampToEdge,
-                                         .MinFilter = FilterMode::Nearest, .MagFilter = FilterMode::Nearest, .MipmapFilter = FilterMode::Nearest})
+    auto sampler = device.CreateSampler({.AddressS = AddressMode::ClampToEdge, .AddressT = AddressMode::ClampToEdge, .AddressR = AddressMode::ClampToEdge, .MinFilter = FilterMode::Nearest, .MagFilter = FilterMode::Nearest, .MipmapFilter = FilterMode::Nearest})
                        .Unwrap();
     auto set = CreateSet(*group);
     ASSERT_TRUE(set->Set(OutputId, 0, OutputBinding(*output)));
@@ -474,8 +468,7 @@ TEST_P(ConcurrentQueueTest, IndependentWorkersCreateResourcesAndSubmitSharedPara
     auto layout = device.CreatePipelineLayout({groups}).Unwrap();
     auto cache = device.CreatePipelineCache().Unwrap();
     auto code = test::LoadShader(device, "compute", "ReadConstants", ShaderStage::Compute).Unwrap();
-    const SamplerDescriptor desc{.AddressS = AddressMode::ClampToEdge, .AddressT = AddressMode::ClampToEdge, .AddressR = AddressMode::ClampToEdge,
-                                 .MinFilter = FilterMode::Nearest, .MagFilter = FilterMode::Nearest, .MipmapFilter = FilterMode::Nearest, .AnisotropyClamp = 1};
+    const SamplerDescriptor desc{.AddressS = AddressMode::ClampToEdge, .AddressT = AddressMode::ClampToEdge, .AddressR = AddressMode::ClampToEdge, .MinFilter = FilterMode::Nearest, .MagFilter = FilterMode::Nearest, .MipmapFilter = FilterMode::Nearest, .AnisotropyClamp = 1};
     auto sampler = device.CreateSampler(desc).Unwrap();
     auto shared = device.CreateShaderParameterSet({sampling.get()}).Unwrap();
     ASSERT_TRUE(shared->Set(2, 0, sampler.get()));
@@ -492,8 +485,7 @@ TEST_P(ConcurrentQueueTest, IndependentWorkersCreateResourcesAndSubmitSharedPara
             auto command = device.CreateCommandBuffer(allocator.get()).Unwrap();
             for (int iteration = 0; iteration < 12; ++iteration) {
                 auto buffer = device.CreateBuffer({.Size = 256, .Memory = MemoryType::DeviceLocal, .Usage = BufferUse::UnorderedAccess}).Unwrap();
-                auto texture = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1,
-                    .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Memory = MemoryType::DeviceLocal, .Usage = TextureUse::Resource}).Unwrap();
+                auto texture = device.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Memory = MemoryType::DeviceLocal, .Usage = TextureUse::Resource}).Unwrap();
                 auto view = device.CreateTextureView({texture.get(), TextureDimension::Dim2D, TextureFormat::RGBA8_UNORM, {0, 1, 0, 1}, TextureViewUsage::Resource}).Unwrap();
                 auto localSampler = device.CreateSampler(desc).Unwrap();
                 cached[index] = device.GetOrCreateSampler(desc).Get();
@@ -569,7 +561,7 @@ TEST_P(ConcurrentQueueTest, DownstreamFenceProvesBothEarlierReadbackWritesComple
         test::Barrier(*recording->Commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
         recording->Commands->End();
     }
-    CommandBuffer* a[]{first.Commands.get()}, *b[]{second.Commands.get()};
+    CommandBuffer *a[]{first.Commands.get()}, *b[]{second.Commands.get()};
     ASSERT_TRUE(writer.Submit({.CmdBuffers = a, .SignalFences = firstWrite}));
     ASSERT_TRUE(writer.Submit({.CmdBuffers = b, .SignalFences = lastWrite}));
     ASSERT_TRUE(join.Submit({.WaitFences = ready, .SignalFences = done}));
@@ -600,7 +592,7 @@ TEST_P(ConcurrentQueueTest, InvalidatingFirstReadbackPreservesAGatedOverwrite) {
         test::Barrier(*recording->Commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
         recording->Commands->End();
     }
-    CommandBuffer* a[]{first.Commands.get()}, *b[]{second.Commands.get()};
+    CommandBuffer *a[]{first.Commands.get()}, *b[]{second.Commands.get()};
     ASSERT_TRUE(queue.Submit({.CmdBuffers = a, .SignalFences = firstDone}));
     ASSERT_EQ(done->WaitForStatus(1, 3'000'000'000), FenceStatus::Completed);
     // Instrumented drivers may block inside a native submit containing work.
@@ -616,6 +608,84 @@ TEST_P(ConcurrentQueueTest, InvalidatingFirstReadbackPreservesAGatedOverwrite) {
     writer.join();
     ASSERT_EQ(done->WaitForStatus(2, 3'000'000'000), FenceStatus::Completed);
     EXPECT_EQ(test::FromBytes<uint32_t>(test::MapAndRead(*readback)), (vector<uint32_t>{value}));
+}
+
+TEST_P(ComputeBindingTest, BindlessVariableCountAndPartiallyBoundValidation) {
+    auto& device = GetDevice();
+    if (!device.GetCapabilities().Features.DescriptorIndexing) {
+        GTEST_SKIP() << "device does not support DescriptorIndexing";
+    }
+    const BindingFlags bindlessFlags = BindingFlags{BindingFlag::PartiallyBound} | BindingFlag::VariableCount;
+
+    // Only SRV RawBuffer / StructuredBuffer / Texture accept bindless flags.
+    auto badCbuffer = MakeBinding(0, BindingKind::CBuffer, MaterialSlot);
+    badCbuffer.Flags = BindingFlag::PartiallyBound;
+    EXPECT_FALSE(device.CreateBindingGroupLayout({{&badCbuffer, 1}}));
+    auto badUav = MakeBinding(0, BindingKind::RWStructuredBuffer, MaterialSlot);
+    badUav.Flags = bindlessFlags;
+    EXPECT_FALSE(device.CreateBindingGroupLayout({{&badUav, 1}}));
+    auto badRoot = MakeBinding(0, BindingKind::RawBuffer, MaterialSlot, true);
+    badRoot.Flags = BindingFlag::PartiallyBound;
+    EXPECT_FALSE(device.CreateBindingGroupLayout({{&badRoot, 1}}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 3u);
+
+    // At most one variable-count binding per group; Vulkan requires it at the highest binding index.
+    BindingDescriptor heap{
+        .BindingId = 0,
+        .Kind = BindingKind::RawBuffer,
+        .Count = 64,
+        .Stages = ShaderStage::Compute,
+        .D3D12 = D3D12BindingDescriptor{BindingRegisterClass::SRV, 0, 1, D3D12BufferPlacement::Table},
+        .Vulkan = VulkanBindingDescriptor{1, 0, VulkanBufferDescriptorPlacement::Regular},
+        .Flags = bindlessFlags};
+    BindingDescriptor extra{
+        .BindingId = 1,
+        .Kind = BindingKind::RawBuffer,
+        .Count = 1,
+        .Stages = ShaderStage::Compute,
+        .D3D12 = D3D12BindingDescriptor{BindingRegisterClass::SRV, 0, 2, D3D12BufferPlacement::Table},
+        .Vulkan = VulkanBindingDescriptor{1, 1, VulkanBufferDescriptorPlacement::Regular},
+        .Flags = BindingFlag::None};
+    if (GetParam() == GpuBackend::Vulkan) {
+        const array wrongOrder{heap, extra};
+        EXPECT_FALSE(device.CreateBindingGroupLayout({wrongOrder}));
+        EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    }
+    extra.Flags = bindlessFlags;
+    const array twoVariable{heap, extra};
+    EXPECT_FALSE(device.CreateBindingGroupLayout({twoVariable}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+
+    // Valid unbounded/variable-count bindless buffer heap group + pipeline layout.
+    auto outputBinding = MakeBinding(OutputId, BindingKind::RWStructuredBuffer, OutputSlot);
+    auto group0 = device.CreateBindingGroupLayout({{&outputBinding, 1}}).Unwrap();
+    auto group1 = device.CreateBindingGroupLayout({{&heap, 1}}).Unwrap();
+    const PipelineLayoutGroupDescriptor groups[]{{0, group0.get()}, {1, group1.get()}};
+    auto pipelineLayout = device.CreatePipelineLayout({groups, {}}).Unwrap();
+    ASSERT_NE(pipelineLayout, nullptr);
+
+    // Variable descriptor count bounds check.
+    EXPECT_FALSE(device.CreateShaderParameterSet({group1.get(), 0}));
+    EXPECT_FALSE(device.CreateShaderParameterSet({group1.get(), 65}));
+    EXPECT_FALSE(device.CreateShaderParameterSet({group0.get(), 1}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 3u);
+
+    auto set = device.CreateShaderParameterSet({group1.get(), 8}).Unwrap();
+    const array<uint32_t, 4> payload{11, 22, 33, 44};
+    auto rawA = CreateInput(payload, BufferUse::Resource);
+    auto rawB = CreateInput(payload, BufferUse::Resource);
+    // Out-of-bounds against allocated variable count (8), not upper bound (64).
+    EXPECT_FALSE(set->Set(0, 8, ShaderBufferBinding{rawA.get(), BufferRange::AllRange(), 0}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+
+    // Sparse writes leaving most slots unset must flush cleanly on both D3D12 and Vulkan.
+    ASSERT_TRUE(set->Set(0, 1, ShaderBufferBinding{rawA.get(), BufferRange::AllRange(), 0}));
+    ASSERT_TRUE(set->Set(0, 5, ShaderBufferBinding{rawB.get(), BufferRange::AllRange(), 0}));
+    ASSERT_TRUE(set->FlushWrites());
+    set->ResetBindingsForReuse();
+    ASSERT_TRUE(set->Set(0, 3, ShaderBufferBinding{rawB.get(), BufferRange::AllRange(), 0}));
+    ASSERT_TRUE(set->FlushWrites());
+    EXPECT_EQ(TakeRhiValidationErrors(), 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, ConcurrentQueueTest, testing::ValuesIn(test::AllBackends), test::BackendParamName);

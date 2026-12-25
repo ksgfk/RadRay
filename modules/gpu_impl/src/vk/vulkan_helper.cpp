@@ -158,6 +158,9 @@ FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept {
         .ShaderSharedInt64Atomics = Requirement::Optional,
         .ShaderSampledImageArrayNonUniformIndexing = Requirement::Optional,
         .ShaderStorageBufferArrayNonUniformIndexing = Requirement::Optional,
+        .RuntimeDescriptorArray = Requirement::Optional,
+        .DescriptorBindingPartiallyBound = Requirement::Optional,
+        .DescriptorBindingVariableDescriptorCount = Requirement::Optional,
         .RectangularLines = Requirement::Optional,
         .ShaderDemoteToHelperInvocation = Requirement::Optional};
 }
@@ -210,6 +213,9 @@ FeatureSelectionVulkan SelectDeviceFeaturesVulkan(const DeviceFeaturesVulkan& su
     select("shaderSharedInt64Atomics", requested.ShaderSharedInt64Atomics, supported.Vulkan12.shaderSharedInt64Atomics, vulkan12.shaderSharedInt64Atomics);
     select("shaderSampledImageArrayNonUniformIndexing", requested.ShaderSampledImageArrayNonUniformIndexing, supported.Vulkan12.shaderSampledImageArrayNonUniformIndexing, vulkan12.shaderSampledImageArrayNonUniformIndexing);
     select("shaderStorageBufferArrayNonUniformIndexing", requested.ShaderStorageBufferArrayNonUniformIndexing, supported.Vulkan12.shaderStorageBufferArrayNonUniformIndexing, vulkan12.shaderStorageBufferArrayNonUniformIndexing);
+    select("runtimeDescriptorArray", requested.RuntimeDescriptorArray, supported.Vulkan12.runtimeDescriptorArray, vulkan12.runtimeDescriptorArray);
+    select("descriptorBindingPartiallyBound", requested.DescriptorBindingPartiallyBound, supported.Vulkan12.descriptorBindingPartiallyBound, vulkan12.descriptorBindingPartiallyBound);
+    select("descriptorBindingVariableDescriptorCount", requested.DescriptorBindingVariableDescriptorCount, supported.Vulkan12.descriptorBindingVariableDescriptorCount, vulkan12.descriptorBindingVariableDescriptorCount);
     select("rectangularLines", requested.RectangularLines, supported.RectangularLines, result.Enabled.RectangularLines);
     select("shaderDemoteToHelperInvocation", requested.ShaderDemoteToHelperInvocation, supported.ShaderDemoteToHelperInvocation, result.Enabled.ShaderDemoteToHelperInvocation);
     return result;
@@ -288,9 +294,9 @@ bool IsBufferImageTransferSupported(const TextureDescriptor& texture, const Text
     };
     const auto mip = image.MipLevel;
     return mip < 32 &&
-        fits(image.X, image.Width, std::max(1u, texture.Width >> mip), uint64_t{granularity.width} * block.BlockWidth) &&
-        fits(image.Y, image.Height, std::max(1u, texture.Height >> mip), uint64_t{granularity.height} * block.BlockHeight) &&
-        fits(image.Z, image.Depth, texture.Dim == TextureDimension::Dim3D ? std::max(1u, texture.DepthOrArraySize >> mip) : 1u, granularity.depth);
+           fits(image.X, image.Width, std::max(1u, texture.Width >> mip), uint64_t{granularity.width} * block.BlockWidth) &&
+           fits(image.Y, image.Height, std::max(1u, texture.Height >> mip), uint64_t{granularity.height} * block.BlockHeight) &&
+           fits(image.Z, image.Depth, texture.Dim == TextureDimension::Dim3D ? std::max(1u, texture.DepthOrArraySize >> mip) : 1u, granularity.depth);
 }
 
 TextureFormatBlockInfo GetTextureCopyBlockInfoVulkan(TextureFormat format, TextureAspects aspects) noexcept {
@@ -981,7 +987,6 @@ VkSamplerAddressMode MapType(AddressMode v) noexcept {
     }
     Unreachable();
 }
-
 
 }  // namespace radray::gpu::vulkan
 

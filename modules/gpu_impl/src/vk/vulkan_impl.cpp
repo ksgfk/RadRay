@@ -476,6 +476,15 @@ std::optional<DescriptorSetAllocatorVulkan::Allocation> DescriptorSetAllocatorVu
     allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocateInfo.descriptorSetCount = 1;
     allocateInfo.pSetLayouts = &request.Layout;
+    VkDescriptorSetVariableDescriptorCountAllocateInfo variableInfo{};
+    uint32_t variableCount = 0;
+    if (request.VariableDescriptorCount.has_value()) {
+        variableCount = *request.VariableDescriptorCount;
+        variableInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+        variableInfo.descriptorSetCount = 1;
+        variableInfo.pDescriptorCounts = &variableCount;
+        allocateInfo.pNext = &variableInfo;
+    }
 
     for (const unique_ptr<Page>& pagePtr : _pages) {
         Page& page = *pagePtr;
@@ -529,6 +538,12 @@ std::optional<DescriptorSetAllocatorVulkan::Allocation> DescriptorSetAllocatorVu
     }
 
     vector<VkDescriptorPoolSize> pagePoolSizes = normalizedCounts;
+    for (const VkDescriptorPoolSize& count : pagePoolSizes) {
+        if (count.descriptorCount > std::numeric_limits<uint32_t>::max() / pageCapacity) {
+            pageCapacity = 1;
+            break;
+        }
+    }
     for (VkDescriptorPoolSize& count : pagePoolSizes) {
         count.descriptorCount *= pageCapacity;
     }
@@ -1658,12 +1673,31 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceVulkan::CreateBindingGroupLayout(
     std::sort(result->Bindings.begin(), result->Bindings.end(), [](const auto& a, const auto& b) { return a.Vulkan->Binding < b.Vulkan->Binding; });
     if (!result->Bindings.empty()) result->Set = result->Bindings.front().Vulkan->Set;
     vector<VkDescriptorSetLayoutBinding> native;
+    vector<VkDescriptorBindingFlags> bindingFlags;
+    bindingFlags.reserve(result->Bindings.size());
+    bool hasBindingFlags = false;
     vector<VkSampler> samplers;
     samplers.reserve(result->Bindings.size());
-    for (const auto& binding : result->Bindings) {
+    for (size_t i = 0; i < result->Bindings.size(); ++i) {
+        const auto& binding = result->Bindings[i];
         const auto& location = *binding.Vulkan;
         const auto type = DescriptorType(binding);
-        ShaderParameterSetLayoutEntryVulkan entry{binding.BindingId, location.Binding, binding.Kind, location.Placement, binding.Count, type, result->TexelViewCount};
+        const bool partiallyBound = binding.Flags.HasFlag(BindingFlag::PartiallyBound);
+        const bool variableCount = binding.Flags.HasFlag(BindingFlag::VariableCount);
+        if (partiallyBound && !EnabledFeatures.Vulkan12.descriptorBindingPartiallyBound) return nullptr;
+        if (variableCount) {
+            if (!EnabledFeatures.Vulkan12.descriptorBindingVariableDescriptorCount ||
+                result->HasVariableCount || i + 1 != result->Bindings.size()) return nullptr;
+            result->HasVariableCount = true;
+            result->VariableMaxCount = binding.Count;
+            result->VariableDescriptorType = type;
+        }
+        VkDescriptorBindingFlags vkFlags = 0;
+        if (partiallyBound) vkFlags |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        if (variableCount) vkFlags |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        hasBindingFlags |= vkFlags != 0;
+        bindingFlags.push_back(vkFlags);
+        ShaderParameterSetLayoutEntryVulkan entry{binding.BindingId, location.Binding, binding.Kind, location.Placement, binding.Count, binding.Flags, type, result->TexelViewCount};
         if (binding.Kind == BindingKind::TypedBuffer || binding.Kind == BindingKind::RWTypedBuffer) {
             if (binding.Count > std::numeric_limits<size_t>::max() - result->TexelViewCount) return nullptr;
             result->TexelViewCount += binding.Count;
@@ -1680,22 +1714,36 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceVulkan::CreateBindingGroupLayout(
             item.pImmutableSamplers = &samplers.back();
         }
         native.push_back(item);
-        auto pool = std::find_if(result->PoolSizes.begin(), result->PoolSizes.end(), [&](const auto& p) { return p.type == type; });
-        if (pool == result->PoolSizes.end())
-            result->PoolSizes.push_back({type, binding.Count});
-        else {
-            if (binding.Count > std::numeric_limits<uint32_t>::max() - pool->descriptorCount) return nullptr;
-            pool->descriptorCount += binding.Count;
+        if (!variableCount) {
+            auto pool = std::find_if(result->PoolSizes.begin(), result->PoolSizes.end(), [&](const auto& p) { return p.type == type; });
+            if (pool == result->PoolSizes.end())
+                result->PoolSizes.push_back({type, binding.Count});
+            else {
+                if (binding.Count > std::numeric_limits<uint32_t>::max() - pool->descriptorCount) return nullptr;
+                pool->descriptorCount += binding.Count;
+            }
         }
     }
     VkDescriptorSetLayoutCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     info.bindingCount = static_cast<uint32_t>(native.size());
     info.pBindings = native.data();
+    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{};
+    if (hasBindingFlags) {
+        flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        flagsInfo.bindingCount = static_cast<uint32_t>(bindingFlags.size());
+        flagsInfo.pBindingFlags = bindingFlags.data();
+        info.pNext = &flagsInfo;
+    }
     VkDescriptorSetLayoutSupport support{};
     support.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+    VkDescriptorSetVariableDescriptorCountLayoutSupport variableSupport{};
+    if (result->HasVariableCount) {
+        variableSupport.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT;
+        support.pNext = &variableSupport;
+    }
     Ftb.vkGetDescriptorSetLayoutSupport(Device, &info, &support);
-    if (!support.supported) {
+    if (!support.supported || (result->HasVariableCount && variableSupport.maxVariableDescriptorCount < result->VariableMaxCount)) {
         RADRAY_ERR_LOG("Vulkan descriptor set layout is unsupported");
         return nullptr;
     }
@@ -1758,15 +1806,29 @@ Nullable<unique_ptr<ShaderParameterSet>> DeviceVulkan::CreateShaderParameterSet(
     const ShaderParameterSetDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     auto* layout = CastVkObject(desc.Layout);
+    if (layout->HasVariableCount) {
+        if (desc.VariableDescriptorCount == 0 || desc.VariableDescriptorCount > layout->VariableMaxCount) return nullptr;
+    } else if (desc.VariableDescriptorCount != 0) {
+        return nullptr;
+    }
 
     auto result = make_unique<ShaderParameterSetVulkan>();
     result->Device = this;
     result->Layout = layout;
+    result->VariableDescriptorCount = desc.VariableDescriptorCount;
     result->TexelBufferViews.resize(layout->TexelViewCount);
 
     const VkDescriptorSetLayout setLayout = layout->Layout;
+    InlineVector<VkDescriptorPoolSize, 8> poolSizes;
+    poolSizes.reserve(layout->PoolSizes.size() + (layout->HasVariableCount ? 1u : 0u));
+    for (const auto& size : layout->PoolSizes) poolSizes.push_back(size);
+    std::optional<uint32_t> variableCount;
+    if (layout->HasVariableCount) {
+        poolSizes.push_back({layout->VariableDescriptorType, desc.VariableDescriptorCount});
+        variableCount = desc.VariableDescriptorCount;
+    }
     const auto allocation = DescriptorSetAllocator.Allocate(
-        DescriptorSetAllocatorVulkan::Request{setLayout, layout->PoolSizes});
+        DescriptorSetAllocatorVulkan::Request{setLayout, poolSizes, variableCount});
     if (!allocation.has_value()) {
         return nullptr;
     }
@@ -1811,7 +1873,10 @@ bool ShaderParameterSetVulkan::Set(
     ShaderParameterValue value) noexcept {
     const auto& entries = Layout->Entries;
     const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.BindingId == bindingId; });
-    if (entry == entries.end() || arrayElement >= entry->Count) return false;
+    const uint32_t limit = entry == entries.end()
+                               ? 0u
+                               : (entry->Flags.HasFlag(BindingFlag::VariableCount) ? VariableDescriptorCount : entry->Count);
+    if (entry == entries.end() || arrayElement >= limit) return false;
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = Allocation.Set;
@@ -3001,7 +3066,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     deviceR->SupportedFeatures = supportedFeatures;
     deviceR->EnabledFeatures = enabledChain.Snapshot();
     deviceR->RenderPassCache = make_unique<VulkanRenderPassCache>(deviceR.get(),
-                                                                   deviceR->EnabledFeatures.Vulkan12.imagelessFramebuffer ? FramebufferModeVulkan::Imageless : FramebufferModeVulkan::Traditional);
+                                                                  deviceR->EnabledFeatures.Vulkan12.imagelessFramebuffer ? FramebufferModeVulkan::Imageless : FramebufferModeVulkan::Traditional);
     deviceR->Properties = deviceProperties2.properties;
     deviceR->ExtProperties = *extProperties;
     {
@@ -3078,7 +3143,10 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
             deviceR->EnabledFeatures.Core.shaderSampledImageArrayDynamicIndexing != 0 &&
             deviceR->EnabledFeatures.Core.shaderStorageBufferArrayDynamicIndexing != 0 &&
             deviceR->EnabledFeatures.Vulkan12.shaderSampledImageArrayNonUniformIndexing != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.shaderStorageBufferArrayNonUniformIndexing != 0;
+            deviceR->EnabledFeatures.Vulkan12.shaderStorageBufferArrayNonUniformIndexing != 0 &&
+            deviceR->EnabledFeatures.Vulkan12.runtimeDescriptorArray != 0 &&
+            deviceR->EnabledFeatures.Vulkan12.descriptorBindingPartiallyBound != 0 &&
+            deviceR->EnabledFeatures.Vulkan12.descriptorBindingVariableDescriptorCount != 0;
         if (deviceR->EnabledFeatures.Core.fragmentStoresAndAtomics) {
             caps.Features.UavWriteStages |= gpu::ShaderStage::Pixel;
         }
@@ -3188,7 +3256,7 @@ QueueVulkan::QueueVulkan(
     const auto bufferResult = Device->Ftb.vkAllocateCommandBuffers(Device->Device, &bufferInfo, &cmdBuf);
     if (bufferResult == VK_SUCCESS) {
         ProfilerContext = TracyVkContext(Device->Instance->Instance, Device->PhysicalDevice, Device->Device, Queue, cmdBuf,
-                                          vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+                                         vkGetInstanceProcAddr, vkGetDeviceProcAddr);
         const auto name = radray::format("Vulkan {}", Type);
         TracyVkContextName(static_cast<TracyVkCtx>(ProfilerContext), name.c_str(), static_cast<uint16_t>(name.size()));
     } else {
@@ -4211,7 +4279,7 @@ static bool SetPushConstantsVulkan(DeviceVulkan* device, CommandBufferVulkan* co
     const auto push = std::find_if(boundLayout->Pushes.begin(), boundLayout->Pushes.end(), [&](const auto& p) { return p.PushId == pushId; });
     if (push == boundLayout->Pushes.end()) return false;
     device->Ftb.vkCmdPushConstants(commandBuffer->CmdBuffer, boundLayout->GetNative(), MapType(push->Stages),
-                                    push->Vulkan->Offset + byteOffset, static_cast<uint32_t>(data.size()), data.data());
+                                   push->Vulkan->Offset + byteOffset, static_cast<uint32_t>(data.size()), data.data());
     return true;
 }
 
@@ -4518,7 +4586,8 @@ uint64_t TimelineSemaphoreVulkan::GetCompletedValue() const noexcept {
         if (Device->MarkDeviceLost(vr, "vkGetSemaphoreCounterValue")) return LastCompletedValue.load();
         RADRAY_ABORT("vkGetSemaphoreCounterValue failed: {}", vr);
     }
-    while (previous < result && !LastCompletedValue.compare_exchange_weak(previous, result)) {}
+    while (previous < result && !LastCompletedValue.compare_exchange_weak(previous, result)) {
+    }
     return std::max(previous, result);
 }
 
@@ -4606,7 +4675,7 @@ BufferVulkan::BufferVulkan(
     VkMemoryPropertyFlags flags{};
     vmaGetMemoryTypeProperties(device->Vma->Vma, allocInfo.memoryType, &flags);
     Properties = {bool(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), bool(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
-                   bool(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), bool(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
+                  bool(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), bool(flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)};
 }
 
 BufferVulkan::~BufferVulkan() noexcept {
@@ -4975,14 +5044,18 @@ VkResult DeviceVulkan::WaitDeviceIdleSerialized() noexcept {
 
 void DeviceVulkan::DestroyBuffer(VkBuffer buffer, VmaAllocation allocation) noexcept {
     EnsureLostDeviceDrained();
-    if (allocation) vmaDestroyBuffer(Vma->Vma, buffer, allocation);
-    else Ftb.vkDestroyBuffer(Device, buffer, GetAllocationCallbacks());
+    if (allocation)
+        vmaDestroyBuffer(Vma->Vma, buffer, allocation);
+    else
+        Ftb.vkDestroyBuffer(Device, buffer, GetAllocationCallbacks());
 }
 
 void DeviceVulkan::DestroyImage(VkImage image, VmaAllocation allocation) noexcept {
     EnsureLostDeviceDrained();
-    if (allocation) vmaDestroyImage(Vma->Vma, image, allocation);
-    else Ftb.vkDestroyImage(Device, image, GetAllocationCallbacks());
+    if (allocation)
+        vmaDestroyImage(Vma->Vma, image, allocation);
+    else
+        Ftb.vkDestroyImage(Device, image, GetAllocationCallbacks());
 }
 
 void DeviceVulkan::ResetCommandPool(VkCommandPool pool, bool used) noexcept {

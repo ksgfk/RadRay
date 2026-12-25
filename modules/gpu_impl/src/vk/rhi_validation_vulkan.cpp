@@ -117,7 +117,7 @@ bool CompatibleGroups(const BindingGroupLayoutVulkan& destination, const Binding
         const auto& lhs = destination.Bindings[i];
         const auto& rhs = source.Bindings[i];
         if (a.Binding != b.Binding || a.BindingId != b.BindingId || a.LogicalKind != b.LogicalKind ||
-            a.DescriptorType != b.DescriptorType || a.Count != b.Count || a.Placement != b.Placement ||
+            a.DescriptorType != b.DescriptorType || a.Count != b.Count || a.Flags != b.Flags || a.Placement != b.Placement ||
             lhs.Stages != rhs.Stages || lhs.ImmutableSampler != rhs.ImmutableSampler ||
             lhs.Vulkan->InputAttachmentIndex != rhs.Vulkan->InputAttachmentIndex ||
             (lhs.Vulkan->InputAttachmentIndex && (lhs.Vulkan->InputType != rhs.Vulkan->InputType ||

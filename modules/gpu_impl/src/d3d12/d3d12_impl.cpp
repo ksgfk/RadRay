@@ -531,7 +531,8 @@ GpuDescriptorAllocator::GpuDescriptorAllocator(
     : _device(device),
       _allocator(size)
 #ifdef RADRAY_ENABLE_PROFILER
-      , _capacity(size)
+      ,
+      _capacity(size)
 #endif
 {
     _heap = make_unique<DescriptorHeap>(
@@ -1053,7 +1054,7 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     }
     if (!result->CreateQueues(desc.QueueCounts)) return nullptr;
     if (result->Diagnostics && (!detail::FlushDiagnostics(result->Diagnostics) || !detail::IsDiagnosticHealthy(result->Diagnostics) ||
-                                 !detail::IsDiagnosticHealthy(result->DiagnosticChannel))) return nullptr;
+                                !detail::IsDiagnosticHealthy(result->DiagnosticChannel))) return nullptr;
     RADRAY_INFO_LOG("=============================");
     return result;
 }
@@ -1776,20 +1777,12 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(c
     result->Device = this;
     result->Bindings.assign(desc.Bindings.begin(), desc.Bindings.end());
     std::sort(result->Bindings.begin(), result->Bindings.end(), [](const auto& a, const auto& b) { return a.BindingId < b.BindingId; });
-    for (const auto& binding : result->Bindings) {
+    result->Entries.resize(result->Bindings.size());
+    std::optional<size_t> variableBindingIndex;
+    const auto attachTableEntry = [&](size_t index, bool variable) -> bool {
+        const auto& binding = result->Bindings[index];
         const auto& native = *binding.D3D12;
-        auto& entry = result->Entries.emplace_back();
-        entry.Binding = binding.BindingId;
-        entry.LogicalKind = binding.Kind;
-        entry.Count = binding.Count;
-        entry.Placement = native.Placement;
-        entry.Immutable = binding.ImmutableSampler.has_value();
-        if (entry.Immutable) continue;
-        if (entry.IsRootDescriptor()) {
-            entry.RootIndex = static_cast<uint32_t>(result->RootOrder.size());
-            result->RootOrder.push_back(static_cast<uint32_t>(result->Entries.size() - 1));
-            continue;
-        }
+        auto& entry = result->Entries[index];
         const auto heap = binding.Kind == BindingKind::Sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         const auto visibility = MapShaderStages(binding.Stages);
         auto table = std::find_if(result->Tables.begin(), result->Tables.end(), [&](const auto& t) { return t.HeapType == heap && t.Visibility == visibility; });
@@ -1799,12 +1792,53 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(c
             table->HeapType = heap;
             table->Visibility = visibility;
         }
-        if (binding.Count > std::numeric_limits<uint32_t>::max() - table->DescriptorCount) return nullptr;
         entry.TableIndex = static_cast<uint32_t>(table - result->Tables.begin());
         entry.TableOffset = table->DescriptorCount;
-        table->Ranges.push_back({MapBindingRange(native.RegisterType), binding.Count, native.Register, native.Space, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, entry.TableOffset});
+        const bool volatileDescriptors = variable || binding.Flags.HasFlag(BindingFlag::PartiallyBound);
+        const D3D12_DESCRIPTOR_RANGE_FLAGS rangeFlags = volatileDescriptors
+                                                            ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                                            : D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+        if (variable) {
+            if (table->HasVariableCount || binding.Count > std::numeric_limits<uint32_t>::max() - table->DescriptorCount) return false;
+            table->Ranges.push_back({MapBindingRange(native.RegisterType), std::numeric_limits<UINT>::max(), native.Register, native.Space, rangeFlags, entry.TableOffset});
+            table->HasVariableCount = true;
+            table->VariableMaxCount = binding.Count;
+            result->HasVariableCount = true;
+            result->VariableMaxCount = binding.Count;
+            return true;
+        }
+        if (binding.Count > std::numeric_limits<uint32_t>::max() - table->DescriptorCount) return false;
+        table->Ranges.push_back({MapBindingRange(native.RegisterType), binding.Count, native.Register, native.Space, rangeFlags, entry.TableOffset});
         table->DescriptorCount += binding.Count;
+        return true;
+    };
+    for (size_t i = 0; i < result->Bindings.size(); ++i) {
+        const auto& binding = result->Bindings[i];
+        const auto& native = *binding.D3D12;
+        const bool variable = binding.Flags.HasFlag(BindingFlag::VariableCount);
+        const bool partiallyBound = binding.Flags.HasFlag(BindingFlag::PartiallyBound);
+        if ((variable || partiallyBound) && !Capabilities.Features.DescriptorIndexing) return nullptr;
+        auto& entry = result->Entries[i];
+        entry.Binding = binding.BindingId;
+        entry.LogicalKind = binding.Kind;
+        entry.Count = binding.Count;
+        entry.Flags = binding.Flags;
+        entry.Placement = native.Placement;
+        entry.Immutable = binding.ImmutableSampler.has_value();
+        if (entry.Immutable) continue;
+        if (entry.IsRootDescriptor()) {
+            entry.RootIndex = static_cast<uint32_t>(result->RootOrder.size());
+            result->RootOrder.push_back(static_cast<uint32_t>(i));
+            continue;
+        }
+        if (variable) {
+            if (variableBindingIndex.has_value()) return nullptr;
+            variableBindingIndex = i;
+            continue;
+        }
+        if (!attachTableEntry(i, false)) return nullptr;
     }
+    if (variableBindingIndex.has_value() && !attachTableEntry(*variableBindingIndex, true)) return nullptr;
     return result;
 }
 
@@ -1903,25 +1937,32 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
 Nullable<unique_ptr<ShaderParameterSet>> DeviceD3D12::CreateShaderParameterSet(const ShaderParameterSetDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     auto* layout = CastD3D12Object(desc.Layout);
+    if (layout->HasVariableCount) {
+        if (desc.VariableDescriptorCount == 0 || desc.VariableDescriptorCount > layout->VariableMaxCount) return nullptr;
+    } else if (desc.VariableDescriptorCount != 0) {
+        return nullptr;
+    }
     auto result = make_unique<ShaderParameterSetD3D12>();
     result->Device = this;
     result->Layout = layout;
+    result->VariableDescriptorCount = desc.VariableDescriptorCount;
     result->RootBindings.resize(layout->RootOrder.size());
     result->Tables.reserve(layout->Tables.size());
     for (const auto& table : layout->Tables) {
+        const uint32_t descriptorCount = table.DescriptorCount + (table.HasVariableCount ? desc.VariableDescriptorCount : 0u);
         auto& storage = result->Tables.emplace_back();
         auto* cpuAllocator = table.HeapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? CpuSamplerAlloc.get() : CpuResAlloc.get();
-        const auto cpu = cpuAllocator->Allocate(table.DescriptorCount);
+        const auto cpu = cpuAllocator->Allocate(descriptorCount);
         if (!cpu) return nullptr;
         storage.Mirror = CpuDescriptorHeapViewRAII{cpuAllocator, *cpu};
         if (table.HeapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            storage.SamplerIds.resize(table.DescriptorCount, 0);
+            storage.SamplerIds.resize(descriptorCount, 0);
         } else {
-            const auto gpu = GpuResHeap->Allocate(table.DescriptorCount);
+            const auto gpu = GpuResHeap->Allocate(descriptorCount);
             if (!gpu) return nullptr;
             storage.Descriptors = GpuDescriptorHeapViewRAII{GpuResHeap.get(), *gpu};
         }
-        storage.InitializedSlots.resize(table.DescriptorCount, 0);
+        storage.InitializedSlots.resize(descriptorCount, 0);
     }
     return result;
 }
@@ -2139,7 +2180,10 @@ void ShaderParameterSetD3D12::ResetBindingsForReuse() noexcept {
 bool ShaderParameterSetD3D12::Set(uint32_t bindingId, uint32_t arrayElement, ShaderParameterValue value) noexcept {
     if (const auto* texel = std::get_if<ShaderTexelBufferBinding>(&value); texel && !GetTextureFormatBytesPerPixel(texel->Format)) return false;
     const auto entry = std::find_if(Layout->Entries.begin(), Layout->Entries.end(), [&](const auto& e) { return e.Binding == bindingId; });
-    if (entry == Layout->Entries.end() || entry->Immutable || arrayElement >= entry->Count) return false;
+    const uint32_t limit = entry == Layout->Entries.end()
+                               ? 0u
+                               : (entry->Flags.HasFlag(BindingFlag::VariableCount) ? VariableDescriptorCount : entry->Count);
+    if (entry == Layout->Entries.end() || entry->Immutable || arrayElement >= limit) return false;
     if (entry->IsRootDescriptor()) {
         const auto& buffer = std::get<ShaderBufferBinding>(value);
         RootBindings[entry->RootIndex] = CastD3D12Object(buffer.Target)->GpuAddr + buffer.Range.Offset;
@@ -2177,7 +2221,7 @@ bool ShaderParameterSetD3D12::FlushWrites() noexcept {
                 CopyCounts.push_back(range.Count);
             }
             Device->Device->CopyDescriptors(static_cast<UINT>(CopyCounts.size()), CopyDestinations.data(), CopyCounts.data(),
-                                              static_cast<UINT>(CopyCounts.size()), CopySources.data(), CopyCounts.data(), storage.Mirror.GetHeap()->GetHeapType());
+                                            static_cast<UINT>(CopyCounts.size()), CopySources.data(), CopyCounts.data(), storage.Mirror.GetHeap()->GetHeapType());
         }
         storage.Dirty.Ranges.clear();
     }
@@ -2746,9 +2790,12 @@ FenceStatus FenceD3D12::WaitWithEvents(
         // A timed-out registration stays in the kernel until its fence value completes.
         if (canRegister && event.ArmedValue <= completed) {
             const HRESULT hr = registerEvent(Fence.Get(), value, event.Handle.Get());
-            if (SUCCEEDED(hr)) event.ArmedValue = value;
-            else if (hr == E_OUTOFMEMORY) canRegister = false;
-            else if (!_CheckD3D12Result(Device, hr, "SetEventOnCompletion")) return FenceStatus::DeviceLost;
+            if (SUCCEEDED(hr))
+                event.ArmedValue = value;
+            else if (hr == E_OUTOFMEMORY)
+                canRegister = false;
+            else if (!_CheckD3D12Result(Device, hr, "SetEventOnCompletion"))
+                return FenceStatus::DeviceLost;
         }
         const auto elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
         if (elapsed >= timeoutNs) return FenceStatus::Timeout;
@@ -2782,7 +2829,8 @@ uint64_t FenceD3D12::GetCompletedValue() const noexcept {
         Device->MarkDeviceLost(DXGI_ERROR_DEVICE_REMOVED, "ID3D12Fence::GetCompletedValue");
         return LastCompletedValue.load();
     }
-    while (previous < value && !LastCompletedValue.compare_exchange_weak(previous, value)) {}
+    while (previous < value && !LastCompletedValue.compare_exchange_weak(previous, value)) {
+    }
     return std::max(previous, value);
 }
 
@@ -3145,7 +3193,7 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CmdListD3D12::BeginRenderPass(const
     if (area) {
         for (const auto& clear : rectClears) CmdList->ClearRenderTargetView(clear.cpuDescriptor, clear.BeginningAccess.Clear.ClearValue.Color, 1, &*area);
         if (depthClearFlags) CmdList->ClearDepthStencilView(depth->cpuDescriptor, depthClearFlags,
-                                                             depthClear.DepthStencil.Depth, depthClear.DepthStencil.Stencil, 1, &*area);
+                                                            depthClear.DepthStencil.Depth, depthClear.DepthStencil.Stencil, 1, &*area);
     }
 #ifdef RADRAY_ENABLE_PROFILER
     PushDebugGroup(desc.Name.empty() ? "Raster pass" : desc.Name);
@@ -3363,9 +3411,9 @@ void CmdListD3D12::CopyTextureToTexture(const TextureCopyDescriptor& desc) noexc
     const uint32_t srcArraySize = is3D ? 1u : src->RawDesc.DepthOrArraySize;
     const uint32_t dstArraySize = is3D ? 1u : dst->RawDesc.DepthOrArraySize;
     const bool fullSource = !desc.SourceX && !desc.SourceY && !desc.SourceZ &&
-        desc.Width == std::max(uint64_t{1}, src->RawDesc.Width >> desc.SourceMipLevel) &&
-        desc.Height == std::max(1u, src->RawDesc.Height >> desc.SourceMipLevel) &&
-        desc.Depth == (is3D ? std::max(1u, uint32_t{src->RawDesc.DepthOrArraySize} >> desc.SourceMipLevel) : 1u);
+                            desc.Width == std::max(uint64_t{1}, src->RawDesc.Width >> desc.SourceMipLevel) &&
+                            desc.Height == std::max(1u, src->RawDesc.Height >> desc.SourceMipLevel) &&
+                            desc.Depth == (is3D ? std::max(1u, uint32_t{src->RawDesc.DepthOrArraySize} >> desc.SourceMipLevel) : 1u);
 
     D3D12_BOX sourceBox{
         desc.SourceX,

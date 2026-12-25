@@ -93,6 +93,9 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan ShaderSharedInt64Atomics{};
     FeatureRequirementVulkan ShaderSampledImageArrayNonUniformIndexing{};
     FeatureRequirementVulkan ShaderStorageBufferArrayNonUniformIndexing{};
+    FeatureRequirementVulkan RuntimeDescriptorArray{};
+    FeatureRequirementVulkan DescriptorBindingPartiallyBound{};
+    FeatureRequirementVulkan DescriptorBindingVariableDescriptorCount{};
     FeatureRequirementVulkan RectangularLines{};
     FeatureRequirementVulkan ShaderDemoteToHelperInvocation{};
 };

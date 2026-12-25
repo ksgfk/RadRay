@@ -850,6 +850,7 @@ struct ShaderParameterSetLayoutEntryD3D12 {
     BindingKind LogicalKind{BindingKind::CBuffer};
     D3D12BufferPlacement Placement{D3D12BufferPlacement::Table};
     uint32_t Count{0};
+    BindingFlags Flags{BindingFlag::None};
     bool Immutable{false};
     uint32_t TableIndex{0};
     uint32_t TableOffset{0};
@@ -860,6 +861,8 @@ struct DescriptorTableBindingD3D12 {
     D3D12_DESCRIPTOR_HEAP_TYPE HeapType{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV};
     D3D12_SHADER_VISIBILITY Visibility{D3D12_SHADER_VISIBILITY_ALL};
     uint32_t DescriptorCount{0};
+    bool HasVariableCount{false};
+    uint32_t VariableMaxCount{0};
     vector<D3D12_DESCRIPTOR_RANGE1> Ranges;
 };
 class BindingGroupLayoutD3D12 final : public BindingGroupLayout {
@@ -874,6 +877,8 @@ public:
     vector<ShaderParameterSetLayoutEntryD3D12> Entries;
     vector<DescriptorTableBindingD3D12> Tables;
     vector<uint32_t> RootOrder;
+    bool HasVariableCount{false};
+    uint32_t VariableMaxCount{0};
 };
 struct ShaderParameterGroupLayoutD3D12 {
     uint32_t GroupSlot{0};
@@ -950,6 +955,7 @@ private:
 public:
     DeviceD3D12* Device{nullptr};
     BindingGroupLayoutD3D12* Layout{nullptr};
+    uint32_t VariableDescriptorCount{0};
     // root descriptor 的 GPU 地址，与所属组的 _rootOrder 一一对应：
     // 第 i 项对应 _entries[_rootOrder[i]]，不是原生 root parameter 下标。
     // Set 写入 buffer GPU 地址 + BufferRange.Offset；Bind 时再加本次 dynamic offset。

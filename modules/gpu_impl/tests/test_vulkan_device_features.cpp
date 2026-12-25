@@ -114,6 +114,7 @@ DeviceFeaturesVulkan SupportEverything() {
     v12.shaderFloat16 = v12.shaderInt8 = v12.storageBuffer8BitAccess = VK_TRUE;
     v12.shaderBufferInt64Atomics = v12.shaderSharedInt64Atomics = VK_TRUE;
     v12.shaderSampledImageArrayNonUniformIndexing = v12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    v12.runtimeDescriptorArray = v12.descriptorBindingPartiallyBound = v12.descriptorBindingVariableDescriptorCount = VK_TRUE;
     v12.shaderOutputLayer = v12.descriptorIndexing = v12.bufferDeviceAddress = VK_TRUE;
     features.RectangularLines = VK_TRUE;
     features.ShaderDemoteToHelperInvocation = VK_TRUE;
@@ -223,6 +224,9 @@ TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {
     EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSharedInt64Atomics);
     EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSampledImageArrayNonUniformIndexing);
     EXPECT_TRUE(selection.Enabled.Vulkan12.shaderStorageBufferArrayNonUniformIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.runtimeDescriptorArray);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.descriptorBindingPartiallyBound);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.descriptorBindingVariableDescriptorCount);
     EXPECT_TRUE(selection.Enabled.ShaderDemoteToHelperInvocation);
     EXPECT_FALSE(selection.Enabled.Core.robustBufferAccess);
     EXPECT_FALSE(selection.Enabled.Core.shaderStorageImageReadWithoutFormat);

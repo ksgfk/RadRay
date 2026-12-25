@@ -141,9 +141,15 @@ bool IsValidSamplerDescriptor(const SamplerDescriptor& s) noexcept {
 }
 
 bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexcept {
+    constexpr BindingFlags allowedFlags = BindingFlags{BindingFlag::PartiallyBound} | BindingFlag::VariableCount;
+    if ((b.Flags.value() & ~allowedFlags.value()) != 0) return false;
+    const bool bindless = b.Flags.HasFlag(BindingFlag::PartiallyBound) || b.Flags.HasFlag(BindingFlag::VariableCount);
     if (!EnumContains(b.Kind) || !b.Count || !IsValidShaderStages(b.Stages) ||
         (b.ImmutableSampler && (b.Kind != BindingKind::Sampler || b.Count != 1))) return false;
-    const bool singleRootBuffer = b.Count == 1 && CanBeRootDescriptor(b.Kind);
+    if (bindless && b.Kind != BindingKind::RawBuffer && b.Kind != BindingKind::StructuredBuffer && b.Kind != BindingKind::Texture) {
+        return false;
+    }
+    const bool singleRootBuffer = b.Count == 1 && !bindless && CanBeRootDescriptor(b.Kind);
     if (backend == GpuBackend::D3D12 && b.D3D12) {
         const auto& d = *b.D3D12;
         return d.RegisterType == GetBindingRegisterClass(b.Kind) && EnumContains(d.Placement) &&
@@ -152,7 +158,7 @@ bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexc
     }
     if (backend == GpuBackend::Vulkan && b.Vulkan) {
         const auto& v = *b.Vulkan;
-        return (!v.InputAttachmentIndex || (b.Kind == BindingKind::Texture && b.Count == 1 && b.Stages == ShaderStage::Pixel && EnumContains(v.InputType))) &&
+        return (!v.InputAttachmentIndex || (!bindless && b.Kind == BindingKind::Texture && b.Count == 1 && b.Stages == ShaderStage::Pixel && EnumContains(v.InputType))) &&
                EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
                (v.Placement != VulkanBufferDescriptorPlacement::Dynamic || singleRootBuffer);
     }
@@ -160,10 +166,16 @@ bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexc
 }
 
 bool BindingMappingsOverlap(const BindingDescriptor& a, const BindingDescriptor& b, GpuBackend backend) noexcept {
-    if (backend == GpuBackend::D3D12 && a.D3D12 && b.D3D12)
+    if (backend == GpuBackend::D3D12 && a.D3D12 && b.D3D12) {
+        const uint64_t aEnd = a.Flags.HasFlag(BindingFlag::VariableCount)
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : uint64_t{a.D3D12->Register} + a.Count;
+        const uint64_t bEnd = b.Flags.HasFlag(BindingFlag::VariableCount)
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : uint64_t{b.D3D12->Register} + b.Count;
         return a.D3D12->Space == b.D3D12->Space && a.D3D12->RegisterType == b.D3D12->RegisterType &&
-               uint64_t{a.D3D12->Register} < uint64_t{b.D3D12->Register} + b.Count &&
-               uint64_t{b.D3D12->Register} < uint64_t{a.D3D12->Register} + a.Count;
+               uint64_t{a.D3D12->Register} < bEnd && uint64_t{b.D3D12->Register} < aEnd;
+    }
     return backend == GpuBackend::Vulkan && a.Vulkan && b.Vulkan &&
            a.Vulkan->Set == b.Vulkan->Set && a.Vulkan->Binding == b.Vulkan->Binding;
 }

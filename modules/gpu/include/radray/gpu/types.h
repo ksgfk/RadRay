@@ -524,6 +524,12 @@ enum class VulkanBufferDescriptorPlacement : uint32_t {
     Dynamic = 1
 };
 
+enum class BindingFlag : uint32_t {
+    None = 0,
+    PartiallyBound = 1u << 0,
+    VariableCount = 1u << 1,
+};
+
 enum class GpuObjectTag : uint32_t {
     UNKNOWN = 0x0,
     Device = 0x1,
@@ -587,6 +593,8 @@ template <>
 struct is_flags<gpu::ShaderStage> : public std::true_type {};
 template <>
 struct is_compound_enum_flags<gpu::ShaderStage> : public std::true_type {};
+template <>
+struct is_flags<gpu::BindingFlag> : public std::true_type {};
 
 namespace gpu {
 
@@ -601,6 +609,7 @@ using AccessFlags = EnumFlags<AccessFlag>;
 using PipelineStages = EnumFlags<PipelineStage>;
 using ShaderStages = EnumFlags<ShaderStage>;
 using TextureAspects = EnumFlags<TextureAspect>;
+using BindingFlags = EnumFlags<BindingFlag>;
 
 }  // namespace gpu
 
@@ -1064,6 +1073,7 @@ struct BindingDescriptor {
     std::optional<D3D12BindingDescriptor> D3D12{};
     std::optional<VulkanBindingDescriptor> Vulkan{};
     std::optional<SamplerDescriptor> ImmutableSampler{};
+    BindingFlags Flags{BindingFlag::None};
 
     friend bool operator==(const BindingDescriptor&, const BindingDescriptor&) noexcept = default;
 };
@@ -1106,6 +1116,7 @@ struct PipelineLayoutDescriptor {
 /// The group owner must outlive its parameter sets and all recorded GPU use.
 struct ShaderParameterSetDescriptor {
     BindingGroupLayout* Layout{nullptr};
+    uint32_t VariableDescriptorCount{0};
 };
 
 // Group-local IDs; each dynamic binding requires exactly one offset, including zero.

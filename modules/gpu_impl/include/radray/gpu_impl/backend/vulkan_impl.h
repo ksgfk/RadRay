@@ -106,7 +106,6 @@ public:
 
     ~VMA() noexcept override;
 
-
     bool IsValid() const noexcept override;
 
     void Destroy() noexcept override;
@@ -124,6 +123,7 @@ public:
     struct Request {
         VkDescriptorSetLayout Layout{VK_NULL_HANDLE};
         std::span<const VkDescriptorPoolSize> DescriptorCounts;
+        std::optional<uint32_t> VariableDescriptorCount{};
     };
 
     struct Allocation {
@@ -742,7 +742,6 @@ public:
 
     ~LegacyFenceVulkan() noexcept override;
 
-
     bool IsValid() const noexcept override;
 
     void Destroy() noexcept override;
@@ -763,7 +762,6 @@ public:
         VkSemaphore semaphore) noexcept;
 
     ~LegacySemaphoreVulkan() noexcept;
-
 
     bool IsValid() const noexcept override;
 
@@ -814,7 +812,6 @@ public:
 
     ~TimelineSemaphoreVulkan() noexcept;
 
-
     bool IsValid() const noexcept override;
 
     void Destroy() noexcept override;
@@ -837,7 +834,6 @@ public:
         VkSurfaceKHR surface) noexcept;
 
     ~SurfaceVulkan() noexcept override;
-
 
     bool IsValid() const noexcept override;
 
@@ -931,7 +927,6 @@ public:
         VkBufferView view) noexcept;
 
     ~BufferViewVulkan() noexcept override;
-
 
     bool IsValid() const noexcept override;
 
@@ -1027,6 +1022,7 @@ struct ShaderParameterSetLayoutEntryVulkan {
     BindingKind LogicalKind{BindingKind::CBuffer};
     VulkanBufferDescriptorPlacement Placement{VulkanBufferDescriptorPlacement::Regular};
     uint32_t Count{0};
+    BindingFlags Flags{BindingFlag::None};
     VkDescriptorType DescriptorType{VK_DESCRIPTOR_TYPE_MAX_ENUM};
     size_t TexelBufferViewOffset{0};
 };
@@ -1045,6 +1041,9 @@ public:
     vector<uint32_t> DynamicOrder;
     vector<VkDescriptorPoolSize> PoolSizes;
     size_t TexelViewCount{};
+    bool HasVariableCount{false};
+    uint32_t VariableMaxCount{0};
+    VkDescriptorType VariableDescriptorType{VK_DESCRIPTOR_TYPE_MAX_ENUM};
 };
 class PipelineLayoutVulkan final : public PipelineLayout {
 public:
@@ -1086,6 +1085,7 @@ public:
 
     DeviceVulkan* Device{nullptr};
     BindingGroupLayoutVulkan* Layout{nullptr};
+    uint32_t VariableDescriptorCount{0};
     DescriptorSetAllocatorVulkan::Allocation Allocation;
     // 仅持有 typed buffer descriptor 引用的原生 view；普通 buffer、texture、sampler 不占此数组。
     struct PendingWrite {

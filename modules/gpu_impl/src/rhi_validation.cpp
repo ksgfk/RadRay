@@ -354,7 +354,6 @@ public:
         Real()->Wait(value);
     }
     void SetDebugName(std::string_view name) noexcept override { ValidatedObject::ForwardDebugName(name); }
-
 };
 
 class QueryPoolValidation final : public ValidatedObject<QueryPool> {
@@ -383,6 +382,7 @@ public:
 struct BindingInfo {
     uint32_t Binding{0}, Count{0};
     BindingKind Kind{BindingKind::CBuffer};
+    BindingFlags Flags{BindingFlag::None};
     bool Dynamic{false}, Immutable{false};
     std::optional<uint32_t> InputSlot{};
 };
@@ -391,6 +391,8 @@ public:
     using ValidatedObject::ValidatedObject;
     vector<BindingDescriptor> Descriptors;
     vector<BindingInfo> Bindings;
+    bool HasVariableCount{false};
+    uint32_t VariableMaxCount{0};
     BindingGroupLayoutDescriptor GetDesc() const noexcept override { return {Descriptors}; }
     bool Compatible(const BindingGroupLayoutValidation& source) const noexcept {
         if (this == &source) return true;
@@ -430,12 +432,16 @@ public:
 
 class ShaderParameterSetValidation final : public ValidatedObject<ShaderParameterSet> {
 public:
-    ShaderParameterSetValidation(shared_ptr<ValidationContext> context, unique_ptr<ShaderParameterSet> native, BindingGroupLayoutValidation* layout)
-        : ValidatedObject(std::move(context), std::move(native)), Layout(layout), Values(layout->Bindings.size()) {
+    ShaderParameterSetValidation(shared_ptr<ValidationContext> context, unique_ptr<ShaderParameterSet> native, BindingGroupLayoutValidation* layout, uint32_t variableCount)
+        : ValidatedObject(std::move(context), std::move(native)), Layout(layout), VariableDescriptorCount(variableCount), Values(layout->Bindings.size()) {
         AddDependency(layout);
-        for (size_t i = 0; i < Values.size(); ++i) Values[i].resize(layout->Bindings[i].Count);
+        for (size_t i = 0; i < Values.size(); ++i) {
+            const auto& binding = layout->Bindings[i];
+            Values[i].resize(binding.Flags.HasFlag(BindingFlag::VariableCount) ? variableCount : binding.Count);
+        }
     }
     BindingGroupLayoutValidation* Layout;
+    uint32_t VariableDescriptorCount{0};
     std::atomic<bool> Sealed{false};
     struct Slot {
         ShaderParameterValue Value{};
@@ -548,12 +554,13 @@ public:
         if (!Ready("Set")) return false;
         const auto binding = Layout->Resolve(bindingId, "Set");
         if (!binding) return false;
-        if (Sealed || element >= binding.Get()->Count || binding.Get()->Immutable)
+        const auto index = static_cast<size_t>(binding.Get() - Layout->Bindings.data());
+        if (Sealed || element >= Values[index].size() || binding.Get()->Immutable)
             return Context->Reject("Set", "parameter set is sealed, or group, array element, or immutable slot is invalid");
         Slot slot{value};
         if (!ConvertValue(*binding.Get(), value, slot.ObjectId, "Set")) return false;
         if (!Real()->Set(bindingId, element, value)) return false;
-        Values[static_cast<size_t>(binding.Get() - Layout->Bindings.data())][element] = slot;
+        Values[index][element] = slot;
         if (!binding->Dynamic && Context->NativeDevice->GetBackend() == GpuBackend::D3D12) PendingTables = true;
         return true;
     }
@@ -873,8 +880,10 @@ public:
             const auto actual = set.Get()->Layout->Resolve(expected.Binding, "BindShaderParameterSet");
             if (!actual) return false;
             const auto index = static_cast<size_t>(actual.Get() - set.Get()->Layout->Bindings.data());
-            for (uint32_t element = 0; element < expected.Count; ++element) {
+            const auto count = set.Get()->Values[index].size();
+            for (size_t element = 0; element < count; ++element) {
                 const auto& slot = set.Get()->Values[index][element];
+                if (expected.Flags.HasFlag(BindingFlag::PartiallyBound) && !slot.ObjectId) continue;
                 if (!set->LiveValue(slot, "BindShaderParameterSet")) return false;
                 if (expected.InputSlot) {
                     const auto* view = std::get_if<TextureView*>(&slot.Value);
@@ -938,8 +947,10 @@ public:
             for (size_t i = 0; i < set.Values.size(); ++i) {
                 const auto& binding = set.Layout->Bindings[i];
                 if (binding.Immutable) continue;
-                for (const auto& value : set.Values[i])
+                for (const auto& value : set.Values[i]) {
+                    if (binding.Flags.HasFlag(BindingFlag::PartiallyBound) && !value.ObjectId) continue;
                     if (!set.LiveValue(value, operation)) return false;
+                }
             }
         }
         return true;
@@ -2515,10 +2526,29 @@ public:
         const bool dx = GetBackend() == GpuBackend::D3D12;
         unordered_set<uint32_t> ids;
         std::optional<uint32_t> vkSet;
+        std::optional<uint32_t> variableVkBinding;
+        uint32_t maxVkBinding = 0;
+        bool hasVariableCount = false;
+        uint32_t variableMaxCount = 0;
         for (const auto& binding : desc.Bindings) {
             if (!ids.insert(binding.BindingId).second || !IsValidBindingMapping(binding, GetBackend())) {
                 _context->Reject("CreateBindingGroupLayout", "duplicate ID or invalid binding mapping");
                 return nullptr;
+            }
+            const bool partiallyBound = binding.Flags.HasFlag(BindingFlag::PartiallyBound);
+            const bool variableCount = binding.Flags.HasFlag(BindingFlag::VariableCount);
+            if ((partiallyBound || variableCount) && !GetCapabilities().Features.DescriptorIndexing) {
+                _context->Reject("CreateBindingGroupLayout", "bindless descriptor flags require DescriptorIndexing");
+                return nullptr;
+            }
+            if (variableCount) {
+                if (hasVariableCount) {
+                    _context->Reject("CreateBindingGroupLayout", "group supports at most one variable-count binding");
+                    return nullptr;
+                }
+                hasVariableCount = true;
+                variableMaxCount = binding.Count;
+                if (!dx) variableVkBinding = binding.Vulkan->Binding;
             }
             if (!dx) {
 #ifdef RADRAY_ENABLE_VULKAN
@@ -2533,8 +2563,13 @@ public:
                     return nullptr;
                 }
                 vkSet = binding.Vulkan->Set;
+                maxVkBinding = std::max(maxVkBinding, binding.Vulkan->Binding);
             }
             if (binding.ImmutableSampler && !ValidateSampler(*binding.ImmutableSampler)) return nullptr;
+        }
+        if (variableVkBinding && *variableVkBinding != maxVkBinding) {
+            _context->Reject("CreateBindingGroupLayout", "Vulkan variable-count binding must have the highest binding number in its set");
+            return nullptr;
         }
         // Native coordinates must be unambiguous inside a group. This is creation validity, not cross-layout compatibility.
         for (size_t i = 0; i < desc.Bindings.size(); ++i)
@@ -2550,7 +2585,9 @@ public:
         if (!native) return nullptr;
         auto result = make_unique<BindingGroupLayoutValidation>(_context, native.Release());
         result->Descriptors.assign(desc.Bindings.begin(), desc.Bindings.end());
-        for (const auto& binding : desc.Bindings) result->Bindings.push_back({binding.BindingId, binding.Count, binding.Kind,
+        result->HasVariableCount = hasVariableCount;
+        result->VariableMaxCount = variableMaxCount;
+        for (const auto& binding : desc.Bindings) result->Bindings.push_back({binding.BindingId, binding.Count, binding.Kind, binding.Flags,
                                                                               dx ? binding.D3D12->Placement == D3D12BufferPlacement::RootDescriptor : binding.Vulkan->Placement == VulkanBufferDescriptorPlacement::Dynamic,
                                                                               binding.ImmutableSampler.has_value(), dx ? std::nullopt : binding.Vulkan->InputAttachmentIndex});
         return result;
@@ -2608,9 +2645,18 @@ public:
         if (!Ready("CreateShaderParameterSet")) return nullptr;
         const auto layout = WrapperOf<BindingGroupLayoutValidation>(*_context, desc.Layout, "CreateShaderParameterSet");
         if (!layout) return nullptr;
-        auto native = _context->NativeDevice->CreateShaderParameterSet({layout.Get()->Real()});
+        if (layout->HasVariableCount) {
+            if (desc.VariableDescriptorCount == 0 || desc.VariableDescriptorCount > layout->VariableMaxCount) {
+                _context->Reject("CreateShaderParameterSet", "variable descriptor count must be in [1, binding upper bound]");
+                return nullptr;
+            }
+        } else if (desc.VariableDescriptorCount != 0) {
+            _context->Reject("CreateShaderParameterSet", "variable descriptor count requires a variable-count binding");
+            return nullptr;
+        }
+        auto native = _context->NativeDevice->CreateShaderParameterSet({layout.Get()->Real(), desc.VariableDescriptorCount});
         if (!native) return nullptr;
-        return make_unique<ShaderParameterSetValidation>(_context, native.Release(), layout.Get());
+        return make_unique<ShaderParameterSetValidation>(_context, native.Release(), layout.Get(), desc.VariableDescriptorCount);
     }
     Nullable<unique_ptr<PipelineCache>> CreatePipelineCache(std::span<const byte> initialData) noexcept override {
         if (!Ready("CreatePipelineCache")) return nullptr;
