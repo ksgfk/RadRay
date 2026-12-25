@@ -1,7 +1,6 @@
 include_guard(GLOBAL)
 
 include(CheckCXXCompilerFlag)
-include(CheckIPOSupported)
 
 if (RADRAY_ENABLE_AUTO_OPTIMIZATION)
     set(RADRAY_CPU_FLAGS "")
@@ -47,9 +46,6 @@ if (RADRAY_ENABLE_AUTO_OPTIMIZATION)
             set(RADRAY_CPU_FLAGS -mcpu=native)
         endif()
     endif()
-
-    check_ipo_supported(RESULT RADRAY_IPO_SUPPORTED)
-    message(STATUS "Release interprocedural optimization (IPO) supported: ${RADRAY_IPO_SUPPORTED}")
 endif()
 
 function(radray_set_build_path TARGET)
@@ -61,17 +57,10 @@ function(radray_set_build_path TARGET)
 endfunction()
 
 function(radray_optimize_flags_library target)
-    if (NOT RADRAY_ENABLE_AUTO_OPTIMIZATION)
+    if (NOT RADRAY_ENABLE_AUTO_OPTIMIZATION OR NOT RADRAY_CPU_FLAGS)
         return()
     endif()
     target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:${RADRAY_CPU_FLAGS}>")
-    if (RADRAY_IPO_SUPPORTED)
-        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-        if (CMAKE_GENERATOR MATCHES "^Visual Studio" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-            # VS 的 ClangCL 工具集需要显式选项才会生成 LLVM bitcode。
-            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:-flto=full>)
-        endif()
-    endif()
 endfunction()
 
 function(radray_optimize_flags_binary target)

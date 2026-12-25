@@ -33,7 +33,10 @@ def toolchain_arguments(triplet):
     if triplet == "windows-x64-msvc":
         args = ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
     elif triplet == "windows-x64-clangcl":
-        args = ["-G", "Visual Studio 18 2026", "-A", "x64", "-T", "ClangCL"]
+        if shutil.which("ninja") and shutil.which("clang-cl"):
+            args = ["-G", "Ninja", "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl"]
+        else:
+            args = ["-G", "Visual Studio 18 2026", "-A", "x64", "-T", "ClangCL"]
     elif triplet == "linux-x64-gcc":
         return ["-G", "Ninja", "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++"]
     elif triplet == "linux-x64-clang":
@@ -72,12 +75,12 @@ def closure(names, catalog):
     return ordered
 
 
-def build_directory(root, name, triplet, config):
-    return root / "build_dependencies" / name / triplet / config / "build"
+def build_directory(build_root, name, triplet, config):
+    return build_root / name / triplet / config / "build"
 
 
-def install_prefix(root, name, triplet, config):
-    return root / "SDKs" / name / triplet / config
+def install_prefix(install_root, name, triplet, config):
+    return install_root / name / triplet / config
 
 
 def validate_output_path(path, directory):
@@ -87,25 +90,26 @@ def validate_output_path(path, directory):
         fail(f"refusing output outside its dependency directory or through a link: {path}")
 
 
-def build_packages(root, catalog, selected, triplet, config, parallel, clean):
+def build_packages(root, catalog, selected, triplet, config, parallel, clean, *,
+                   build_root, install_root, lto):
     # Check every selected source and output before cleaning or building anything.
     for name in selected:
         source = root / "third_party" / catalog[name]["source"]
         if not source.is_dir():
             fail(f"missing source: {source}. Run: python tools/fetch_third_party.py restore --only {name}")
-        validate_output_path(build_directory(root, name, triplet, config), root / "build_dependencies" / name)
-        validate_output_path(install_prefix(root, name, triplet, config), root / "SDKs" / name)
+        validate_output_path(build_directory(build_root, name, triplet, config), build_root / name)
+        validate_output_path(install_prefix(install_root, name, triplet, config), install_root / name)
     common = toolchain_arguments(triplet)
     for name in selected:
         entry = catalog[name]
-        build = build_directory(root, name, triplet, config)
-        prefix = install_prefix(root, name, triplet, config)
+        build = build_directory(build_root, name, triplet, config)
+        prefix = install_prefix(install_root, name, triplet, config)
         if clean:
             for path in (build, prefix):
                 if path.exists():
                     shutil.rmtree(path)
-        print(f"Building {name}: {triplet}/{config}", flush=True)
-        prefixes = [install_prefix(root, dependency, triplet, config)
+        print(f"Building {name}: {triplet}/{config} (lto={'on' if lto else 'off'})", flush=True)
+        prefixes = [install_prefix(install_root, dependency, triplet, config)
                     for dependency in closure(entry["requires"], catalog)]
         substitutions = {
             "${WIN32}": "ON" if triplet.startswith("windows-") else "OFF",
@@ -119,6 +123,7 @@ def build_packages(root, catalog, selected, triplet, config, parallel, clean):
              f"-DCMAKE_PREFIX_PATH={';'.join(path.as_posix() for path in prefixes)}",
              f"-DRADRAY_DEPENDENCY_TRIPLET={triplet}", f"-DRADRAY_DEPENDENCY_NAME={name}",
              f"-DRADRAY_DEPENDENCY_SOURCE={(root / 'third_party' / entry['source']).as_posix()}",
+             f"-DRADRAY_ENABLE_LTO={'ON' if lto else 'OFF'}",
              *[f"-D{key}={value}" for key, value in options.items()]], root, build / "configure.log")
         run(["cmake", "--build", str(build), "--config", config, "--parallel", str(parallel)],
             root, build / "build.log")
@@ -132,6 +137,10 @@ def main():
     parser.add_argument("--config", required=True, choices=["Debug", "Release"])
     parser.add_argument("--parallel", type=int, default=8)
     parser.add_argument("--only", action="append", default=[])
+    parser.add_argument("--lto", choices=["on", "off"], default="on",
+                        help="Enable or disable Release Full LTO (default: on)")
+    parser.add_argument("--build-root", type=Path, help="Override dependency build root (default: <RadRay>/build_dependencies)")
+    parser.add_argument("--install-root", type=Path, help="Override dependency install root (default: <RadRay>/SDKs)")
     parser.add_argument("--clean", action="store_true", help="Remove selected build/install directories before building")
     args = parser.parse_args()
     if args.parallel < 1:
@@ -139,19 +148,22 @@ def main():
     if args.command == "list" and args.clean:
         parser.error("--clean requires build")
     root = Path(__file__).resolve().parents[1]
+    build_root = args.build_root.resolve() if args.build_root else root / "build_dependencies"
+    install_root = args.install_root.resolve() if args.install_root else root / "SDKs"
     catalog = load_catalog(root, args.triplet)
     selected = closure([name for item in args.only for name in item.split(",")] if args.only else catalog, catalog)
     if args.command == "list":
         for name in selected:
             print(f"{name} (requires: {', '.join(catalog[name]['requires']) or 'none'})")
-            print(f"  build: {build_directory(root, name, args.triplet, args.config)}")
-            print(f"  install: {install_prefix(root, name, args.triplet, args.config)}")
+            print(f"  build: {build_directory(build_root, name, args.triplet, args.config)}")
+            print(f"  install: {install_prefix(install_root, name, args.triplet, args.config)}")
         return
     if (args.triplet.startswith("windows-") and os.name != "nt") or (
             args.triplet.startswith("macos-") and sys.platform != "darwin") or (
             args.triplet.startswith("linux-") and sys.platform != "linux"):
         fail(f"{args.triplet} must be built on its native platform")
-    build_packages(root, catalog, selected, args.triplet, args.config, args.parallel, args.clean)
+    build_packages(root, catalog, selected, args.triplet, args.config, args.parallel, args.clean,
+                   build_root=build_root, install_root=install_root, lto=args.lto == "on")
     preset = {"linux-x64-gcc": f"linux-x64-{args.config.lower()}",
               "linux-x64-clang": f"linux-x64-{args.config.lower()}-clang",
               "windows-x64-msvc": f"win-x64-{args.config.lower()}",
