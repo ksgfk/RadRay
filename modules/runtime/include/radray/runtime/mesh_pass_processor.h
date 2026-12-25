@@ -8,11 +8,12 @@
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
-#include <radray/runtime/material.h>
 #include <radray/runtime/mesh_batch.h>
 #include <radray/runtime/mesh_draw_command.h>
 
 namespace radray {
+
+class MaterialRenderProxy;
 
 // 调用方解析句柄并提供匹配记录；仅在 AddMeshBatch 期间借用这些引用。
 // 处理器不得修改输入记录或其所属 Scene。

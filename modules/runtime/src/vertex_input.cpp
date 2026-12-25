@@ -24,6 +24,8 @@ bool ValidateVertexInputLayout(const VertexInput& input) noexcept {
     return true;
 }
 
+#if RADRAY_RUNTIME_HAS_SHADER
+
 namespace {
 
 bool CompatibleVertexFormat(gpu::VertexFormat format, const shader::ShaderVertexAttributeSignatureDesc& signature) noexcept {
@@ -107,5 +109,7 @@ bool ResolveVertexInputState(const VertexInput& meshInput, std::span<const shade
     output = std::move(candidate);
     return true;
 }
+
+#endif  // RADRAY_RUNTIME_HAS_SHADER
 
 }  // namespace radray

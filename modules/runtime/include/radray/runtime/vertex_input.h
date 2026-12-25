@@ -5,7 +5,12 @@
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
+#ifndef RADRAY_RUNTIME_HAS_SHADER
+#define RADRAY_RUNTIME_HAS_SHADER 0
+#endif
+#if RADRAY_RUNTIME_HAS_SHADER
 #include <radray/shader/shader_layout.h>
+#endif
 
 namespace radray {
 
@@ -40,6 +45,8 @@ struct ResolvedVertexInputState {
 
 // 只验证几何布局；不读取 Streams，Location 由 shader 变体接口提供。
 bool ValidateVertexInputLayout(const VertexInput& input) noexcept;
+#if RADRAY_RUNTIME_HAS_SHADER
 bool ResolveVertexInputState(const VertexInput& meshInput, std::span<const shader::ShaderVertexAttributeSignatureDesc> shaderInputs, ResolvedVertexInputState& output);
+#endif
 
 }  // namespace radray
