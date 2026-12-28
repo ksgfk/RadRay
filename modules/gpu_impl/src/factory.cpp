@@ -1,6 +1,6 @@
 #include <radray/gpu_impl/factory.h>
 
-#include "rhi_validation.h"
+#include <radray/gpu_impl/rhi_validation.h>
 
 #include <radray/logger.h>
 #include <radray/utility.h>
@@ -12,6 +12,7 @@
 
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #endif
 
 namespace radray::gpu {
@@ -48,6 +49,24 @@ Nullable<InstanceVulkan*> InitVulkanEnv(const VulkanInstanceDescriptor& desc) {
     RADRAY_UNUSED(desc);
     RADRAY_ERR_LOG("Vulkan disable");
     return nullptr;
+#endif
+}
+
+bool IsVulkanSurfaceSupported([[maybe_unused]] const InstanceVulkan& instance, [[maybe_unused]] uint32_t physicalDeviceIndex,
+                              [[maybe_unused]] uint32_t queueFamilyIndex, [[maybe_unused]] const NativeSurfaceHandle& surface) noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+    return vulkan::FindPresentFamilyVulkan(instance, physicalDeviceIndex, surface, std::nullopt, queueFamilyIndex).has_value();
+#else
+    return false;
+#endif
+}
+
+std::optional<uint32_t> FindVulkanPresentQueueFamily([[maybe_unused]] const InstanceVulkan& instance, [[maybe_unused]] uint32_t physicalDeviceIndex,
+                                                     [[maybe_unused]] const NativeSurfaceHandle& surface, [[maybe_unused]] QueueType queueType) noexcept {
+#ifdef RADRAY_ENABLE_VULKAN
+    return vulkan::FindPresentFamilyVulkan(instance, physicalDeviceIndex, surface, queueType, std::nullopt);
+#else
+    return std::nullopt;
 #endif
 }
 

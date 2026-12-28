@@ -127,7 +127,7 @@ private:
 };
 
 std::optional<gpu::SamplerDescriptor> Sampler(const shader::ShaderArtifactSamplerRecord& source) {
-    // Direct casts below depend on these schema 10 codes.
+    // The projected sampler fields use Vulkan enumerants.
     static_assert(static_cast<uint32_t>(gpu::FilterMode::Nearest) == 0 &&
                   static_cast<uint32_t>(gpu::FilterMode::Linear) == 1);
     static_assert(static_cast<uint32_t>(gpu::CompareFunction::Never) == 0 &&
@@ -247,7 +247,8 @@ bool ReadLane(const shader::ShaderArtifactView& artifact, bool dxil, const Shade
                 root ? gpu::D3D12BufferPlacement::RootDescriptor : gpu::D3D12BufferPlacement::Table};
         else
             entry.Binding.Vulkan = gpu::VulkanBindingDescriptor{wire.Group, wire.Binding,
-                                                                   root ? gpu::VulkanBufferDescriptorPlacement::Dynamic : gpu::VulkanBufferDescriptorPlacement::Regular};
+                                                                root ? gpu::VulkanBufferDescriptorPlacement::Dynamic : gpu::VulkanBufferDescriptorPlacement::Regular,
+                                                                wire.InputAttachmentIndex, wire.InputAttachmentIndex ? static_cast<gpu::VulkanBindingDescriptor::InputAttachmentType>(wire.InputScalarKind) : gpu::VulkanBindingDescriptor::InputAttachmentType::Float, wire.MultisampledInput};
         if ((dxil && wire.Placement == static_cast<uint32_t>(shader::ShaderBindingPlacement::StaticSampler)) ||
             (!dxil && wire.SamplerIndex != shader::kShaderNoSampler)) {
             lane.StaticSamplers.insert(entry.Name);

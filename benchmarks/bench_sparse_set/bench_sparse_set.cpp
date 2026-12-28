@@ -1,4 +1,4 @@
-// Measurement boundaries and case selection: docs/guide/performance.md#sparse-set
+#include <radray/profiler.h>
 #include <algorithm>
 
 #include <radray/logger.h>
@@ -598,6 +598,7 @@ void RegisterBenchmarks(bool& failed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 1;
     bool failed = false;

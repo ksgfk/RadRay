@@ -4,6 +4,7 @@ Each entry point becomes shader_bytecode/<source>.<entry>.<dxil|spirv>.bin. The 
 tests read only these files, so a test process never loads DXC.
 """
 import argparse
+import os
 from pathlib import Path
 import subprocess
 
@@ -43,7 +44,7 @@ def compile_fixtures(root, dxc, output_dir, environment=None):
 def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dxc", type=Path, default=root / "SDKs/radray_dxc/extracted/bin/dxc.exe")
+    parser.add_argument("--dxc", type=Path, default=root / "SDKs/radray_dxc/extracted/bin" / ("dxc.exe" if os.name == "nt" else "dxc"))
     parser.add_argument("--output-dir", type=Path, default=root / "build/test_shaders/shader_bytecode")
     args = parser.parse_args()
     if not args.dxc.is_file():

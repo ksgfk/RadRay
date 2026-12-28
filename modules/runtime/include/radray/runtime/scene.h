@@ -1,7 +1,6 @@
 #pragma once
 
-// 场景存储契约见 docs/architecture/runtime.md。
-
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
@@ -23,15 +22,9 @@ class MeshPassFrameDrawList;
 class VisibleMeshBatch {
 public:
     MeshBatchHandle Batch{};
-    // 第 i 位选择 Batch.Elements[i]；不存在或为空的元素会被过滤。
-    uint32_t ElementMask{std::numeric_limits<uint32_t>::max()};
     uint32_t VisibilitySortKey{0};
     std::optional<uint32_t> FirstInstanceOverride{};
     std::optional<uint32_t> InstanceCountOverride{};
-
-    static constexpr uint32_t MaskForElement(uint32_t index) noexcept {
-        return index < 32 ? (uint32_t{1} << index) : 0;
-    }
 };
 
 // 由渲染线程拥有的存储；每个 Scene 拥有独立缓存；外部修改必须发生在 RunFrame 之外。
@@ -77,7 +70,7 @@ public:
     // 向输出追加命令；输入无效时回滚本次调用追加的命令。
     // 输出借用缓存指针；修改本 Scene 或其缓存前必须完成录制。
     bool GatherVisibleMeshDrawCommands(MeshPassId pass, std::span<const VisibleMeshBatch> visibleBatches,
-                                       vector<VisibleMeshDrawCommand>& outCommands) const;
+                                       vector<VisibleMeshDrawCommand>& output) const;
     bool GatherVisiblePrimitives(MeshPassId pass, std::span<const PrimitiveHandle> visiblePrimitives,
                                  vector<VisibleMeshDrawCommand>& outCommands) const;
     // 向帧列表追加借用的缓存指针，遵守相同的生命周期与回滚规则。
@@ -114,6 +107,9 @@ private:
     vector<MeshPassRegistration> _registeredPasses;
     uint32_t _dirtyCount{0};
     uint32_t _reservedBatches{0};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _cachedCommandRebuilds{0};
+#endif
     bool _initializedCache{false};
 };
 

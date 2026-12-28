@@ -123,10 +123,10 @@ public:
         if (_building) RADRAY_ABORT("Asset builder must resolve dependencies through its transaction");
         return static_cast<const T*>(Lookup(handle.Untyped(), typeid(T)).Get());
     }
-    uint32_t GetRefCount(UntypedAssetHandle handle) const noexcept;
-    uint32_t GetRevision(UntypedAssetHandle handle) const noexcept;
+    uint32_t GetRefCount(UntypedAssetHandle target) const noexcept;
+    uint32_t GetRevision(UntypedAssetHandle target) const noexcept;
     // 修改仓库后须重新获取该视图。
-    std::span<const UntypedAssetHandle> GetDependents(UntypedAssetHandle handle) const noexcept;
+    std::span<const UntypedAssetHandle> GetDependents(UntypedAssetHandle target) const noexcept;
     // 成功时返回新图子先父后的事件，并按旧图父先子后追加退役版本。
     AssetCommitResult Commit(AssetTransaction&& tx, AssetGarbageBatch& retired);
     bool HasPendingGarbage() const noexcept;
@@ -207,13 +207,13 @@ public:
     bool StageReplace(AssetHandle<T> target, T&& candidate, std::span<const UntypedAssetHandle> deps = {}) {
         if (!Validate(target.Untyped(), typeid(T), deps)) return false;
         Item item{target.Untyped(), typeid(T), UniqueDependencies(deps), &Classify<T>};
-        item.Value = detail::OwnAsset(std::move(candidate));
+        item.Value = detail::OwnAsset(std::forward<T>(candidate));
         _items.push_back(std::move(item));
         return true;
     }
     template <typename T>
     bool StageReplace(const AssetRef<T>& target, T&& candidate, std::span<const UntypedAssetHandle> deps = {}) {
-        return CheckOwner(target._manager) && StageReplace(target.GetHandle(), std::move(candidate), deps);
+        return CheckOwner(target._manager) && StageReplace(target.GetHandle(), std::forward<T>(candidate), deps);
     }
     // builder 在提交预检时执行，只能通过传入事务读取 deps 中的最终版本。
     template <typename T, typename Builder>

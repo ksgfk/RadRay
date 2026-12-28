@@ -5,6 +5,7 @@
 #include <span>
 #include <memory>
 
+#include <radray/platform.h>
 #include <radray/types.h>
 
 #define RADRAY_UNUSED(expr) \
@@ -26,9 +27,9 @@ vector<uint32_t> ByteToDWORD(std::span<const uint8_t> bytes) noexcept;
 #ifdef __cpp_lib_unreachable
     std::unreachable();
 #else
-#if defined(_MSC_VER)
+#if defined(RADRAY_COMPILER_MSVC)
     __assume(false);
-#elif defined(__clang__) || defined(__GNUC__)
+#elif defined(RADRAY_COMPILER_CLANG) || defined(RADRAY_COMPILER_GCC)
     __builtin_unreachable();
 #else
 #error "Unreachable not supported on this compiler"

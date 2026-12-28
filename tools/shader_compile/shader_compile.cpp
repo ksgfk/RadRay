@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <radray/shader/shader_compiler_contract.h>
 #include <algorithm>
 #include <cctype>
@@ -169,6 +170,7 @@ void PrintDiagnostics(std::string_view diagnostics) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     const std::optional<Arguments> args = ParseArguments(argc, argv);
     if (!args.has_value()) {
         return 1;
@@ -247,9 +249,7 @@ int main(int argc, char** argv) {
         std::filesystem::path output = args->OutputPrefix;
         output += suffix;
         if (!args->Manifest.empty()) {
-            shader::WireMetadataEnvelope envelope{};
-            if (lane.Metadata.size() < sizeof(envelope)) return 1;
-            shader::DecodeShaderMetadataEnvelope(std::span<const byte>{lane.Metadata}.first(152), envelope);
+            const auto& envelope = lane.Envelope;
             std::error_code error;
             const auto relative = std::filesystem::relative(output, args->Manifest.parent_path().empty() ? "." : args->Manifest.parent_path(), error);
             if (error) {

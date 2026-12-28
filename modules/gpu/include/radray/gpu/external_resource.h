@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <variant>
 #include <limits>
 
@@ -12,19 +14,22 @@ namespace radray::gpu {
 
 enum class ExternalMemoryHandleType : uint32_t {
     D3D12Resource,
-    OpaqueWin32
+    OpaqueWin32,
+    OpaqueFd
 };
 
 enum class ExternalFenceHandleType : uint32_t {
     D3D12Fence,
-    OpaqueWin32
+    OpaqueWin32,
+    OpaqueFd
 };
 
 enum class ExternalNativeApi : uint32_t {
     None,
     Win32,
     D3D12,
-    Vulkan
+    Vulkan,
+    Posix
 };
 
 struct ExternalError {
@@ -36,14 +41,25 @@ struct ExternalError {
 template <class T>
 using ExternalResult = std::variant<T, ExternalError>;
 
+enum class ExternalSystemHandleKind : uint8_t {
+    None,
+    Win32Handle,
+    PosixFd
+};
+
 struct BorrowedExternalHandle {
+    ExternalSystemHandleKind Kind{ExternalSystemHandleKind::None};
     uintptr_t Value{0};
+
+    static BorrowedExternalHandle Win32(void* handle) noexcept;
+    static BorrowedExternalHandle Fd(int fd) noexcept;
+    bool IsValid() const noexcept;
 };
 
 class OwnedExternalHandle {
 public:
     OwnedExternalHandle() noexcept = default;
-    explicit OwnedExternalHandle(uintptr_t value) noexcept;
+    explicit OwnedExternalHandle(BorrowedExternalHandle handle) noexcept;
     ~OwnedExternalHandle() noexcept;
     OwnedExternalHandle(const OwnedExternalHandle&) = delete;
     OwnedExternalHandle& operator=(const OwnedExternalHandle&) = delete;
@@ -55,12 +71,13 @@ public:
     ExternalResult<OwnedExternalHandle> Duplicate() const noexcept;
 
 private:
-    uintptr_t _value{0};
+    BorrowedExternalHandle _handle;
 };
 
 struct ExternalDeviceIdentity {
     array<uint8_t, 8> Luid{};
     uint32_t NodeMask{0};
+    array<uint8_t, 16> DeviceUuid{};
     friend bool operator==(const ExternalDeviceIdentity&, const ExternalDeviceIdentity&) noexcept = default;
 };
 
@@ -151,13 +168,34 @@ struct ExternalFenceExport {
     OwnedExternalHandle Handle;
 };
 
-/// Destroy this extension before its device. Resources may outlive the extension.
+struct ExternalBufferBarrier {
+    Buffer* Target{nullptr};
+    BufferRange Range{BufferRange::AllRange()};
+};
+
+struct ExternalTextureBarrier {
+    Texture* Target{nullptr};
+    SubresourceRange Range{SubresourceRange::AllSub()};
+};
+
+using ExternalResourceBarrier = std::variant<ExternalBufferBarrier, ExternalTextureBarrier>;
+
 /// Import borrows the handle on both success and failure and never submits or waits.
-/// Caller guarantees valid descriptors, matching metadata and live objects from this device.
-/// Export requires a CreateExportable object. These preconditions are not validated.
-class ExternalResourceExtension {
+/// The caller provides a valid handle and matching import metadata.
+/// Export requires a live object created by the corresponding CreateExportable call on this device.
+/// Imported objects have no export handle. Native handle and import metadata compatibility
+/// checks apply even with RHI validation disabled. Export failures return ExternalError.
+class ExternalResourceExtension : public DeviceExtension {
 public:
-    virtual ~ExternalResourceExtension() noexcept = default;
+    static constexpr std::string_view ExtensionName() noexcept { return "radray.gpu.external_resource"; }
+
+    /// Record a batch at the Common state boundary, outside any encoder. An empty batch succeeds.
+    /// The caller supplies any fence wait before acquire, local transitions, and signal after release.
+    /// Use a recording command and live resources from this device with valid ranges and planes.
+    /// Validation rejects an invalid batch before recording any barrier. No submission or wait is implied.
+    virtual bool AcquireOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept = 0;
+    virtual bool ReleaseOwnership(CommandBuffer* command, std::span<const ExternalResourceBarrier> barriers) noexcept = 0;
+
     /// Returns an identity or its unavailability reason; queries never log an error.
     virtual ExternalResult<ExternalDeviceIdentity> GetDeviceIdentity() const noexcept = 0;
     virtual ExternalSupport QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external = {}) const noexcept = 0;
@@ -172,6 +210,9 @@ public:
     virtual ExternalResult<unique_ptr<Buffer>> ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept = 0;
     virtual ExternalResult<unique_ptr<Texture>> ImportTexture(BorrowedExternalHandle handle, const ExternalTextureInfo& info) noexcept = 0;
     virtual ExternalResult<unique_ptr<Fence>> ImportFence(BorrowedExternalHandle handle, const ExternalFenceInfo& info) noexcept = 0;
+
+protected:
+    ~ExternalResourceExtension() noexcept override = default;
 };
 
 }  // namespace radray::gpu

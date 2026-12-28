@@ -2,7 +2,6 @@
 
 // Instrumentation entry point for the whole codebase. Business code uses only these macros and never
 // includes the profiler backend directly, so the backend can be swapped or compiled out per configuration.
-// Design and usage notes: docs/architecture/core-facilities.md
 //
 // Contract:
 // - RADRAY_PROFILE_SCOPE()          zone named after the enclosing function.
@@ -17,6 +16,24 @@
 
 #include <cstring>
 #include <string_view>
+
+namespace radray {
+// Serialize startup/shutdown outside the loader lock, with instrumented threads stopped.
+void StartupProfiler() noexcept;
+void ShutdownProfiler() noexcept;
+bool IsProfilerStarted() noexcept;
+
+class ScopedProfiler {
+public:
+    ScopedProfiler() noexcept;
+    ~ScopedProfiler() noexcept;
+    ScopedProfiler(const ScopedProfiler&) = delete;
+    ScopedProfiler& operator=(const ScopedProfiler&) = delete;
+
+private:
+    bool _owner;
+};
+}  // namespace radray
 
 #ifdef RADRAY_ENABLE_PROFILER
 
@@ -34,6 +51,9 @@
         radray_profile_dyn_name_.size(), TRACY_CALLSTACK, true))
 #define RADRAY_PROFILE_FRAME() FrameMark
 #define RADRAY_PROFILE_PLOT(name, value) TracyPlot(name, value)
+#define RADRAY_PROFILE_COUNTER_INC(value) (++(value))
+#define RADRAY_PROFILE_COUNTER_DEC(value) (--(value))
+#define RADRAY_PROFILE_COUNTER_ADD(value, amount) ((value) += (amount))
 #define RADRAY_PROFILE_THREAD(name) tracy::SetThreadName(name)
 #define RADRAY_PROFILE_MESSAGE(text)                                          \
     do {                                                                      \
@@ -48,6 +68,9 @@
 #define RADRAY_PROFILE_SCOPE_DYN(name) ((void)0)
 #define RADRAY_PROFILE_FRAME()
 #define RADRAY_PROFILE_PLOT(name, value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_INC(value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_DEC(value) ((void)0)
+#define RADRAY_PROFILE_COUNTER_ADD(value, amount) ((void)0)
 #define RADRAY_PROFILE_THREAD(name) ((void)0)
 #define RADRAY_PROFILE_MESSAGE(text) ((void)0)
 

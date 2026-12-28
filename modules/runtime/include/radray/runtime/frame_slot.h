@@ -1,7 +1,5 @@
 #pragma once
 
-// 帧循环与所有权契约见 docs/architecture/runtime.md。
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -42,11 +40,12 @@ public:
 
     vector<VisibleMeshDrawCommand> VisibleCommands;
     DynamicMeshPassDrawListContext DynamicContext;
-    PreparedMeshPassIndirectDraws IndirectDraws;
 
 private:
     vector<VisibleMeshDrawCommand> _scratchCommands;
 };
+
+class FrameScheduler;
 
 class FrameSlot final {
 public:
@@ -122,8 +121,14 @@ public:
     Nullable<gpu::ShaderParameterSet*> AcquireParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout, std::span<const TransientParameterBinding> bindings);
     Nullable<gpu::ShaderParameterSet*> AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout);
 
+    // 预留本帧共享的提交完成围栏信号；同帧多个 SurfacePresenter 与管线调用返回同一 (Fence, Value) 并自动去重。
+    std::optional<gpu::FenceSignalDescriptor> ReserveCompletionSignal() noexcept;
+    // 等待本槽最近一次由 ReserveCompletionSignal 登记的 GPU 提交完成。
+    void WaitCompletion() noexcept;
+
 private:
     friend class FrameScheduler;
+    friend class RDGBuilder;
 
     static Nullable<unique_ptr<FrameSlot>> Create(DeviceContext& device, uint32_t index, Nullable<std::pmr::memory_resource*> memoryUpstream);
     FrameSlot(DeviceContext& device, uint32_t index, unique_ptr<gpu::CommandAllocator> allocator, Nullable<std::pmr::memory_resource*> memoryUpstream);
@@ -161,6 +166,7 @@ private:
 
     DeviceContext& _device;
     uint64_t _frameId{0};
+    uint64_t _rdgGeneration{0};
     unique_ptr<gpu::CommandAllocator> _allocator;
     TransientParameterSetPool _parameterSets;
     vector<unique_ptr<gpu::CommandBuffer>> _commands;
@@ -170,13 +176,22 @@ private:
     CountingResource _scratchUpstream{_memoryUpstream};
     uint64_t _initialBytes{};
     std::pmr::unsynchronized_pool_resource _scratchPool;
-    const size_t _initialCapacity{128 * 1024};
+    size_t _initialCapacity{128 * 1024};
+    uint32_t _consecutiveOverflowFrames{0};
+    uint64_t _peakOverflowBytes{0};
+    bool _initialAllocated{false};
     Nullable<void*> _initialBuffer{nullptr};
     std::optional<std::pmr::monotonic_buffer_resource> _memory;
     Nullable<Object*> _objects{nullptr};
     vector<MeshPassFrameDrawList> _passDrawLists;
     size_t _nextCommandIndex{0};
+#ifdef RADRAY_ENABLE_PROFILER
+    uint64_t _commandBufferCreates{0}, _commandBufferReuses{0};
+#endif
     const uint32_t _index;
+    Nullable<FrameScheduler*> _scheduler{nullptr};
+    std::optional<gpu::FenceSignalDescriptor> _standaloneCompletion;
+    std::optional<gpu::FenceSignalDescriptor> _sharedCompletion;
     bool _inFlight{false};
 #if RADRAY_IS_DEBUG
     bool _inFrameCallback{false};

@@ -1,10 +1,12 @@
 #include <radray/runtime/frame_slot.h>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
 #include <radray/logger.h>
 #include <radray/profiler.h>
+#include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_device.h>
 
 namespace radray {
@@ -19,7 +21,6 @@ void MeshPassFrameDrawList::SetSortMode(MeshPassSortMode mode) noexcept {
 MeshPassFrameDrawList::MeshPassFrameDrawList(MeshPassFrameDrawList&& other) noexcept
     : VisibleCommands(std::move(other.VisibleCommands)),
       DynamicContext(std::move(other.DynamicContext)),
-      IndirectDraws(std::move(other.IndirectDraws)),
       _scratchCommands(std::move(other._scratchCommands)) {
     DynamicContext.BindVisibleCommands(VisibleCommands);
 }
@@ -28,7 +29,6 @@ MeshPassFrameDrawList& MeshPassFrameDrawList::operator=(MeshPassFrameDrawList&& 
     if (this != &other) {
         VisibleCommands = std::move(other.VisibleCommands);
         DynamicContext = std::move(other.DynamicContext);
-        IndirectDraws = std::move(other.IndirectDraws);
         _scratchCommands = std::move(other._scratchCommands);
         DynamicContext.BindVisibleCommands(VisibleCommands);
     }
@@ -91,7 +91,6 @@ bool MeshPassFrameDrawList::Submit(gpu::GraphicsCommandEncoder& encoder, const M
 void MeshPassFrameDrawList::Clear() noexcept {
     RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.Clear");
     VisibleCommands.clear();
-    IndirectDraws.Clear();
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.DrawList.ClearDynamic");
         DynamicContext.Clear();
@@ -165,7 +164,10 @@ std::pmr::memory_resource& FrameSlot::GetMemoryResource() {
         auto cleanup = MakeScopeGuard([&]() noexcept { _memoryUpstream.deallocate(buffer, _initialCapacity, alignof(std::max_align_t)); });
         _memory.emplace(buffer, _initialCapacity, &_linearUpstream);
         _initialBuffer = buffer;
-        _initialBytes = _initialCapacity;
+        if (!_initialAllocated) {
+            _initialBytes = _initialCapacity;
+            _initialAllocated = true;
+        }
         cleanup.Dismiss();
     }
     return *_memory;
@@ -182,6 +184,12 @@ Nullable<gpu::CommandBuffer*> FrameSlot::AcquireCommandBuffer() {
             return nullptr;
         }
         _commands.push_back(command.Release());
+        RADRAY_PROFILE_COUNTER_INC(_commandBufferCreates);
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Creates", static_cast<int64_t>(_commandBufferCreates));
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Count", static_cast<int64_t>(_commands.size()));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_commandBufferReuses);
+        RADRAY_PROFILE_PLOT("RadRay.FrameSlot.CommandBuffers.Reuses", static_cast<int64_t>(_commandBufferReuses));
     }
     return _commands[_nextCommandIndex++].get();
 }
@@ -192,6 +200,24 @@ Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireParameterSet(const shared_p
 
 Nullable<gpu::ShaderParameterSet*> FrameSlot::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
     return _parameterSets.AcquireUninitializedParameterSet(layout);
+}
+
+std::optional<gpu::FenceSignalDescriptor> FrameSlot::ReserveCompletionSignal() noexcept {
+    if (!_scheduler) return std::nullopt;
+    const auto signal = _scheduler->ReserveFrameCompletion(_frameId);
+    if (signal) _sharedCompletion = signal;
+    return signal;
+}
+
+void FrameSlot::WaitCompletion() noexcept {
+    RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.WaitCompletion");
+    if (!_sharedCompletion) return;
+    const auto proof = *_sharedCompletion;
+    if (!GetDevice().IsDeviceLost() && proof.Target->GetCompletedValue() < proof.Value) {
+        RADRAY_PROFILE_SCOPE_N("RadRay.FrameSlot.FenceWait");
+        proof.Target->Wait(proof.Value);
+    }
+    _sharedCompletion.reset();
 }
 
 void FrameSlot::ResetCommandStorage() noexcept {
@@ -215,6 +241,33 @@ void FrameSlot::ResetFrameData() noexcept {
             _objects = object->Previous;
             object->Destroy(object);
         }
+    }
+    constexpr size_t kMaxInitialCapacity = 4 * 1024 * 1024;
+    constexpr size_t kCapacityGranularity = 64 * 1024;
+    constexpr uint32_t kGrowAfterConsecutiveOverflows = 2;
+    if (_linearUpstream.Counts.Calls > 0 && _initialBuffer && _initialCapacity < kMaxInitialCapacity) {
+        ++_consecutiveOverflowFrames;
+        _peakOverflowBytes = std::max(_peakOverflowBytes, _linearUpstream.Counts.Bytes);
+        if (_consecutiveOverflowFrames >= kGrowAfterConsecutiveOverflows) {
+            const uint64_t overflow = _peakOverflowBytes;
+            const uint64_t needed = overflow > kMaxInitialCapacity - _initialCapacity
+                                        ? kMaxInitialCapacity
+                                        : uint64_t{_initialCapacity} + overflow;
+            const size_t aligned = static_cast<size_t>(std::min<uint64_t>(
+                kMaxInitialCapacity,
+                ((needed + kCapacityGranularity - 1) / kCapacityGranularity) * kCapacityGranularity));
+            if (aligned > _initialCapacity) {
+                _memory.reset();
+                _memoryUpstream.deallocate(_initialBuffer.Get(), _initialCapacity, alignof(std::max_align_t));
+                _initialBuffer = nullptr;
+                _initialCapacity = aligned;
+            }
+            _consecutiveOverflowFrames = 0;
+            _peakOverflowBytes = 0;
+        }
+    } else {
+        _consecutiveOverflowFrames = 0;
+        _peakOverflowBytes = 0;
     }
     _initialBytes = 0;
     _linearUpstream.Counts = {};

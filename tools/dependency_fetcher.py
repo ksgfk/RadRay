@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.error
@@ -1479,34 +1480,39 @@ class SdkArtifactFetcher:
 
         note(f"{name}: resolving v{version}")
         state = read_json(artifact_root / ".radray-sdk.json")
-        if (not self.force and stamp_file.exists() and extract_dir.exists() and archive_path.exists()
-                and state == self.expected_state(info, archive_name, url)):
-            if expected_hash:
-                self.verify_hash(archive_path, expected_hash)
-            self.validate_files(extract_dir, info)
+        cached = archive_path.is_file() and (not expected_hash or hash_file(archive_path).lower() == expected_hash)
+        if (not self.force and cached and stamp_file.is_file() and extract_dir.is_dir()
+                and state == self.expected_state(info, archive_name, url)
+                and self.package_error(extract_dir, info) is None):
             self.write_state(artifact_root, info, archive_name, url)
             self.prune_legacy_version_roots(artifact_root)
             note(f"{name}: already installed at requested version")
             return
 
         artifact_root.mkdir(parents=True, exist_ok=True)
-        if archive_path.exists():
-            if expected_hash:
-                self.verify_hash(archive_path, expected_hash)
-            note(f"{name}: archive already downloaded")
-        else:
-            note(f"{name}: downloading {url}")
-            download_file(url, archive_path, self.repo_root)
-            if expected_hash:
-                self.verify_hash(archive_path, expected_hash)
-
-        if extract_dir.exists():
-            safe_rmtree(extract_dir, artifact_root)
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        extract_archive(archive_path, extract_dir)
-        self.validate_files(extract_dir, info)
-        stamp_file.touch()
+        with tempfile.TemporaryDirectory(dir=artifact_root) as temporary:
+            staging = Path(temporary)
+            if not cached:
+                note(f"{name}: downloading {url}")
+                download = staging / archive_name
+                download_file(url, download, self.repo_root)
+                if expected_hash:
+                    self.verify_hash(download, expected_hash)
+                download.replace(archive_path)
+            else:
+                note(f"{name}: archive already downloaded")
+            extracted = staging / "extracted"
+            extracted.mkdir()
+            extract_archive(archive_path, extracted)
+            error = self.package_error(extracted, info)
+            if error:
+                raise FetchError(error)
+            stamp_file.unlink(missing_ok=True)
+            if extract_dir.exists():
+                safe_rmtree(extract_dir, artifact_root)
+            extracted.rename(extract_dir)
         self.write_state(artifact_root, info, archive_name, url)
+        stamp_file.touch()
         self.prune_legacy_version_roots(artifact_root)
         note(f"{name}: installed v{version}")
 
@@ -1540,10 +1546,9 @@ class SdkArtifactFetcher:
             actual_hash = hash_file(archive_path).lower()
             if actual_hash != expected_hash:
                 return "hash-mismatch", f"{detail} hash mismatch", True
-        try:
-            self.validate_files(extract_dir, info)
-        except FetchError as exc:
-            return "invalid", str(exc), True
+        error = self.package_error(extract_dir, info)
+        if error:
+            return "invalid", error, True
         return "ok", detail, False
 
     def verify_hash(self, path: Path, expected_hash: str) -> None:
@@ -1555,12 +1560,15 @@ class SdkArtifactFetcher:
                 f"  actual:   {actual_hash}"
             )
 
-    def validate_files(self, extract_dir: Path, info: dict[str, Any]) -> None:
-        validation_files = info.get("ValidationFiles") or []
-        for value in validation_files:
+    def package_error(self, extract_dir: Path, info: dict[str, Any]) -> str | None:
+        for value in info.get("ValidationFiles") or []:
+            if not (extract_dir / str(value)).is_file():
+                return f"{info['Name']}: extracted package is missing {value}"
+        for value in info.get("Executables") or []:
             path = extract_dir / str(value)
-            if not path.exists():
-                raise FetchError(f"{info['Name']}: extracted package is missing {value}")
+            if not path.is_file() or not os.access(path, os.X_OK):
+                return f"{info['Name']}: extracted executable is missing or not executable: {value}"
+        return None
 
     def expected_state(self, info: dict[str, Any], archive_name: str, url: str) -> dict[str, Any]:
         return {
@@ -1640,4 +1648,9 @@ def extract_archive(archive_path: Path, extract_dir: Path) -> None:
     if archive_path.suffix.lower() != ".zip":
         raise FetchError(f"unsupported archive type: {archive_path}")
     with zipfile.ZipFile(archive_path) as archive:
-        archive.extractall(extract_dir)
+        for member in archive.infolist():
+            path = Path(archive.extract(member, extract_dir))
+            if os.name == "posix" and member.create_system == 3 and not member.is_dir():
+                execute = (member.external_attr >> 16) & 0o111
+                if execute:
+                    path.chmod(path.stat().st_mode | execute)

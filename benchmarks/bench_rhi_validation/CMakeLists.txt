@@ -1,0 +1,6 @@
+add_executable(bench_rhi_validation bench_rhi_validation.cpp rhi_validation_benchmarks.cpp rhi_validation_benchmarks.h)
+target_link_libraries(bench_rhi_validation PRIVATE RadRay::runtime RadRay::gpu_impl benchmark::benchmark)
+target_compile_definitions(bench_rhi_validation PRIVATE RADRAY_PROJECT_DIR="${RADRAY_SOURCE_ROOT}")
+radray_default_compile_flags(bench_rhi_validation)
+radray_optimize_flags_binary(bench_rhi_validation)
+radray_set_build_path(bench_rhi_validation)

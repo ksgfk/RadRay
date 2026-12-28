@@ -1,5 +1,5 @@
 #include <radray/runtime/vertex_input.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/validation.h>
 
 #include <algorithm>
 
@@ -23,6 +23,8 @@ bool ValidateVertexInputLayout(const VertexInput& input) noexcept {
     }
     return true;
 }
+
+#if RADRAY_RUNTIME_HAS_SHADER
 
 namespace {
 
@@ -107,5 +109,7 @@ bool ResolveVertexInputState(const VertexInput& meshInput, std::span<const shade
     output = std::move(candidate);
     return true;
 }
+
+#endif  // RADRAY_RUNTIME_HAS_SHADER
 
 }  // namespace radray

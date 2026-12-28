@@ -1,0 +1,204 @@
+#include <radray/gpu_impl/backend/swap_chain_d3d12.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <radray/gpu_impl/backend/d3d12_impl.h>
+#include <radray/gpu/swap_chain.h>
+#include <D3D12MemAlloc.h>
+#include <radray/logger.h>
+#include "d3d12_diagnostics.h"
+#include "../swap_chain.h"
+
+namespace radray::gpu::d3d12 {
+
+SwapChainResultCode GetPresentStatus(DeviceD3D12& device, HRESULT hr) noexcept {
+    if (device.MarkDeviceLost(hr, "DXGI swap chain")) return SwapChainResultCode::DeviceLost;
+    switch (hr) {
+        case S_OK: return SwapChainResultCode::Ok;
+        case DXGI_STATUS_OCCLUDED:
+        case DXGI_ERROR_WAS_STILL_DRAWING: return SwapChainResultCode::NotReady;
+        case DXGI_ERROR_ACCESS_LOST: return SwapChainResultCode::SurfaceLost;
+        case DXGI_STATUS_MODE_CHANGED: return SwapChainResultCode::OutOfDate;
+        case DXGI_ERROR_INVALID_CALL: return SwapChainResultCode::InvalidArgument;
+        case DXGI_ERROR_UNSUPPORTED:
+        case E_NOINTERFACE: return SwapChainResultCode::Unsupported;
+        default: return SwapChainResultCode::Error;
+    }
+}
+
+namespace {
+
+template <class T>
+T Quantize(float value, double scale) noexcept {
+    return static_cast<T>(std::clamp(std::round(value * scale), 0.0, static_cast<double>(std::numeric_limits<T>::max())));
+}
+
+}  // namespace
+
+DXGI_FORMAT GetSwapChainBufferFormat(SwapChainFormat requested) noexcept {
+    const auto format = gpu::detail::GetSwapChainTextureFormat(requested);
+    return format == TextureFormat::RGBA8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_UNORM : MapType(format);
+}
+
+DXGI_COLOR_SPACE_TYPE GetDxgiSwapChainColorSpace(SwapChainFormat format) noexcept {
+    switch (format) {
+        case SwapChainFormat::BT709_G10_16BIT: return DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        case SwapChainFormat::BT2020_G2084_10BIT: return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        default: return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+}
+
+SwapChainExtensionD3D12::SwapChainExtensionD3D12(DeviceD3D12* device) noexcept : _device(device) {}
+
+SwapChainSurfaceSupport SwapChainExtensionD3D12::QuerySurfaceSupport(CommandQueue* queue, const NativeSurfaceHandle& surface) const noexcept {
+    if (_device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+    if (!surface.IsValid()) return {.Status = SwapChainResultCode::InvalidArgument};
+    if (surface.Type != NativeSurfaceType::Win32 || queue->GetQueueType() != QueueType::Direct)
+        return {.Status = SwapChainResultCode::Unsupported};
+    if (!IsWindow(static_cast<HWND>(const_cast<void*>(surface.Handle)))) return {.Status = SwapChainResultCode::SurfaceLost};
+    return {.Status = SwapChainResultCode::Ok, .CanPresent = true};
+}
+
+SwapChainCreateResult SwapChainExtensionD3D12::CreateSwapChain(const SwapChainDescriptor& requested) noexcept {
+    const auto support = QuerySurfaceSupport(requested.PresentQueue, requested.Surface);
+    if (!support.CanPresent) return {.Status = support.Status, .NativeStatusCode = support.NativeStatusCode};
+    const auto hwnd = static_cast<HWND>(const_cast<void*>(requested.Surface.Handle));
+    RECT rect{};
+    if (!GetClientRect(hwnd, &rect)) return {.Status = SwapChainResultCode::SurfaceLost};
+    if (IsIconic(hwnd) || rect.right == rect.left || rect.bottom == rect.top) return {.Status = SwapChainResultCode::NotReady};
+
+    auto desc = requested;
+    desc.D3D12 = requested.D3D12.value_or(D3D12SwapChainDescriptor{});
+    desc.D3D12->AllowTearing &= _device->IsAllowTearing;
+    DXGI_SWAP_CHAIN_DESC1 native{};
+    native.Width = desc.Width;
+    native.Height = desc.Height;
+    native.Format = GetSwapChainBufferFormat(desc.Format);
+    native.SampleDesc.Count = 1;
+    native.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+    native.BufferCount = desc.BackBufferCount;
+    native.Scaling = desc.D3D12->Scaling == SwapChainScaling::Stretch ? DXGI_SCALING_STRETCH : DXGI_SCALING_NONE;
+    native.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    native.Flags = (desc.D3D12->AllowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
+                   (desc.D3D12->FrameLatencyWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
+    ComPtr<IDXGISwapChain1> first;
+    auto hr = _device->DxgiFactory->CreateSwapChainForHwnd(CastD3D12Object(desc.PresentQueue)->Queue.Get(), hwnd, &native, nullptr, nullptr, &first);
+    if (FAILED(hr)) {
+        const auto status = GetPresentStatus(*_device, hr);
+        return {.Status = status == SwapChainResultCode::InvalidArgument && desc.D3D12->Scaling == SwapChainScaling::OneToOne ? SwapChainResultCode::Unsupported : status, .NativeStatusCode = hr};
+    }
+    hr = _device->DxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    if (FAILED(hr)) return {.Status = GetPresentStatus(*_device, hr), .NativeStatusCode = hr};
+    ComPtr<IDXGISwapChain3> nativeChain;
+    hr = first.As(&nativeChain);
+    if (FAILED(hr)) return {.Status = GetPresentStatus(*_device, hr), .NativeStatusCode = hr};
+    auto chain = make_unique<SwapChainD3D12>(_device, std::move(nativeChain), desc);
+    hr = chain->Initialize();
+    if (FAILED(hr)) return {.Status = GetPresentStatus(*_device, hr), .NativeStatusCode = hr};
+    return {.Status = SwapChainResultCode::Ok, .Value = std::move(chain)};
+}
+
+SwapChainD3D12::SwapChainD3D12(DeviceD3D12* device, ComPtr<IDXGISwapChain3> swapchain, const SwapChainDescriptor& desc) noexcept
+    : Device(device), Swapchain(std::move(swapchain)), Desc(desc) {}
+
+HRESULT SwapChainD3D12::Initialize() noexcept {
+    if (Desc.D3D12->FrameLatencyWaitable) {
+        auto hr = Swapchain->SetMaximumFrameLatency(Desc.D3D12->MaxFrameLatency);
+        if (FAILED(hr)) return hr;
+        FrameLatencyEvent = Swapchain->GetFrameLatencyWaitableObject();
+        if (!FrameLatencyEvent) return E_FAIL;
+    }
+    return CreateImages(Desc, false);
+}
+
+HRESULT SwapChainD3D12::CreateImages(const SwapChainDescriptor& desc, bool clearMetadata) noexcept {
+    UINT support{};
+    const auto color = GetDxgiSwapChainColorSpace(desc.Format);
+    auto hr = Swapchain->CheckColorSpaceSupport(color, &support);
+    if (FAILED(hr)) return hr;
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return DXGI_ERROR_UNSUPPORTED;
+    hr = Swapchain->SetColorSpace1(color);
+    if (FAILED(hr)) return hr;
+    Images.reserve(desc.BackBufferCount);
+    for (uint32_t i = 0; i < desc.BackBufferCount; ++i) {
+        ComPtr<ID3D12Resource> resource;
+        hr = Swapchain->GetBuffer(i, IID_PPV_ARGS(&resource));
+        if (FAILED(hr)) return hr;
+        auto image = make_unique<TextureD3D12>(Device, std::move(resource), ComPtr<D3D12MA::Allocation>{});
+        image->Dimension = TextureDimension::Dim2D;
+        image->Format = gpu::detail::GetSwapChainTextureFormat(desc.Format);
+        image->Memory = MemoryType::DeviceLocal;
+        image->Usage = TextureUse::CopySource | TextureUse::CopyDestination | TextureUse::RenderTarget;
+        if (!(image->RawDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) image->Usage |= TextureUse::Resource;
+        image->Hints = ResourceHint::External;
+        image->SetDebugName(radray::format("SwapChain_BackBuffer_{}", i));
+        Images.push_back(std::move(image));
+    }
+    return desc.HdrMetadata || clearMetadata ? ApplyHdrMetadata(desc.HdrMetadata) : S_OK;
+}
+
+SwapChainD3D12::~SwapChainD3D12() noexcept { Destroy(); }
+bool SwapChainD3D12::IsValid() const noexcept { return Swapchain != nullptr; }
+void SwapChainD3D12::Destroy() noexcept {
+    if (!Swapchain) return;
+    detail::DiagnosticTopologyScope change{Device->Diagnostics};
+    Images.clear();
+    Swapchain.Reset();
+    if (FrameLatencyEvent) CloseHandle(std::exchange(FrameLatencyEvent, nullptr));
+}
+void SwapChainD3D12::SetDebugName(std::string_view name) noexcept {
+    Swapchain->SetPrivateData(WKPDID_D3DDebugObjectName, static_cast<UINT>(name.size()), name.data());
+}
+uint32_t SwapChainD3D12::GetBackBufferCount() const noexcept { return static_cast<uint32_t>(Images.size()); }
+DXGI_HDR_METADATA_HDR10 EncodeHdr10Metadata(const HdrMetadataDescriptor& meta) noexcept {
+    DXGI_HDR_METADATA_HDR10 native{};
+    const auto set = [](UINT16(&xy)[2], ChromaticityCoord p) { xy[0] = Quantize<UINT16>(p.X, 50000); xy[1] = Quantize<UINT16>(p.Y, 50000); };
+    set(native.RedPrimary, meta.RedPrimary);
+    set(native.GreenPrimary, meta.GreenPrimary);
+    set(native.BluePrimary, meta.BluePrimary);
+    set(native.WhitePoint, meta.WhitePoint);
+    native.MaxMasteringLuminance = Quantize<UINT>(meta.MaxMasteringLuminance, 1);
+    native.MinMasteringLuminance = Quantize<UINT>(meta.MinMasteringLuminance, 10000);
+    native.MaxContentLightLevel = Quantize<UINT16>(meta.MaxContentLightLevel, 1);
+    native.MaxFrameAverageLightLevel = Quantize<UINT16>(meta.MaxFrameAverageLightLevel, 1);
+    return native;
+}
+
+HRESULT SwapChainD3D12::ApplyHdrMetadata(const std::optional<HdrMetadataDescriptor>& metadata) noexcept {
+    ComPtr<IDXGISwapChain4> chain;
+    const auto hr = Swapchain.As(&chain);
+    if (FAILED(hr)) return hr;
+    // NONE clears the HDR10 payload independently of the color space selected by SetColorSpace1.
+    if (!metadata) return chain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+    auto native = EncodeHdr10Metadata(*metadata);
+    return chain->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(native), &native);
+}
+
+Nullable<Texture*> SwapChainD3D12::GetCurrentBackBuffer() const noexcept {
+    if (!IsValid() || Images.empty()) return nullptr;
+    const auto index = Swapchain->GetCurrentBackBufferIndex();
+    return index < Images.size() && Images[index]->IsValid() ? Images[index].get() : nullptr;
+}
+
+SwapChainAcquireResult SwapChainD3D12::Acquire(const SwapChainAcquireDescriptor&) noexcept {
+    if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+    const auto index = Swapchain->GetCurrentBackBufferIndex();
+    if (index >= Images.size()) return {.Status = SwapChainResultCode::Error};
+    auto* backBuffer = Images[index].get();
+    return {.Status = SwapChainResultCode::Ok, .BackBuffer = backBuffer, .BackBufferIndex = index};
+}
+
+SwapChainPresentResult SwapChainD3D12::Present(const SwapChainPresentDescriptor& desc) noexcept {
+    if (Device->IsDeviceLost()) return {.Status = SwapChainResultCode::DeviceLost};
+    auto options = desc.D3D12.value_or(D3D12PresentOptions{});
+    const UINT interval = options.TestOnly || !Desc.Vsync ? 0 : 1;
+    const UINT flags = options.TestOnly ? DXGI_PRESENT_TEST : ((options.AllowTearing && !interval && Desc.D3D12->AllowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0) | (options.DoNotWait ? DXGI_PRESENT_DO_NOT_WAIT : 0));
+    const auto hr = Swapchain->Present(interval, flags);
+    const auto status = GetPresentStatus(*Device, hr);
+    detail::FlushDiagnostics(Device->Diagnostics);
+    return {.Status = status, .NativeStatusCode = hr};
+}
+
+}  // namespace radray::gpu::d3d12

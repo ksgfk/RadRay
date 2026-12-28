@@ -1,10 +1,12 @@
 #include <radray/runtime/gpu_resource.h>
+#include <radray/profiler.h>
 
 #include <algorithm>
 #include <limits>
 
 #include <radray/runtime/rdg.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/capabilities.h>
+#include <radray/gpu/validation.h>
 
 #include <radray/logger.h>
 
@@ -19,8 +21,8 @@ bool CanAllocateDeviceUpload(const gpu::Device& device, uint64_t size) noexcept 
 }
 
 Nullable<IntrusivePtr<GpuBuffer>> GpuBuffer::Create(gpu::Device& device, const GpuBufferDescriptor& desc) {
-    const auto& limits = device.GetCapabilities().Limits;
-    if (!desc.Size || (limits.MaxBufferSize && desc.Size > limits.MaxBufferSize) ||
+    const uint64_t maxBufferSize = device.GetCapability(gpu::capabilities::MaxBufferSize);
+    if (!desc.Size || (maxBufferSize && desc.Size > maxBufferSize) ||
         (desc.Usage & (gpu::BufferUse::MapRead | gpu::BufferUse::MapWrite))) return nullptr;
     const bool local = desc.Memory == GpuBufferMemory::DeviceLocal;
     gpu::BufferDescriptor native{.Size = desc.Size,
@@ -46,24 +48,28 @@ Nullable<IntrusivePtr<GpuBuffer>> GpuBuffer::Create(gpu::Device& device, const G
     if (local) return IntrusivePtr<GpuBuffer>{new GpuBuffer{desc, buffer.Release(), nullptr, 1}};
     auto* mapped = static_cast<byte*>(buffer->GetMappedData().Get());
     if (!mapped) return nullptr;
-    auto alignment = std::max<uint64_t>(1, limits.HostCoherentAtomSize);
-    if (desc.Usage.HasFlag(gpu::BufferUse::CBuffer)) alignment = std::max(alignment, limits.CBufferOffsetAlignment);
-    if (desc.Usage.HasFlag(gpu::BufferUse::Resource)) alignment = std::max({alignment, limits.StorageBufferOffsetAlignment, limits.TexelBufferOffsetAlignment});
-    if (desc.Usage.HasFlag(gpu::BufferUse::CopySource)) alignment = std::max(alignment, limits.BufferCopyOffsetAlignment);
+    auto alignment = std::max<uint64_t>(1, device.GetCapability(gpu::capabilities::HostCoherentAtomSize));
+    if (desc.Usage.HasFlag(gpu::BufferUse::CBuffer)) alignment = std::max(alignment, device.GetCapability(gpu::capabilities::CBufferOffsetAlignment));
+    if (desc.Usage.HasFlag(gpu::BufferUse::Resource)) {
+        alignment = std::max({alignment,
+                              device.GetCapability(gpu::capabilities::StorageBufferOffsetAlignment),
+                              device.GetCapability(gpu::capabilities::TexelBufferOffsetAlignment)});
+    }
+    if (desc.Usage.HasFlag(gpu::BufferUse::CopySource)) alignment = std::max(alignment, device.GetCapability(gpu::capabilities::BufferCopyOffsetAlignment));
     if (desc.Usage.HasFlag(gpu::BufferUse::Indirect) || desc.Usage.HasFlag(gpu::BufferUse::Index)) alignment = std::max<uint64_t>(alignment, 4);
     return IntrusivePtr<GpuBuffer>{new GpuBuffer{desc, buffer.Release(), mapped, alignment}};
 }
 
 GpuBuffer::GpuBuffer(const GpuBufferDescriptor& desc, unique_ptr<gpu::Buffer> buffer, Nullable<byte*> mapped, uint64_t alignment) noexcept
     : _desc(desc), _buffer(std::move(buffer)), _mapped(mapped), _alignment(alignment),
-      _submittedState(mapped ? gpu::BufferState::HostWrite : gpu::BufferState::Common) {}
+      _submittedState(mapped ? gpu::BufferSyncState::HostWrite() : gpu::BufferSyncState::Common()) {}
 
 GpuBuffer::~GpuBuffer() noexcept = default;
 gpu::Buffer* GpuBuffer::GetBuffer() const noexcept { return _buffer.get(); }
 const GpuBufferDescriptor& GpuBuffer::GetDesc() const noexcept { return _desc; }
 
-gpu::BufferStates GpuBuffer::GetSubmittedState() const noexcept { return _submittedState; }
-void GpuBuffer::CommitSubmittedState(gpu::BufferStates state) noexcept { _submittedState = state; }
+gpu::BufferSyncState GpuBuffer::GetSubmittedState() const noexcept { return _submittedState; }
+void GpuBuffer::CommitSubmittedState(gpu::BufferSyncState state) noexcept { _submittedState = state; }
 RDGBufferHandle ImportPersistentBorrowed(RDGBuilder& graph, GpuBuffer& buffer) { return graph.ImportPersistentBorrowed(buffer); }
 RDGBufferHandle ImportPersistentOwned(RDGBuilder& graph, const IntrusivePtr<GpuBuffer>& buffer) { return graph.ImportPersistentOwned(buffer); }
 
@@ -117,7 +123,7 @@ Nullable<IntrusivePtr<GpuTexture>> GpuTexture::Create(gpu::Device& device, const
 }
 
 GpuTexture::GpuTexture(const GpuTextureDescriptor& desc, unique_ptr<gpu::Texture> texture, unique_ptr<gpu::TextureView> view) noexcept
-    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)) {}
+    : _desc(desc), _texture(std::move(texture)), _defaultView(std::move(view)), _submittedStates(_texture->GetDesc()) {}
 
 GpuTexture::~GpuTexture() noexcept = default;
 gpu::Texture* GpuTexture::GetTexture() const noexcept { return _texture.get(); }
@@ -132,20 +138,36 @@ Nullable<gpu::TextureView*> GpuTexture::GetOrCreateView(gpu::Device& device, con
     const auto range = gpu::NormalizeSubresourceRange(desc, canonical.Range);
     if (!range) return nullptr;
     canonical.Range = *range;
-    if (_defaultView && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
-        _defaultView->GetDesc().Range == canonical.Range) return _defaultView.get();
     std::lock_guard lock{_viewMutex};
-    for (const auto& [existing, view] : _viewCache) {
-        if (existing == canonical) return view.get();
+    if (_defaultView && canonical.PixelLocalLayout == gpu::TextureLayout::Undefined && canonical.Usage == gpu::TextureViewUsage::Resource && canonical.Dim == desc.Dim && canonical.Format == desc.Format &&
+        _defaultView->GetDesc().Range == canonical.Range) {
+        RADRAY_PROFILE_COUNTER_INC(_viewHits);
+        RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Hits", static_cast<int64_t>(_viewHits));
+        return _defaultView.get();
     }
-    auto view = device.CreateTextureView({_texture.get(), canonical.Dim, canonical.Format, canonical.Range, canonical.Usage});
+    for (const auto& [existing, view] : _viewCache) {
+        if (existing == canonical) {
+            RADRAY_PROFILE_COUNTER_INC(_viewHits);
+            RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Hits", static_cast<int64_t>(_viewHits));
+            return view.get();
+        }
+    }
+    RADRAY_PROFILE_COUNTER_INC(_viewMisses);
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Misses", static_cast<int64_t>(_viewMisses));
+    auto view = device.CreateTextureView({_texture.get(), canonical.Dim, canonical.Format, canonical.Range, canonical.Usage, canonical.PixelLocalLayout});
     if (!view) return nullptr;
-    return _viewCache.emplace_back(canonical, view.Release()).second.get();
+    auto* result = _viewCache.emplace_back(canonical, view.Release()).second.get();
+    RADRAY_PROFILE_COUNTER_INC(_viewCreates);
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Creates", static_cast<int64_t>(_viewCreates));
+    RADRAY_PROFILE_PLOT("RadRay.GpuTexture.Views.Entries", static_cast<int64_t>(_viewCache.size()));
+    return result;
 }
 const GpuTextureDescriptor& GpuTexture::GetDesc() const noexcept { return _desc; }
 
-gpu::TextureState GpuTexture::GetSubmittedState() const noexcept { return _submittedState; }
-void GpuTexture::CommitSubmittedState(gpu::TextureState state) noexcept { _submittedState = state; }
+TextureStateTable& GpuTexture::GetSubmittedStates() noexcept { return _submittedStates; }
+const TextureStateTable& GpuTexture::GetSubmittedStates() const noexcept { return _submittedStates; }
+std::optional<gpu::TextureSyncState> GpuTexture::GetSubmittedState() const noexcept { return _submittedStates.UniformState(); }
+void GpuTexture::CommitSubmittedState(gpu::TextureSyncState state) noexcept { _submittedStates.SetAll({state, state.IsDefined()}); }
 RDGTextureHandle ImportPersistentBorrowed(RDGBuilder& graph, GpuTexture& texture) { return graph.ImportPersistentBorrowed(texture); }
 RDGTextureHandle ImportPersistentOwned(RDGBuilder& graph, const IntrusivePtr<GpuTexture>& texture) { return graph.ImportPersistentOwned(texture); }
 

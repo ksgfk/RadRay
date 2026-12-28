@@ -6,7 +6,6 @@
 #include <atomic>
 #include <mutex>
 
-// 诊断契约见 docs/architecture/render-rhi.md。
 namespace radray::gpu::d3d12::detail {
 
 static LogLevel _MapD3D12ValidationLogLevel(D3D12_MESSAGE_SEVERITY severity) noexcept {
@@ -432,7 +431,7 @@ static void _ReleaseDiagnosticChannel(const shared_ptr<DiagnosticState>& channel
 }
 
 static shared_ptr<DiagnosticState> _AcquireDiagnosticChannel(
-    DiagnosticContext& context, const shared_ptr<DiagnosticReceiver>& receiver, ComPtr<ID3D12InfoQueue> queue,
+    DiagnosticContext& context, const shared_ptr<DiagnosticReceiver>& receiver, const ComPtr<ID3D12InfoQueue>& queue,
     Nullable<ID3D12InfoQueue1*> callbackQueue, GUID producer = {}) {
     std::lock_guard change{context.CollectionMutex};
     auto channel = make_shared<DiagnosticState>(context);
@@ -583,7 +582,7 @@ Nullable<shared_ptr<DiagnosticSession>> CreateDiagnosticSession(const DXGIFactor
 }
 
 Nullable<shared_ptr<DiagnosticChannel>> AttachDiagnosticChannel(
-    const shared_ptr<DiagnosticSession>& session, ComPtr<ID3D12InfoQueue> queue, Nullable<ID3D12InfoQueue1*> callbackQueue) {
+    const shared_ptr<DiagnosticSession>& session, const ComPtr<ID3D12InfoQueue>& queue, Nullable<ID3D12InfoQueue1*> callbackQueue) {
     auto state = _AcquireDiagnosticChannel(_Context(session->Context), session->Receiver, queue, callbackQueue);
     if (!state) return nullptr;
     auto channel = make_shared<DiagnosticChannel>();

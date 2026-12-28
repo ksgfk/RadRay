@@ -11,34 +11,27 @@
 #include <span>
 
 #include <radray/enum_flags.h>
+#include <radray/platform.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
-#ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/platform/win32_headers.h>
-#define VK_USE_PLATFORM_WIN32_KHR
-#elif RADRAY_PLATFORM_APPLE
-#define VK_USE_PLATFORM_METAL_EXT
-#else
-#error "unknown platform"
-#endif
+#ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
+#endif
 #include <vulkan/vulkan.h>
 #include <volk.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(push, 1)
 #endif
 #include <vk_mem_alloc.h>
-#ifdef __clang__
+#if defined(RADRAY_COMPILER_CLANG)
 #pragma clang diagnostic pop
-#endif
-#ifdef _MSC_VER
+#elif defined(RADRAY_COMPILER_MSVC)
 #pragma warning(pop)
 #endif
 
@@ -54,6 +47,7 @@ struct DeviceFeaturesVulkan {
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
     VkBool32 RectangularLines{};
+    VkBool32 ShaderDemoteToHelperInvocation{};
 
     bool SupportsNarrowQuadrilateralLines(bool strictLines) const noexcept;
 };
@@ -73,18 +67,37 @@ struct FeatureRequestsVulkan {
     FeatureRequirementVulkan FillModeNonSolid{};
     FeatureRequirementVulkan IndependentBlend{};
     FeatureRequirementVulkan DualSrcBlend{};
+    FeatureRequirementVulkan SampleRateShading{};
     FeatureRequirementVulkan MultiDrawIndirect{};
+    FeatureRequirementVulkan DrawIndirectCount{};
     FeatureRequirementVulkan DrawIndirectFirstInstance{};
     FeatureRequirementVulkan SamplerAnisotropy{};
     FeatureRequirementVulkan VertexPipelineStoresAndAtomics{};
     FeatureRequirementVulkan FragmentStoresAndAtomics{};
     FeatureRequirementVulkan ShaderStorageImageWriteWithoutFormat{};
+    FeatureRequirementVulkan ShaderInt16{};
+    FeatureRequirementVulkan ShaderInt64{};
+    FeatureRequirementVulkan ShaderSampledImageArrayDynamicIndexing{};
+    FeatureRequirementVulkan ShaderStorageBufferArrayDynamicIndexing{};
+    FeatureRequirementVulkan StorageBuffer16BitAccess{};
     FeatureRequirementVulkan TimelineSemaphore{};
     FeatureRequirementVulkan SamplerMirrorClampToEdge{};
     FeatureRequirementVulkan SamplerFilterMinmax{};
+    FeatureRequirementVulkan Multiview{};
     FeatureRequirementVulkan ImagelessFramebuffer{};
     FeatureRequirementVulkan SeparateDepthStencilLayouts{};
+    FeatureRequirementVulkan ShaderFloat16{};
+    FeatureRequirementVulkan ShaderInt8{};
+    FeatureRequirementVulkan StorageBuffer8BitAccess{};
+    FeatureRequirementVulkan ShaderBufferInt64Atomics{};
+    FeatureRequirementVulkan ShaderSharedInt64Atomics{};
+    FeatureRequirementVulkan ShaderSampledImageArrayNonUniformIndexing{};
+    FeatureRequirementVulkan ShaderStorageBufferArrayNonUniformIndexing{};
+    FeatureRequirementVulkan RuntimeDescriptorArray{};
+    FeatureRequirementVulkan DescriptorBindingPartiallyBound{};
+    FeatureRequirementVulkan DescriptorBindingVariableDescriptorCount{};
     FeatureRequirementVulkan RectangularLines{};
+    FeatureRequirementVulkan ShaderDemoteToHelperInvocation{};
 };
 
 struct FeatureSelectionVulkan {
@@ -95,7 +108,8 @@ struct FeatureSelectionVulkan {
 
 class FeatureChainVulkan {
 public:
-    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}, bool queryLineRasterization = false) noexcept;
+    explicit FeatureChainVulkan(const DeviceFeaturesVulkan& features = {}, bool queryLineRasterization = false,
+                                bool queryDemoteToHelperInvocation = false) noexcept;
     FeatureChainVulkan(const FeatureChainVulkan&) = delete;
     FeatureChainVulkan& operator=(const FeatureChainVulkan&) = delete;
 
@@ -107,6 +121,7 @@ public:
     VkPhysicalDeviceVulkan11Features Vulkan11{};
     VkPhysicalDeviceVulkan12Features Vulkan12{};
     VkPhysicalDeviceLineRasterizationFeaturesEXT LineRasterization{};
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT ShaderDemoteToHelperInvocation{};
 };
 
 FeatureRequestsVulkan GetRhiFeatureRequestsVulkan() noexcept;
@@ -126,7 +141,7 @@ uint32_t GetTextureCopyBytesPerPixelVulkan(TextureFormat format, TextureAspects 
 bool IsBufferImageTransferSupported(const TextureDescriptor& texture, const TextureRegion2D& image, uint64_t bufferOffset,
                                     VkQueueFlags flags, VkExtent3D granularity) noexcept;
 TextureFormatBlockInfo GetTextureCopyBlockInfoVulkan(TextureFormat format, TextureAspects aspects) noexcept;
-VkPipelineStageFlags ResolveShaderPipelineStagesVulkan(VkPipelineStageFlags stages, ShaderStages shaders, VkQueueFlags queueFlags) noexcept;
+bool AreAccessFlagsSupportedVulkan(VkPipelineStageFlags stages, VkAccessFlags access) noexcept;
 bool ArePipelineStagesSupportedVulkan(VkPipelineStageFlags stages, VkQueueFlags queueFlags) noexcept;
 VkPipelineStageFlagBits MapType(QueryPipelineStage stage) noexcept;
 
@@ -236,27 +251,27 @@ struct VulkanObjectTrait<VkCommandPool> {
 };
 
 template <typename T, typename TAllocator, typename TFunc, typename... Args>
-requires std::invocable<TFunc, Args..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, Args..., uint32_t*, T*>, void>
-auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&&... args) noexcept {
+requires std::invocable<TFunc, const Args&..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, const Args&..., uint32_t*, T*>, void>
+auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, const Args&... args) noexcept {
     uint32_t count = 0;
-    f(std::forward<Args>(args)..., &count, nullptr);
+    f(args..., &count, nullptr);
     out.clear();
     if (count == 0) {
         return;
     }
     out.resize(count);
-    f(std::forward<Args>(args)..., &count, out.data());
+    f(args..., &count, out.data());
     out.resize(count);
     return;
 }
 
 template <typename T, typename TAllocator, typename TFunc, typename... Args>
-requires std::invocable<TFunc, Args..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, Args..., uint32_t*, T*>, VkResult>
-auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&&... args) noexcept -> VkResult {
+requires std::invocable<TFunc, const Args&..., uint32_t*, T*> && std::is_same_v<std::invoke_result_t<TFunc, const Args&..., uint32_t*, T*>, VkResult>
+auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, const Args&... args) noexcept -> VkResult {
     uint32_t count = 0;
     VkResult err;
     do {
-        err = f(std::forward<Args>(args)..., &count, nullptr);
+        err = f(args..., &count, nullptr);
         if (err != VK_SUCCESS) {
             return err;
         }
@@ -265,7 +280,7 @@ auto EnumerateVectorFromVkFunc(std::vector<T, TAllocator>& out, TFunc&& f, Args&
             return VK_SUCCESS;
         }
         out.resize(count);
-        err = f(std::forward<Args>(args)..., &count, out.data());
+        err = f(args..., &count, out.data());
     } while (err == VK_INCOMPLETE);
     if (err == VK_SUCCESS) out.resize(count);
     return err;
@@ -286,13 +301,12 @@ std::optional<VkSurfaceFormatKHR> SelectSurfaceFormat(VkPhysicalDevice gpu, VkSu
 
 VkImageAspectFlags ImageFormatToAspectFlags(VkFormat v) noexcept;
 
+VkAccessFlags AccessToVulkan(AccessFlags access) noexcept;
 VkPipelineStageFlags PipelineStagesToVulkan(PipelineStages stages) noexcept;
-VkAccessFlags BufferStateToAccessFlags(BufferStates v) noexcept;
-VkPipelineStageFlags BufferStateToPipelineStageFlags(BufferStates v) noexcept;
 
-VkAccessFlags TextureStateToAccessFlags(TextureStates v) noexcept;
-VkPipelineStageFlags TextureStateToPipelineStageFlags(TextureStates v, bool isSrc) noexcept;
-VkImageLayout TextureStateToLayout(TextureStates v, TextureFormat format = TextureFormat::UNKNOWN, TextureAspect aspect = TextureAspect::Auto, bool separate = false) noexcept;
+VkImageLayout TextureLayoutToVulkan(TextureLayout layout, TextureFormat format, TextureAspect aspect, bool separate) noexcept;
+VkImageLayout MapPixelLocalLayout(const TextureViewDescriptor& desc, TextureAspects aspects) noexcept;
+
 VkImageLayout TextureViewUsageToLayout(TextureViewUsage v) noexcept;
 
 VkQueueFlags MapType(QueueType v) noexcept;
@@ -314,9 +328,9 @@ VkCompareOp MapType(CompareFunction v) noexcept;
 VkStencilOpState MapType(StencilFaceState v, uint32_t readMask, uint32_t writeMask) noexcept;
 VkStencilOp MapType(StencilOperation v) noexcept;
 struct BlendComponentVulkan {
-    VkBlendOp op;
-    VkBlendFactor src;
-    VkBlendFactor dst;
+    VkBlendOp Op;
+    VkBlendFactor Src;
+    VkBlendFactor Dst;
 };
 BlendComponentVulkan MapType(BlendComponent v) noexcept;
 VkBlendOp MapType(BlendOperation v) noexcept;
@@ -326,7 +340,6 @@ VkIndexType MapIndexType(uint32_t v) noexcept;
 VkFilter MapTypeFilter(FilterMode v) noexcept;
 VkSamplerMipmapMode MapTypeMipmapMode(FilterMode v) noexcept;
 VkSamplerAddressMode MapType(AddressMode v) noexcept;
-VkPresentModeKHR MapType(PresentMode v) noexcept;
 
 }  // namespace radray::gpu::vulkan
 

@@ -1,7 +1,5 @@
 #pragma once
 
-// 帧循环与所有权契约见 docs/architecture/runtime.md。
-
 #include <span>
 
 namespace radray {
@@ -28,6 +26,7 @@ public:
     virtual void Wait(FrameSlot& slot) noexcept = 0;
     // 调度器在 Wait 返回后、命令与帧对象回收前发布本槽的完成结果。
     virtual void OnSlotRetired(FrameSlot& slot, bool deviceLost) noexcept;
+
 };
 
 }  // namespace radray

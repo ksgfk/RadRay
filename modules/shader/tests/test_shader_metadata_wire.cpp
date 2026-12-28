@@ -1,140 +1,125 @@
 #include <radray/shader/shader_compiler_contract.h>
 
-#include <algorithm>
-#include <limits>
+#include "metadata_fixture.h"
+
+#include <cstring>
+#include <span>
+
 #include <gtest/gtest.h>
+#include <radray/platform.h>
+#include <radray/shader/shader_artifact.h>
+#include <radray/types.h>
+
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <objidl.h>                // IWYU pragma: keep
+#endif
+#include <dxc/radray_metadata.h>
 
 namespace radray::shader {
 namespace {
 
-template <typename T>
-void CheckRecordBounds(uint32_t size, uint32_t packedOffset, uint32_t usedBits) {
-    T record{};
-    ASSERT_EQ(GetShaderMetadataRecordSize(record), size);
-    vector<byte> encoded(size, byte{0xa5});
-    ASSERT_TRUE(EncodeShaderMetadataRecord(record, encoded));
-    T output{};
-    ASSERT_TRUE(DecodeShaderMetadataRecord(encoded, output));
-    vector<byte> before(size);
-    ASSERT_TRUE(EncodeShaderMetadataRecord(output, before));
-    for (uint32_t length = 0; length < size; ++length) {
-        EXPECT_FALSE(DecodeShaderMetadataRecord(std::span<const byte>{encoded}.first(length), output));
-        vector<byte> destination(length, byte{0xa5});
-        EXPECT_FALSE(EncodeShaderMetadataRecord(record, destination));
-        EXPECT_TRUE(std::all_of(destination.begin(), destination.end(), [](byte value) { return value == byte{0xa5}; }));
+void ExpectRejected(std::span<const byte> blob, const ShaderArtifactDecodeOptions& options) {
+    WireMetadataEnvelope output;
+    output.StageMask = 0x80;
+    EXPECT_FALSE(DecodeShaderMetadataEnvelope(blob, output));
+    EXPECT_EQ(output.StageMask, 0x80);
+    EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, options.Target, options.ExpectedGpuArtifact));
+    EXPECT_FALSE(DecodeShaderArtifact(blob, options).Succeeded());
+}
+
+TEST(ShaderMetadataWire, RequiresMatchingTargetAndGpuArtifact) {
+    for (auto target : {ShaderTarget::DXIL, ShaderTarget::SPIRV}) {
+        const auto blob = test::ReadMetadataFixture("compute", target);
+        WireMetadataEnvelope envelope;
+        ASSERT_TRUE(DecodeShaderMetadataEnvelope(blob, envelope));
+        EXPECT_TRUE(ValidateWireMetadataEnvelope(blob, target, envelope.GpuArtifact));
+        const auto other = target == ShaderTarget::DXIL ? ShaderTarget::SPIRV : ShaderTarget::DXIL;
+        EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, other, envelope.GpuArtifact));
+        EXPECT_FALSE(DecodeShaderArtifact(blob, {other, envelope.GpuArtifact, kShaderToolchainIdentity}).Succeeded());
+        envelope.GpuArtifact.Bytes.back() ^= 1;
+        EXPECT_FALSE(ValidateWireMetadataEnvelope(blob, target, envelope.GpuArtifact));
+        EXPECT_FALSE(DecodeShaderArtifact(blob, {target, envelope.GpuArtifact, kShaderToolchainIdentity}).Succeeded());
     }
-    for (uint32_t bit = usedBits; bit < 32; ++bit) {
-        auto reserved = encoded;
-        reserved[packedOffset + bit / 8] |= static_cast<byte>(1u << (bit % 8));
-        EXPECT_FALSE(DecodeShaderMetadataRecord(reserved, output)) << "reserved bit " << bit;
-        vector<byte> after(size);
-        ASSERT_TRUE(EncodeShaderMetadataRecord(output, after));
-        EXPECT_EQ(before, after);
+}
+
+TEST(ShaderMetadataWire, RejectsTruncationAndTrailingData) {
+    auto blob = test::ReadMetadataFixture("nested_types", ShaderTarget::SPIRV);
+    WireMetadataEnvelope envelope;
+    ASSERT_TRUE(DecodeShaderMetadataEnvelope(blob, envelope));
+    const ShaderArtifactDecodeOptions options{ShaderTarget::SPIRV, envelope.GpuArtifact, kShaderToolchainIdentity};
+    for (uint32_t length : {0u, 7u, metadata::HeaderSize - 1, metadata::HeaderSize,
+                            envelope.EntryRecords.Offset, envelope.Bytecode.Offset, envelope.TotalSize - 1}) {
+        SCOPED_TRACE(length);
+        ExpectRejected(std::span{blob}.first(length), options);
     }
-    encoded.push_back(byte{});
-    EXPECT_FALSE(DecodeShaderMetadataRecord(encoded, output));
+    blob.push_back(byte{});
+    ExpectRejected(blob, options);
 }
 
-TEST(ShaderMetadataWire, RejectsTruncatedRecordsAndReservedBitsWithoutChangingOutput) {
-    CheckRecordBounds<ShaderArtifactEntryRecord>(20, 8, 8);
-    CheckRecordBounds<ShaderArtifactBindingRecord>(36, 16, 9);
-    CheckRecordBounds<ShaderArtifactTypeRecord>(44, 12, 16);
-    CheckRecordBounds<ShaderArtifactRootConstantRecord>(32, 24, 4);
-    CheckRecordBounds<ShaderArtifactVertexInputRecord>(20, 16, 5);
-    CheckRecordBounds<ShaderArtifactSamplerRecord>(20, 0, 23);
+TEST(ShaderMetadataWire, RejectsUnsupportedSchemasEvenWithValidReflectionDigest) {
+    auto blob = test::ReadMetadataFixture("compute", ShaderTarget::DXIL);
+    WireMetadataEnvelope envelope;
+    ASSERT_TRUE(DecodeShaderMetadataEnvelope(blob, envelope));
+    for (uint16_t schema : {uint16_t{10}, uint16_t{11}, uint16_t{kShaderMetadataSchemaVersion + 1}}) {
+        SCOPED_TRACE(schema);
+        std::memcpy(blob.data() + 4, &schema, sizeof(schema));
+        test::UpdateReflectionDigest(blob, envelope.Bytecode.Offset);
+        ExpectRejected(blob, {ShaderTarget::DXIL, envelope.GpuArtifact, kShaderToolchainIdentity});
+    }
 }
 
-TEST(ShaderMetadataWire, BindingEncodingPreservesFullWidthFieldsInLittleEndian) {
-    ShaderArtifactBindingRecord record{
-        .Name = {0x12345678, 0x90abcdef}, .Group = 0x10203040, .Binding = 0xfedcba98, .Type = 10, .Count = std::numeric_limits<uint32_t>::max(), .StageMask = 7, .Placement = 2, .SamplerIndex = 0x01020304, .TypeIndex = 0x05060708, .BufferByteSize = 0x0a0b0c0d};
-    const array<uint8_t, 36> expected{
-        0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90, 0x40, 0x30, 0x20, 0x10, 0x98, 0xba, 0xdc, 0xfe,
-        0x7a, 0x01, 0, 0, 0xff, 0xff, 0xff, 0xff, 4, 3, 2, 1, 8, 7, 6, 5, 0x0d, 0x0c, 0x0b, 0x0a};
-    array<byte, 36> encoded{};
-    ASSERT_TRUE(EncodeShaderMetadataRecord(record, encoded));
-    EXPECT_TRUE(std::equal(encoded.begin(), encoded.end(), expected.begin(), [](byte a, uint8_t b) { return std::to_integer<uint8_t>(a) == b; }));
-    ShaderArtifactBindingRecord decoded;
-    ASSERT_TRUE(DecodeShaderMetadataRecord(std::as_bytes(std::span{expected}), decoded));
-    EXPECT_EQ(decoded.Count, std::numeric_limits<uint32_t>::max());
-    EXPECT_EQ(decoded.Binding, record.Binding);
-    EXPECT_EQ(decoded.Name.Offset, record.Name.Offset);
-    EXPECT_EQ(decoded.Type, 10u);
-    EXPECT_EQ(decoded.StageMask, 7u);
-    EXPECT_EQ(decoded.Placement, 2u);
-    EXPECT_EQ(decoded.BufferByteSize, record.BufferByteSize);
+TEST(ShaderMetadataWire, RejectsInvalidHeaderAndSectionDirectory) {
+    const auto source = test::ReadMetadataFixture("layout_constants", ShaderTarget::SPIRV);
+    WireMetadataEnvelope envelope;
+    ASSERT_TRUE(DecodeShaderMetadataEnvelope(source, envelope));
+    const auto reject = [&](uint32_t offset, uint32_t word) {
+        SCOPED_TRACE(offset);
+        auto blob = source;
+        std::memcpy(blob.data() + offset, &word, sizeof(word));
+        test::UpdateReflectionDigest(blob, envelope.Bytecode.Offset);
+        ExpectRejected(blob, {ShaderTarget::SPIRV, envelope.GpuArtifact, kShaderToolchainIdentity});
+    };
+    const auto directory = [](metadata::Section id) {
+        return metadata::HeaderSize + metadata::DirectoryStride * static_cast<uint32_t>(id);
+    };
+    reject(0, kShaderDiscoveryWireMagic);
+    reject(8, envelope.TotalSize - 1);
+    reject(16, 0);
+    reject(20, metadata::FullReflection);
+    reject(120, 1);
+    reject(directory(metadata::Section::Module) + 4, 0);
+    reject(directory(metadata::Section::Type) + 4, envelope.BindingRecords.Offset);
+    reject(directory(metadata::Section::Binding) + 8, sizeof(metadata::Binding) - 4);
+    reject(directory(metadata::Section::Bytecode) + 4, envelope.TotalSize - 1);
+    reject(directory(metadata::Section::Bytecode) + 12, 0);
 }
 
-TEST(ShaderMetadataWire, MatrixArrayEncodingKeepsExplicitSpansAndShape) {
-    // Two column-major float3x3 matrices: accessed span 92, element span 44.
-    const array<uint8_t, 44> bytes{
-        0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0x5d, 0x36, 0, 0,
-        2, 0, 0, 0, 16, 0, 0, 0, 92, 0, 0, 0, 48, 0, 0, 0,
-        0xff, 0xff, 0xff, 0xff, 44, 0, 0, 0, 16, 0, 0, 0};
-    ShaderArtifactTypeRecord record;
-    ASSERT_TRUE(DecodeShaderMetadataRecord(std::as_bytes(std::span{bytes}), record));
-    EXPECT_EQ(record.Kind, uint32_t(ShaderTypeKind::Array));
-    EXPECT_EQ(record.ElementKind, uint32_t(ShaderTypeKind::Matrix));
-    EXPECT_EQ(record.ScalarKind, uint32_t(ShaderScalarKind::Float));
-    EXPECT_EQ(record.RowCount, 3u);
-    EXPECT_EQ(record.ColumnCount, 3u);
-    EXPECT_EQ(record.Flags, 0u);
-    EXPECT_EQ(record.Size, 92u);
-    EXPECT_EQ(record.ElementSize, 44u);
-    EXPECT_EQ(record.Stride, 48u);
-    EXPECT_EQ(record.MatrixStride, 16u);
-    array<byte, 44> encoded{};
-    ASSERT_TRUE(EncodeShaderMetadataRecord(record, encoded));
-    EXPECT_TRUE(std::equal(encoded.begin(), encoded.end(), bytes.begin(), [](byte a, uint8_t b) { return std::to_integer<uint8_t>(a) == b; }));
+TEST(ShaderMetadataWire, DetectsCorruptReflectionAndBytecode) {
+    const auto source = test::ReadMetadataFixture("nested_types", ShaderTarget::SPIRV);
+    WireMetadataEnvelope envelope;
+    ASSERT_TRUE(DecodeShaderMetadataEnvelope(source, envelope));
+    for (uint32_t offset : {56u, 104u, envelope.TypeRecords.Offset, envelope.Bytecode.End() - 1}) {
+        SCOPED_TRACE(offset);
+        auto blob = source;
+        blob[offset] ^= byte{1};
+        ExpectRejected(blob, {ShaderTarget::SPIRV, envelope.GpuArtifact, kShaderToolchainIdentity});
+    }
 }
 
-TEST(ShaderMetadataWire, SamplerFloatBitsAreNotQuantized) {
-    ShaderArtifactSamplerRecord record{.MagFilter = 1, .MinFilter = 1, .AddressModeU = 4, .MipLodBias = -0.125f, .AnisotropyEnable = 1, .MaxAnisotropy = 15.75f, .CompareEnable = 1, .CompareOp = 7, .MinLod = -0.0f, .MaxLod = 1000.0f, .BorderColor = 5, .ReductionMode = 2, .Flags = 1};
-    array<byte, 20> encoded{};
-    ASSERT_TRUE(EncodeShaderMetadataRecord(record, encoded));
-    ShaderArtifactSamplerRecord output;
-    ASSERT_TRUE(DecodeShaderMetadataRecord(encoded, output));
-    EXPECT_EQ(output, record);
-    EXPECT_EQ(encoded[15], byte{0x80});  // Preserve the IEEE sign of negative zero.
-}
-
-template <typename T, typename Mutate>
-void CheckEncoderRange(Mutate mutate) {
-    T record{};
-    mutate(record);
-    vector<byte> bytes(GetShaderMetadataRecordSize(record), byte{0xa5});
-    EXPECT_FALSE(EncodeShaderMetadataRecord(record, bytes));
-    EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](byte b) { return b == byte{0xa5}; }));
-}
-
-TEST(ShaderMetadataWire, EncodersRejectOverflowAndUnusedFlagsWithoutWriting) {
-    CheckEncoderRange<ShaderArtifactEntryRecord>([](auto& r) { r.Flags = 1; });
-    CheckEncoderRange<ShaderArtifactBindingRecord>([](auto& r) { r.Type = 16; });
-    CheckEncoderRange<ShaderArtifactBindingRecord>([](auto& r) { r.StageMask = 8; });
-    CheckEncoderRange<ShaderArtifactBindingRecord>([](auto& r) { r.Placement = 4; });
-    CheckEncoderRange<ShaderArtifactBindingRecord>([](auto& r) { r.Flags = 1; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.Kind = 8; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.ElementKind = 8; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.ScalarKind = 8; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.RowCount = 8; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.ColumnCount = 8; });
-    CheckEncoderRange<ShaderArtifactTypeRecord>([](auto& r) { r.Flags = 2; });
-    CheckEncoderRange<ShaderArtifactRootConstantRecord>([](auto& r) { r.StageMask = 8; });
-    CheckEncoderRange<ShaderArtifactRootConstantRecord>([](auto& r) { r.Flags = 2; });
-    CheckEncoderRange<ShaderArtifactVertexInputRecord>([](auto& r) { r.ComponentType = 4; });
-    CheckEncoderRange<ShaderArtifactVertexInputRecord>([](auto& r) { r.ComponentCount = 8; });
-    CheckEncoderRange<ShaderArtifactVertexInputRecord>([](auto& r) { r.Flags = 1; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.MagFilter = 2; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.MinFilter = 2; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.MipmapMode = 2; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.AddressModeU = 8; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.AddressModeV = 8; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.AddressModeW = 8; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.AnisotropyEnable = 2; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.CompareEnable = 2; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.CompareOp = 8; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.BorderColor = 8; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.ReductionMode = 4; });
-    CheckEncoderRange<ShaderArtifactSamplerRecord>([](auto& r) { r.Flags = 2; });
+TEST(ShaderMetadataWire, AlwaysChecksSdkIdentityAndHonorsExternalExpectation) {
+    for (auto target : {ShaderTarget::DXIL, ShaderTarget::SPIRV}) {
+        auto blob = test::ReadMetadataFixture("compute", target);
+        WireMetadataEnvelope envelope;
+        ASSERT_TRUE(DecodeShaderMetadataEnvelope(blob, envelope));
+        ASSERT_EQ(envelope.ToolchainIdentity, kShaderToolchainIdentity);
+        const ShaderArtifactDecodeOptions options{target, envelope.GpuArtifact};
+        EXPECT_TRUE(DecodeShaderArtifact(blob, options).Succeeded());
+        EXPECT_FALSE(DecodeShaderArtifact(blob, {target, envelope.GpuArtifact, kShaderToolchainIdentity + 1}).Succeeded());
+        blob[32] ^= byte{1};
+        test::UpdateReflectionDigest(blob, envelope.Bytecode.Offset);
+        ExpectRejected(blob, options);
+    }
 }
 
 }  // namespace

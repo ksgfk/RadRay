@@ -1,10 +1,12 @@
 #include <radray/logger.h>
 
+#include <radray/platform.h>
+
 #include <cctype>
 #include <mutex>
 
 #include <spdlog/spdlog.h>
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 #include <spdlog/details/os.h>
 #endif
 #include <spdlog/sinks/base_sink.h>
@@ -13,7 +15,7 @@
 
 namespace radray {
 
-class maybe_print_source_loc_formatter : public spdlog::custom_flag_formatter {
+class MaybePrintSourceLocFormatter : public spdlog::custom_flag_formatter {
 public:
     void format(const spdlog::details::log_msg& msg, const std::tm&, spdlog::memory_buf_t& dest) override {
         std::string_view fn{msg.source.filename};
@@ -29,7 +31,7 @@ public:
     }
 
     std::unique_ptr<custom_flag_formatter> clone() const override {
-        return spdlog::details::make_unique<maybe_print_source_loc_formatter>();
+        return spdlog::details::make_unique<MaybePrintSourceLocFormatter>();
     }
 };
 
@@ -37,7 +39,7 @@ static spdlog::logger g_logger = []() {
     auto sink = make_shared<spdlog::sinks::stdout_color_sink_mt>();
     spdlog::logger l{"default", sink};
     auto formatter = make_unique<spdlog::pattern_formatter>();
-    formatter->add_flag<maybe_print_source_loc_formatter>('q').set_pattern("%^[%Y-%m-%d %T.%e][%l] %q%$%v");
+    formatter->add_flag<MaybePrintSourceLocFormatter>('q').set_pattern("%^[%Y-%m-%d %T.%e][%l] %q%$%v");
     l.flush_on(spdlog::level::err);
     l.set_formatter(std::move(formatter));
 #if defined(RADRAY_IS_DEBUG)
@@ -87,7 +89,7 @@ void Log(std::source_location loc, LogLevel lvl, fmt::string_view msg) noexcept 
     }
 }
 
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
 void Log(std::source_location loc, LogLevel lvl, fmt::wstring_view msg) noexcept {
     g_logger.log(
         spdlog::source_loc{loc.file_name(), (int)loc.line(), loc.function_name()},

@@ -9,15 +9,26 @@
 #include <variant>
 
 #include <radray/hash.h>
-
+#include <radray/profiler.h>
 namespace radray {
 namespace {
 
 constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
 
+uint64_t Identity(const TransientParameterBinding& binding) noexcept {
+    return std::visit([](const auto& value) -> uint64_t {
+        if constexpr (std::is_pointer_v<std::decay_t<decltype(value)>>)
+            return value->GetBindingIdentity();
+        else
+            return value.Target->GetBindingIdentity();
+    },
+                      binding.Value);
+}
 }  // namespace
 
-TransientParameterSetPool::TransientParameterSetPool(gpu::Device& device) noexcept : _device(device) {}
+TransientParameterSetPool::TransientParameterSetPool(gpu::Device& device) noexcept : _device(device) {
+    _retain = device.GetCapabilities().CanRetainParameterBindings;
+}
 
 Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializedParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout) {
     if (!layout) return nullptr;
@@ -30,9 +41,19 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireUninitializ
     if (group.Used == group.Sets.size()) {
         auto set = _device.CreateShaderParameterSet({group.Layout.get()});
         if (!set) return nullptr;
-        group.Sets.push_back(set.Release());
+        group.Sets.push_back({set.Release(), {}, {}});
+        RADRAY_PROFILE_COUNTER_INC(_setCreates);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Creates", static_cast<int64_t>(_setCreates));
+    } else {
+        RADRAY_PROFILE_COUNTER_INC(_setReuses);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Reuses", static_cast<int64_t>(_setReuses));
     }
-    return group.Sets[group.Used++].get();
+    auto& slot = group.Sets[group.Used++];
+    if (slot.Previous) {
+        slot.Previous.reset();
+        slot.Set->ResetBindingsForReuse();
+    }
+    return slot.Set.get();
 }
 
 Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSet(const shared_ptr<gpu::BindingGroupLayout>& layout,
@@ -82,18 +103,52 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
             const auto& entry = group.Entries[entryIdx];
             if (entry.Hash == hash && entry.Count == activeBindings.size() &&
                 (entry.Count == 0 || std::equal(activeBindings.begin(), activeBindings.end(), group.KeyBindings.data() + entry.Offset))) {
+                RADRAY_PROFILE_COUNTER_INC(_bindingHits);
+                RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingHits", static_cast<int64_t>(_bindingHits));
                 return entry.Set;
             }
         }
     }
 
-    auto set = AcquireUninitialized(group);
-    if (!set) return nullptr;
-    const bool written = std::all_of(activeBindings.begin(), activeBindings.end(), [&](const auto& b) { return set->Set(b.BindingId, b.ArrayElement, b.Value); });
-    if (!written || !set->FlushWrites()) {
-        set->ResetBindingsForReuse();
-        --group.Used;
-        return nullptr;
+    Nullable<gpu::ShaderParameterSet*> set{nullptr};
+    if (!group.PreviousBuckets.empty()) {
+        const size_t mask = group.PreviousBuckets.size() - 1;
+        for (size_t i = hash & mask; group.PreviousBuckets[i] != kEmptyBucket; i = (i + 1) & mask) {
+            const auto index = group.PreviousBuckets[i];
+            const auto& entry = group.PreviousEntries[index];
+            if (entry.Hash != hash || entry.Count != activeBindings.size() || entry.Index < group.Used) continue;
+            auto& previous = group.Sets[entry.Index];
+            if (previous.Previous != index || !std::equal(activeBindings.begin(), activeBindings.end(), group.PreviousKeys.begin() + entry.Offset) ||
+                !std::equal(activeBindings.begin(), activeBindings.end(), previous.Identities.begin(), [](const auto& b, uint64_t id) { return id != 0 && Identity(b) == id; })) continue;
+            previous.Previous.reset();
+            set = previous.Set.get();
+            RADRAY_PROFILE_COUNTER_INC(_previousSetReuses);
+            RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.PreviousSetReuses", static_cast<int64_t>(_previousSetReuses));
+            auto& next = group.Sets[group.Used++];
+            if (&previous != &next) {
+                if (next.Previous) group.PreviousEntries[*next.Previous].Index = entry.Index;
+                std::swap(next, previous);
+            }
+            break;
+        }
+    }
+    if (!set) {
+        RADRAY_PROFILE_COUNTER_INC(_bindingMisses);
+        RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingMisses", static_cast<int64_t>(_bindingMisses));
+        set = AcquireUninitialized(group);
+        if (!set) return nullptr;
+        const bool written = std::all_of(activeBindings.begin(), activeBindings.end(), [&](const auto& b) { return set->Set(b.BindingId, b.ArrayElement, b.Value); });
+        if (!written || !set->FlushWrites()) {
+            set->ResetBindingsForReuse();
+            --group.Used;
+            return nullptr;
+        }
+
+        if (_retain) {
+            auto& ids = group.Sets[group.Used - 1].Identities;
+            ids.clear();
+            for (const auto& b : activeBindings) ids.push_back(Identity(b));
+        }
     }
 
     const size_t nextEntries = group.Entries.size() + 1;
@@ -116,38 +171,67 @@ Nullable<gpu::ShaderParameterSet*> TransientParameterSetPool::AcquireParameterSe
     size_t slot = hash & mask;
     while (group.Buckets[slot] != kEmptyBucket) slot = (slot + 1) & mask;
     const uint32_t entryIdx = static_cast<uint32_t>(group.Entries.size());
-    group.Entries.push_back({offset, count, hash, slot, set.Get()});
+    group.Entries.push_back({offset, count, hash, slot, set.Get(), group.Used - 1});
     group.Buckets[slot] = entryIdx;
     return set;
 }
 
 void TransientParameterSetPool::BeginFrame() noexcept {
     _scratch.clear();
+#ifdef RADRAY_ENABLE_PROFILER
+    size_t sets = 0, groups = 0;
+#endif
     for (auto it = _groups.begin(); it != _groups.end();) {
         auto& group = it->second;
+#ifdef RADRAY_ENABLE_PROFILER
+        ++groups;
+#endif
+        if (_retain) {
+            for (auto& slot : group.Sets) {
+                if (slot.Previous) slot.Set->ResetBindingsForReuse();
+                slot.Previous.reset();
+            }
+            group.PreviousBuckets.swap(group.Buckets);
+            group.PreviousKeys.swap(group.KeyBindings);
+            group.PreviousEntries.swap(group.Entries);
+            for (size_t i = 0; i < group.PreviousEntries.size(); ++i) group.Sets[group.PreviousEntries[i].Index].Previous = i;
+        }
         for (const auto& entry : group.Entries) {
             group.Buckets[entry.Bucket] = kEmptyBucket;
         }
         group.Entries.clear();
         group.KeyBindings.clear();
-        for (size_t i = 0; i < group.Used; ++i) group.Sets[i]->ResetBindingsForReuse();
+        for (size_t i = 0; i < group.Used; ++i)
+            if (!group.Sets[i].Previous) group.Sets[i].Set->ResetBindingsForReuse();
         group.Peaks[_windowIndex % group.Peaks.size()] = group.Used;
         group.Used = 0;
         const auto peak = *std::max_element(group.Peaks.begin(), group.Peaks.end());
         group.Sets.resize(peak);
+#ifdef RADRAY_ENABLE_PROFILER
+        sets += group.Sets.size();
+#endif
         if (!peak) it = _groups.erase(it);
         else ++it;
     }
+#ifdef RADRAY_ENABLE_PROFILER
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Groups", static_cast<int64_t>(groups));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Sets", static_cast<int64_t>(sets));
+#endif
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingHits", static_cast<int64_t>(_bindingHits));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.BindingMisses", static_cast<int64_t>(_bindingMisses));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Creates", static_cast<int64_t>(_setCreates));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.Reuses", static_cast<int64_t>(_setReuses));
+    RADRAY_PROFILE_PLOT("RadRay.ParameterSetPool.PreviousSetReuses", static_cast<int64_t>(_previousSetReuses));
     ++_windowIndex;
 }
 
 std::optional<UploadAllocation> AllocateDynamicUniform(DynamicBufferArena& arena, std::span<const byte> bytes) {
-    const auto& caps = arena.GetDevice().GetCapabilities();
-    if (bytes.empty() || (caps.Limits.MaxUniformBufferRange && bytes.size() > caps.Limits.MaxUniformBufferRange)) return std::nullopt;
-    const auto alignment = std::max<uint64_t>(1, caps.Limits.CBufferOffsetAlignment);
+    const uint64_t maxUniformRange = arena.GetMaxUniformBufferRange();
+    if (bytes.empty() || (maxUniformRange && bytes.size() > maxUniformRange)) return std::nullopt;
+    const auto alignment = std::max<uint64_t>(1, arena.GetCBufferOffsetAlignment());
     const auto padding = (alignment - bytes.size() % alignment) % alignment;
     if (padding > std::numeric_limits<uint64_t>::max() - bytes.size()) return std::nullopt;
-    auto allocation = arena.Allocate(bytes.size(), alignment, bytes.size() + padding, gpu::BufferState::CBuffer);
+    auto allocation = arena.Allocate(bytes.size(), alignment, bytes.size() + padding, gpu::BufferSyncState::CBuffer());
     if (allocation) std::memcpy(allocation->Data.Get(), bytes.data(), bytes.size());
     return allocation;
 }

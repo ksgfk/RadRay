@@ -3,6 +3,7 @@
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu_impl/backend/d3d12_helper.h>
+#include <radray/gpu/bootstrap.h>
 #include <radray/gpu/types.h>
 #include <directx/d3d12sdklayers.h>
 #include <dxgidebug.h>
@@ -49,7 +50,7 @@ shared_ptr<DiagnosticSubscription> ObserveDiagnostics(
     const shared_ptr<DXGIDiagnosticContext>& context, shared_ptr<DiagnosticObserver> observer);
 Nullable<shared_ptr<DiagnosticSession>> CreateDiagnosticSession(const DXGIFactoryDescriptor& desc);
 Nullable<shared_ptr<DiagnosticChannel>> AttachDiagnosticChannel(
-    const shared_ptr<DiagnosticSession>& session, ComPtr<ID3D12InfoQueue> queue,
+    const shared_ptr<DiagnosticSession>& session, const ComPtr<ID3D12InfoQueue>& queue,
     Nullable<ID3D12InfoQueue1*> callbackQueue);
 DiagnosticMode GetDiagnosticMode(const shared_ptr<DiagnosticChannel>& channel) noexcept;
 bool IsDiagnosticHealthy(const shared_ptr<DiagnosticSession>& session) noexcept;

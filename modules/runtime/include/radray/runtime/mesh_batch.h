@@ -1,7 +1,6 @@
 #pragma once
 
 #include <radray/basic_math.h>
-#include <radray/inline_vector.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
@@ -31,14 +30,13 @@ struct MeshBatchElement {
     uint32_t InstanceCount{1};
 };
 
-// 共享绘制条件的一组网格
+// 单个可绘制网格批次（1 Batch = 1 Command = 1 Draw）。
 struct MeshBatch {
     // 句柄仅在所属 Scene 的材质容器中解析。
     MaterialProxyHandle Material{};
     // 借用顶点输入；被任何 Batch 引用期间都必须保持地址稳定。
     Nullable<const radray::VertexInput*> VertexInput{nullptr};
-    // 最多 32 项；掩码的第 i 位始终对应源索引，不因前面的空项改变。
-    InlineVector<MeshBatchElement, 8> Elements{};
+    MeshBatchElement Element{};
     gpu::PrimitiveTopology Topology{gpu::PrimitiveTopology::TriangleList};
 };
 

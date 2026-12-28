@@ -25,7 +25,7 @@ enum class EqState : uint8_t {
     NotEqual = 3,
 };
 
-static bool HasByValueCycleDfs(size_t typeIndex, const vector<StructuredBufferStorage::Builder::Type>& types, vector<VisitState>& visitState) noexcept {
+bool HasByValueCycleDfs(size_t typeIndex, const vector<StructuredBufferStorage::Builder::Type>& types, vector<VisitState>& visitState) noexcept {
     VisitState& state = visitState[typeIndex];
     if (state == VisitState::Visiting) {
         return true;
@@ -48,7 +48,7 @@ static bool HasByValueCycleDfs(size_t typeIndex, const vector<StructuredBufferSt
     return false;
 }
 
-static bool HasByValueCycle(const vector<StructuredBufferStorage::Builder::Type>& types) noexcept {
+bool HasByValueCycle(const vector<StructuredBufferStorage::Builder::Type>& types) noexcept {
     vector<VisitState> visitState(types.size(), VisitState::Unvisited);
     for (size_t i = 0; i < types.size(); ++i) {
         if (visitState[i] == VisitState::Unvisited && HasByValueCycleDfs(i, types, visitState)) {
@@ -58,7 +58,7 @@ static bool HasByValueCycle(const vector<StructuredBufferStorage::Builder::Type>
     return false;
 }
 
-static bool EqualBuilderTypes(
+bool EqualBuilderTypes(
     size_t a,
     size_t b,
     const vector<StructuredBufferStorage::Builder::Type>& types,
@@ -119,7 +119,7 @@ static bool EqualBuilderTypes(
     return true;
 }
 
-static size_t UfFind(size_t x, vector<size_t>& parent) noexcept {
+size_t UfFind(size_t x, vector<size_t>& parent) noexcept {
     while (parent[x] != x) {
         parent[x] = parent[parent[x]];
         x = parent[x];
@@ -127,7 +127,7 @@ static size_t UfFind(size_t x, vector<size_t>& parent) noexcept {
     return x;
 }
 
-static void UfUnion(size_t a, size_t b, vector<size_t>& parent, vector<uint32_t>& rank) noexcept {
+void UfUnion(size_t a, size_t b, vector<size_t>& parent, vector<uint32_t>& rank) noexcept {
     a = UfFind(a, parent);
     b = UfFind(b, parent);
     if (a == b) {
@@ -374,7 +374,7 @@ std::optional<StructuredBufferStorage> StructuredBufferStorage::Builder::Build()
         if (_align != 0) {
             totalSize = static_cast<size_t>(radray::Align(static_cast<uint64_t>(totalSize), static_cast<uint64_t>(_align)));
         }
-        auto& rootVar = storage._rootVarIds.emplace_back(StructuredBufferVariable{r.Name, typeId});
+        auto& rootVar = storage._rootVarIds.emplace_back(r.Name, typeId);
         rootVar._offset = totalSize;
         rootVar._arraySize = r.ArraySize;
         const auto& type = storage._types[typeId];

@@ -1,12 +1,11 @@
 #pragma once
 
-// 环境与设备生命周期见 docs/architecture/runtime.md。
-
 #include <string_view>
 #include <thread>
 
 #include <radray/nullable.h>
 #include <radray/types.h>
+#include <radray/gpu/bootstrap.h>
 #include <radray/gpu/types.h>
 
 namespace radray {
@@ -22,7 +21,7 @@ public:
     // 失败时记录日志并返回空所有者；不创建 GPU 设备。
     [[nodiscard]] static Nullable<unique_ptr<Environment>> Create(
         gpu::GpuBackend backend, bool validation,
-        std::string_view appName = "RadRay") noexcept;
+        std::string_view appName = "RadRay", bool gpuBasedValidation = false) noexcept;
 
     gpu::GpuBackend GetBackend() const noexcept;
     bool IsValidationEnabled() const noexcept;

@@ -91,7 +91,7 @@ void DepthPassProcessor::AddMeshBatch(const MeshBatchContext& context, MeshPassD
     if (!pipelines->Color) return;
     if (!AcceptsMaterial(*_scene, *_assets, context, *policy, _materialFilter, "Depth")) return;
     if (!pipelines->Depth) RADRAY_ABORT("缺失 Depth PSO");
-    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Depth.Get(), .AllowDeferredInstanceStream = true}, output);
+    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Depth.Get()}, output);
 }
 
 ColorPassProcessor::ColorPassProcessor(const Scene& scene, const AssetManager& assets, std::span<const MaterialPipelines> pipelines,
@@ -118,7 +118,7 @@ void ColorPassProcessor::AddMeshBatch(const MeshBatchContext& context, MeshPassD
     if (!ExtractMaterialColor(*_scene, context.Batch.Material, _parameters, constants)) {
         RADRAY_ABORT("Color Pass 的材质参数缺失或类型不匹配");
     }
-    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Color.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&constants, 1})}, .AllowDeferredInstanceStream = true}, output);
+    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Color.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&constants, 1})}}, output);
 }
 
 OutlinePassProcessor::OutlinePassProcessor(const Scene& scene, const AssetManager& assets, std::span<const MaterialPipelines> pipelines,
@@ -145,7 +145,7 @@ void OutlinePassProcessor::AddMeshBatch(const MeshBatchContext& context, MeshPas
         !AcceptsMaterial(*_scene, *_assets, context, *policy, _outlineFilter, "Outline")) return;
     if (!pipelines->Outline) RADRAY_ABORT("缺失 Outline PSO");
     const MaterialConstants gold{{1.0f, 0.72f, 0.08f, 1.0f}};
-    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Outline.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&gold, 1})}, .AllowDeferredInstanceStream = true}, output);
+    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Outline.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&gold, 1})}}, output);
 }
 
 TransparentPassProcessor::TransparentPassProcessor(const Scene& scene, const AssetManager& assets, std::span<const MaterialPipelines> pipelines,
@@ -173,7 +173,7 @@ void TransparentPassProcessor::AddMeshBatch(const MeshBatchContext& context, Mes
     if (!ExtractMaterialColor(*_scene, context.Batch.Material, _parameters, constants)) {
         RADRAY_ABORT("Transparent Pass 的材质参数缺失或类型不匹配");
     }
-    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Color.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&constants, 1})}, .AllowDeferredInstanceStream = true}, output);
+    BuildMeshDrawCommands(context, {.Pipeline = pipelines->Color.Get(), .StencilReference = _assets->Get(pipelines->Material)->GetProperties().RenderState.StencilReference, .PushConstants = MeshPushConstantBinding{0, 0, std::as_bytes(std::span{&constants, 1})}}, output);
 }
 
 bool PreparePassDrawCommands(MeshPassId passId, const Scene& scene,
@@ -197,8 +197,8 @@ bool PreparePassDrawCommands(MeshPassId passId, const Scene& scene,
             if (!scene.GatherVisibleMeshDrawCommands(passId, std::span{&visible, 1}, output)) return false;
             const auto policy = FindPolicy(policies, batchHandle);
             if (!policy) return false;
-            RADRAY_INFO_LOG("{} Pass 接受：对象={} Primitive={} Batch={} ElementMask={} → BatchCommand={}",
-                            passNames[passId.Value], policy->ObjectName, primitiveHandle, batchHandle, output.VisibleCommands[firstCommand].ElementMask, firstCommand);
+            RADRAY_INFO_LOG("{} Pass 接受：对象={} Primitive={} Batch={} → BatchCommand={}",
+                            passNames[passId.Value], policy->ObjectName, primitiveHandle, batchHandle, firstCommand);
         }
     }
     return true;
@@ -268,15 +268,14 @@ bool MeshDrawingFramePipeline::RecordPass(const PassData& data, RDGRasterPassCon
     encoder.SetViewport(data.View.ViewportRect);
     encoder.SetScissor(data.View.Scissor);
     const MeshShaderParameterBinding binding{0, data.Parameters.Get(), {}};
-    const MeshPassSubmitArgs args{.ParameterSets = std::span{&binding, 1},
-                                  .InstanceStream = gpu::VertexBufferBinding{1, {data.InstanceSlice.Buffer.Get(), data.InstanceSlice.Offset, data.InstanceSlice.Size}}};
+    const MeshPassSubmitArgs args{.ParameterSets = std::span{&binding, 1}};
     return SubmitMeshDrawCommands(encoder, context.GetVisibleCommands(data.Pass), args);
 }
 
-MeshDrawingFramePipeline::MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, const PassContext& view,
+MeshDrawingFramePipeline::MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, PassContext view,
                                                    std::span<const PrimitiveHandle> candidates, std::span<const BatchPassPolicy> policies,
                                                    MaterialParameterIndices parameters, uint32_t slotCount) noexcept
-    : RenderGraphFramePipeline(*gpu.Device, slotCount), _gpu(gpu), _scene(scene), _view(view), _candidates(candidates), _policies(policies),
+    : RenderGraphFramePipeline(*gpu.Device, slotCount), _gpu(gpu), _scene(scene), _view(std::move(view)), _candidates(candidates), _policies(policies),
       _depthProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"}),
       _colorProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"}, parameters),
       _outlineProcessor(scene, *gpu.Assets, gpu.Pipelines, policies, {&gpu.MaterialTags, gpu.OpaqueTag, "材质缺少或不匹配 Surface=Opaque"},
@@ -306,18 +305,19 @@ void MeshDrawingFramePipeline::ExtractFrameData(FrameSlot& slot) noexcept {
 void MeshDrawingFramePipeline::SetupGraph(RDGBuilder& graph, FrameSlot& slot) noexcept {
     const auto slotIndex = slot.GetIndex();
     auto& resources = *_frames[slotIndex];
-    const auto vb = graph.ImportBuffer(_gpu.VertexBuffer.Get(), _geometrySubmitted ? gpu::BufferState::Vertex : gpu::BufferState::Undefined,
-                                       gpu::BufferState::Vertex);
-    const auto ib = graph.ImportBuffer(_gpu.IndexBuffer.Get(), _geometrySubmitted ? gpu::BufferState::Index : gpu::BufferState::Undefined,
-                                       gpu::BufferState::Index);
+    const auto vb = graph.ImportBuffer(_gpu.VertexBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Vertex() : gpu::BufferSyncState::Undefined(),
+                                       gpu::BufferSyncState::Vertex());
+    const auto ib = graph.ImportBuffer(_gpu.IndexBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Index() : gpu::BufferSyncState::Undefined(),
+                                       gpu::BufferSyncState::Index());
     if (!_geometrySubmitted) {
         graph.UploadBuffer(vb, 0, RDGUploadSource::BorrowedBytes(_gpu.PendingVertexBytes));
         graph.UploadBuffer(ib, 0, RDGUploadSource::BorrowedBytes(_gpu.PendingIndexBytes));
         graph.MarkOutput(vb);
         graph.MarkOutput(ib);
     }
-    const auto instances = graph.CreateDynamicBuffer(RDGDynamicBufferDescriptor{_candidates.size() * sizeof(InstanceData), gpu::BufferUse::Vertex},
-                                              RDGUploadSource::Generated(_candidates.size() * sizeof(InstanceData), InstanceGenerator{_input.Get(), _candidates, {}}, &WriteInstances, &PrepareInstances));
+    const auto instances = graph.ImportBuffer(_gpu.InstanceBuffer.Get(), _geometrySubmitted ? gpu::BufferSyncState::Vertex() : gpu::BufferSyncState::Undefined(),
+                                              gpu::BufferSyncState::Vertex());
+    graph.UploadBuffer(instances, 0, RDGUploadSource::Generated(_candidates.size() * sizeof(InstanceData), InstanceGenerator{_input.Get(), _candidates, {}}, &WriteInstances, &PrepareInstances));
     array<RDGBufferHandle, 2> constants;
     for (size_t i = 0; i < constants.size(); ++i) {
         constants[i] = graph.CreateDynamicBuffer(RDGDynamicBufferDescriptor{sizeof(PassConstants), gpu::BufferUse::CBuffer},
@@ -325,13 +325,13 @@ void MeshDrawingFramePipeline::SetupGraph(RDGBuilder& graph, FrameSlot& slot) no
     }
     const auto depth = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2D, .Width = resources.Width, .Height = resources.Height, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::D32_FLOAT_S8_UINT, .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::TextureUse::DepthStencilWrite});
     const auto color = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2D, .Width = resources.Width, .Height = resources.Height, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::RGBA8_UNORM, .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::TextureUse::RenderTarget | gpu::TextureUse::CopySource});
-    const auto readback = graph.ImportBuffer(resources.Readback.Get(), resources.CompletionValue == 0 ? gpu::BufferState::Undefined : gpu::BufferState::HostRead,
-                                             gpu::BufferState::HostRead);
+    const auto readback = graph.ImportBuffer(resources.Readback.Get(), resources.CompletionValue == 0 ? gpu::BufferSyncState::Undefined() : gpu::BufferSyncState::HostRead(),
+                                             gpu::BufferSyncState::HostRead());
     const array<std::string_view, 4> names{"Tutorial Depth", "Tutorial Color", "Tutorial Outline", "Tutorial Transparent"};
     for (uint32_t index = 0; index < names.size(); ++index) {
         auto pass = graph.AddRasterPass(names[index], PassData{&resources, _view, {index}, instances, constants[index == 2 ? 1 : 0]}, &RecordPass, &PreparePass);
         const auto load = index == 0 ? gpu::LoadAction::Clear : gpu::LoadAction::Load;
-        pass.UseMeshPass({index}).ReadBuffer(vb, gpu::BufferState::Vertex).ReadBuffer(ib, gpu::BufferState::Index).ReadBuffer(instances, gpu::BufferState::Vertex).ReadBuffer(constants[index == 2 ? 1 : 0], gpu::BufferState::CBuffer).SetDepthStencil(depth, gpu::TextureState::DepthWrite, load, gpu::StoreAction::Store, load, gpu::StoreAction::Store, {1.0f, 0});
+        pass.UseMeshPass({index}).ReadBuffer(vb, gpu::BufferSyncState::Vertex()).ReadBuffer(ib, gpu::BufferSyncState::Index()).ReadBuffer(instances, gpu::BufferSyncState::Vertex()).ReadBuffer(constants[index == 2 ? 1 : 0], gpu::BufferSyncState::CBuffer()).SetDepthStencil(depth, gpu::TextureSyncState::DepthStencilWrite(), load, gpu::StoreAction::Store, load, gpu::StoreAction::Store, {1.0f, 0});
         if (index != 0) pass.WriteColor(0, color, index == 1 ? gpu::LoadAction::Clear : gpu::LoadAction::Load,
                                         gpu::StoreAction::Store, {{0.035f, 0.055f, 0.085f, 1.0f}});
     }
@@ -356,7 +356,7 @@ bool MeshDrawingFramePipeline::SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan)
     if (resources.CompletionValue >= std::numeric_limits<uint64_t>::max() - 1) RADRAY_ABORT("MeshDrawingFramePipeline: fence values exhausted");
     const auto next = resources.CompletionValue + 1;
     plan.AddSignalFence(resources.CompletionFence.Get(), next);
-    if (!slot.GetQueue().Submit(plan.Build())) return false;
+    if (!plan.Submit(slot.GetQueue())) return false;
     resources.CompletionValue = next;
     _geometrySubmitted = true;
     _gpu.PendingVertexBytes.clear();

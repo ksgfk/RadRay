@@ -7,6 +7,7 @@
 #include <radray/basic_math.h>
 #include <radray/file.h>
 #include <radray/image_data.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/logger.h>
 #include <radray/scope_guard.h>
 
@@ -94,21 +95,22 @@ bool GpuResources::Initialize(gpu::GpuBackend backend, const std::filesystem::pa
     return true;
 }
 
-bool GpuResources::PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices) {
+bool GpuResources::PrepareGeometry(std::span<const byte> vertices, std::span<const uint32_t> indices, uint32_t maxInstances) {
     // Scene 可以引用尚未写入的 Device 缓冲；字节由首帧 RDG 的 Staging Copy 上传。
     VertexBuffer = Device->GetDevice().CreateBuffer({.Size = vertices.size(), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Vertex | gpu::BufferUse::CopyDestination});
     IndexBuffer = Device->GetDevice().CreateBuffer({.Size = indices.size_bytes(), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Index | gpu::BufferUse::CopyDestination});
+    InstanceBuffer = Device->GetDevice().CreateBuffer({.Size = uint64_t{std::max(1u, maxInstances)} * sizeof(InstanceData), .Memory = gpu::MemoryType::DeviceLocal, .Usage = gpu::BufferUse::Vertex | gpu::BufferUse::CopyDestination});
     PendingVertexBytes.assign(vertices.begin(), vertices.end());
     const auto indexBytes = std::as_bytes(indices);
     PendingIndexBytes.assign(indexBytes.begin(), indexBytes.end());
-    return VertexBuffer && IndexBuffer;
+    return VertexBuffer && IndexBuffer && InstanceBuffer;
 }
 
 bool GpuFrameResources::Initialize(const GpuResources& shared) {
     Width = shared.Width;
     Height = shared.Height;
     auto& device = shared.Device->GetDevice();
-    RowPitch = Align(uint64_t{Width} * 4, std::max<uint64_t>(1, device.GetCapabilities().Limits.TextureDataPitchAlignment));
+    RowPitch = Align(uint64_t{Width} * 4, std::max<uint64_t>(1, device.GetCapability(gpu::capabilities::TextureDataPitchAlignment)));
     Readback = device.CreateBuffer({.Size = RowPitch * Height, .Memory = gpu::MemoryType::HostReadBack, .Usage = gpu::BufferUse::CopyDestination | gpu::BufferUse::MapRead});
     if (!Readback) return false;
     auto layout = shared.PassGroupLayout;
@@ -263,11 +265,12 @@ void GpuResources::SyncPipelines(const VertexInput& input, std::span<const Asset
         if (!next && (!current.Color || (current.CompatibleShaderRevision == shaderRevision &&
                                          current.CompatibleMaterialRevision == materialRevision))) continue;
         // Processor 长期借用 Pipelines 的 span；只原位替换元素。空 Color 表示暂停。
+        const auto material = current.Material;
         if (current.Color) slot.Emplace<MaterialPipelines>(std::move(current));
         if (next) current = std::move(*next);
         for (const auto proxy : proxies) {
             const auto snapshot = scene.GetMaterial(proxy);
-            if (snapshot && snapshot->GetMaterial() == current.Material) scene.MarkMaterialDirty(proxy);
+            if (snapshot && snapshot->GetMaterial() == material) scene.MarkMaterialDirty(proxy);
         }
     }
 }

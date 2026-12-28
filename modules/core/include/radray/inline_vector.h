@@ -180,8 +180,8 @@ private:
 
     template <class... Args>
     T& GrowAndEmplaceBack(Args&&... args) {
-        if (_size == max_size()) RADRAY_ABORT("InlineVector capacity exceeds max_size");
         const size_t capacity = _capacity > max_size() / 2 ? max_size() : _capacity * 2;
+        if (capacity <= _size) RADRAY_ABORT("InlineVector cannot grow its capacity");
         PendingStorage storage{capacity};
         // Construct before relocation: arguments can refer to an element or one of its subobjects.
         std::construct_at(storage.Data + _size, std::forward<Args>(args)...);
@@ -212,6 +212,7 @@ private:
             _size = std::exchange(other._size, 0);
             _capacity = std::exchange(other._capacity, N);
         } else {
+            if (other._size > N) RADRAY_ABORT("InlineVector inline size exceeds its capacity");
             if constexpr (std::is_trivially_copyable_v<T> && std::is_trivially_move_constructible_v<T>) {
                 if (other._size != 0) std::memcpy(_data, other._data, other._size * sizeof(T));
             } else {

@@ -3,6 +3,7 @@
 #include <thread>
 #include "test_fakes.h"
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/readback_queue.h>
@@ -18,6 +19,7 @@ public:
     void Wait(FrameSlot&) noexcept override { Fence.Wait(Submitted); }
     void ExtractFrameData(FrameSlot&) noexcept override {}
     void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
+        Reads.BeginFrame();
         const auto target = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2D, .Width = 7, .Height = 3, .DepthOrArraySize = 1,
             .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::RGBA8_UNORM, .Usage = gpu::TextureUse::RenderTarget | gpu::TextureUse::CopySource});
         graph.AddClearColor(target, {{0, 1, 0, 1}});
@@ -32,7 +34,7 @@ public:
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         auto next = Submitted + 1;
         plan.AddSignalFence(&Fence, next);
-        if (!slot.GetQueue().Submit(plan.Build())) return false;
+        if (!plan.Submit(slot.GetQueue())) return false;
         Submitted = next;
         Reads.MarkSubmitted(Submitted);
         return true;
@@ -74,8 +76,8 @@ TEST(AsyncReadbackQueue, MapsAtReservationAndInvalidatesAtConsumption) {
     StagingBufferPool staging{*gpu.Device, 64};
     DynamicBufferArena uploads{*gpu.Device, 64};
     RDGBuilder graph{slot};
-    const auto srcBuffer = graph.ImportBuffer(buffer.get(), gpu::BufferState::CopySource);
-    const auto srcTexture = graph.ImportTexture(texture.get(), gpu::TextureState::CopySource);
+    const auto srcBuffer = graph.ImportBuffer(buffer.get(), gpu::BufferSyncState::CopySource());
+    const auto srcTexture = graph.ImportTexture(texture.get(), gpu::TextureSyncState::CopySource());
     ASSERT_TRUE(reads.EnqueueReservedBuffer(graph, 1, srcBuffer));
     ASSERT_TRUE(reads.EnqueueReserved(graph, 2, srcTexture));
     auto compiled = graph.Compile();
@@ -112,7 +114,7 @@ TEST(AsyncReadbackQueue, CancelledGraphCannotPrepareAReusedRequestId) {
     StagingBufferPool staging{*gpu.Device, 64};
     DynamicBufferArena uploads{*gpu.Device, 64};
     const auto build = [&](RDGBuilder& graph, uint64_t size) {
-        auto handle = graph.ImportBuffer(source.get(), gpu::BufferState::CopySource);
+        auto handle = graph.ImportBuffer(source.get(), gpu::BufferSyncState::CopySource());
         EXPECT_TRUE(reads.EnqueueBuffer(graph, 7, handle, 0, size));
         return graph.Compile();
     };
@@ -130,6 +132,84 @@ TEST(AsyncReadbackQueue, CancelledGraphCannotPrepareAReusedRequestId) {
     EXPECT_EQ(reads.Poll(7, 0, info), ReadbackStatus::Pending);
     gpu.Device->Lost = true;
     EXPECT_EQ(reads.Poll(7, 0, info), ReadbackStatus::DeviceLost);
+}
+
+TEST(AsyncReadbackQueue, ReusesTheSmallestBufferWithinTheBucketAndDeviceLimit) {
+    test::FakeGpu gpu;
+    gpu.Device->EnableHostBuffers = true;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::MaxBufferSize, 6000);
+    AsyncReadbackQueue reads{*gpu.Device};
+    for (uint64_t size : {300u, 510u, 6000u}) ASSERT_TRUE(reads.ReserveBuffer(size, size));
+    reads.CancelUnsubmitted();
+    gpu.Device->BuffersUntilFailure = 0;
+    EXPECT_FALSE(reads.ReserveBuffer(1, 256));
+    EXPECT_TRUE(reads.ReserveBuffer(2, 257));
+    EXPECT_TRUE(reads.ReserveBuffer(3, 510));
+    EXPECT_TRUE(reads.ReserveBuffer(4, 4097));
+}
+
+TEST(AsyncReadbackQueue, SkippedFramesPreserveStagingAndSmallReadsLetLargeBuffersExpire) {
+    class Pipeline final : public RenderGraphFramePipeline {
+    public:
+        Pipeline(DeviceContext& ctx, AsyncReadbackQueue& reads, gpu::Buffer& source)
+            : RenderGraphFramePipeline(ctx, 1), Reads(reads), Source(source) {}
+        void Wait(FrameSlot&) noexcept override {}
+        void ExtractFrameData(FrameSlot&) noexcept override {}
+        void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
+            Reads.BeginFrame();
+            if (Size) {
+                EXPECT_TRUE(Reads.EnqueueBuffer(graph, 1, graph.ImportBuffer(&Source, gpu::BufferSyncState::CopySource()), 0, Size));
+            }
+        }
+        bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
+            if (!RenderGraphFramePipeline::SubmitFrame(slot, plan)) return false;
+            Reads.MarkSubmitted(++Submitted);
+            return true;
+        }
+        AsyncReadbackQueue& Reads;
+        gpu::Buffer& Source;
+        uint64_t Size{}, Submitted{};
+    };
+
+    constexpr uint64_t large = 1024 * 1024;
+    vector<uint64_t> created, destroyed;
+    test::FakeGpu gpu;
+    gpu.Device->EnableHostBuffers = true;
+    gpu.Device->OnCreateBuffer = [&](const auto& desc) {
+        if (desc.Memory == gpu::MemoryType::HostReadBack) created.push_back(desc.Size);
+    };
+    gpu.Device->OnBufferDestroyed = [&](const auto& desc) {
+        if (desc.Memory == gpu::MemoryType::HostReadBack) destroyed.push_back(desc.Size);
+    };
+    auto source = gpu.Device->CreateBuffer({.Size = large, .Usage = gpu::BufferUse::CopySource}).Unwrap();
+    AsyncReadbackQueue reads{*gpu.Device};
+    auto pipeline = make_unique<Pipeline>(gpu.Context, reads, *source);
+    auto& pipe = *pipeline;
+    auto scheduler = FrameScheduler::Create(gpu.Context, std::move(pipeline), 1).Unwrap();
+    vector<byte> output(large);
+    const auto read = [&](uint64_t size) {
+        pipe.Size = size;
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+        ReadbackResultInfo info{};
+        ASSERT_EQ(reads.Poll(1, pipe.Submitted, info, output.data(), output.size()), ReadbackStatus::Ready);
+        EXPECT_EQ(info.PackedByteSize, size);
+    };
+    ASSERT_NO_FATAL_FAILURE(read(large));
+    pipe.Size = 0;
+    for (int frame = 0; frame < 7; ++frame) {
+        // 宿主空闲时不调用 RunFrame；暂存缓冲的空闲帧数随实际提交推进。
+        scheduler->BeginFrame();
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+    ASSERT_TRUE(reads.ReserveBuffer(2, large));
+    EXPECT_EQ(created, (vector<uint64_t>{large}));
+    reads.CancelUnsubmitted();
+    for (int frame = 1; frame <= 8; ++frame) {
+        ASSERT_NO_FATAL_FAILURE(read(4));
+        EXPECT_EQ(created, (vector<uint64_t>{large, 4}));
+        EXPECT_EQ(destroyed.size(), frame == 8 ? 1u : 0u);
+    }
+    EXPECT_EQ(destroyed, (vector<uint64_t>{large}));
 }
 
 class ReadbackQueueTest : public gpu::test::BackendTest {};
@@ -174,7 +254,7 @@ TEST_P(ReadbackQueueTest, OnlySubmittedGraphCanBeConsumedAndOnlyAfterCopy) {
     EXPECT_EQ(reads.Poll(3, completed, info), ReadbackStatus::InvalidRequest);
 }
 TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
-    EXPECT_GE(GetDevice().GetCapabilities().Limits.HostCoherentAtomSize, 1u);
+    EXPECT_GE(GetDevice().GetCapability(gpu::capabilities::HostCoherentAtomSize), 1u);
     class Pipeline final : public RenderGraphFramePipeline {
     public:
         Pipeline(DeviceContext& ctx, AsyncReadbackQueue& reads, gpu::Fence& fence)
@@ -182,6 +262,7 @@ TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
         void Wait(FrameSlot&) noexcept override { Fence.Wait(1); }
         void ExtractFrameData(FrameSlot&) noexcept override {}
         void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
+            Reads.BeginFrame();
             const auto src = graph.ImportPersistentOwned(Upload);
             Upload.Reset();
             EXPECT_TRUE(Reads.EnqueueBuffer(graph, 7, src, 4, 4));
@@ -196,7 +277,7 @@ TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
         }
         bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
             plan.AddSignalFence(&Fence, 1);
-            if (!slot.GetQueue().Submit(plan.Build())) return false;
+            if (!plan.Submit(slot.GetQueue())) return false;
             Reads.MarkSubmitted(1);
             return true;
         }
@@ -218,7 +299,7 @@ TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
     ASSERT_TRUE(pipeline->Upload);
     ASSERT_TRUE(pipeline->Upload->FlushMappedRange({4, payload.size()}));
     auto scheduler = FrameScheduler::Create(ctx, std::move(pipeline), 1).Unwrap();
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     ReadbackResultInfo info{};
     EXPECT_EQ(reads.Poll(8, 0, info), ReadbackStatus::Pending);
     EXPECT_TRUE(reads.HasRequest(8));

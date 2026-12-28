@@ -1,18 +1,36 @@
 #include "gpu_test_fixture.h"
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu_impl/factory.h>
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
 #endif
 
 #include <radray/logger.h>
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/win32_headers.h>
+#endif
+#if defined(RADRAY_ENABLE_D3D12)
+#include <wrl.h>
+#include <directx/d3d12.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <ostream>
 
 #include <radray/file.h>
+
+namespace radray::gpu {
+
+void PrintTo(GpuBackend backend, std::ostream* out) { *out << format_as(backend); }
+void PrintTo(NativeSurfaceType type, std::ostream* out) { *out << format_as(type); }
+
+}  // namespace radray::gpu
 
 namespace radray::gpu::test {
 namespace {
@@ -20,24 +38,6 @@ namespace {
 std::string_view EnvironmentValue(const char* name) noexcept {
     const char* value = std::getenv(name);
     return value ? std::string_view{value} : std::string_view{};
-}
-
-bool IsRequired(GpuBackend backend) noexcept {
-    const std::string_view expected = backend == GpuBackend::D3D12 ? "d3d12" : "vulkan";
-    std::string_view list = EnvironmentValue("RADRAY_TEST_REQUIRED_BACKENDS");
-    while (!list.empty()) {
-        const size_t comma = list.find(',');
-        std::string_view token = list.substr(0, comma);
-        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
-        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
-        const bool matches = std::ranges::equal(token, expected, [](char a, char b) {
-            return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
-        });
-        if (matches) return true;
-        if (comma == std::string_view::npos) break;
-        list.remove_prefix(comma + 1);
-    }
-    return false;
 }
 
 bool IsGpuValidationRequested() noexcept {
@@ -65,13 +65,50 @@ void FailTest(std::string_view reason) {
 
 }  // namespace
 
+bool IsInactiveTestDesktop() noexcept {
+#ifdef RADRAY_PLATFORM_WINDOWS
+    BOOL input{};
+    return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_IO, &input, sizeof(input), nullptr) && !input;
+#else
+    return false;
+#endif
+}
+
+bool IsBackendRequired(GpuBackend backend) noexcept {
+    const std::string_view expected = backend == GpuBackend::D3D12 ? "d3d12" : "vulkan";
+    std::string_view list = EnvironmentValue("RADRAY_TEST_REQUIRED_BACKENDS");
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        std::string_view token = list.substr(0, comma);
+        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
+        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+        const bool matches = std::ranges::equal(token, expected, [](char a, char b) {
+            return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
+        });
+        if (matches) return true;
+        if (comma == std::string_view::npos) break;
+        list.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info) {
     return info.param == GpuBackend::D3D12 ? "D3D12" : "Vulkan";
 }
 
 void GpuTest::TearDown() {
-    for (const auto& device : _devices) DirectQueue(*device).Wait();
+    for (const auto& device : _devices) {
+        if (device->IsValid()) DirectQueue(*device).Wait();
+    }
     _devices.clear();
+#if defined(RADRAY_ENABLE_D3D12)
+    // The layer is process-wide. Keep it active until the test's devices retire,
+    // then release it before another backend creates its own presentation queues.
+    if (_dxgiFactory) {
+        Microsoft::WRL::ComPtr<ID3D12Debug4> debug;
+        if (SUCCEEDED(::D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->DisableDebugLayer();
+    }
+#endif
     _dxgiFactory.reset();
     _dxgiContext.reset();
     if (_vulkanInstance) {
@@ -82,12 +119,13 @@ void GpuTest::TearDown() {
     EXPECT_EQ(_rhiErrors.load(), 0u) << "RHI validation reported diagnostics the test did not expect";
 }
 
-Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCount, bool enableRhiValidation) {
+Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCount, bool enableRhiValidation,
+                                      [[maybe_unused]] uint32_t d3d12CopyQueueCount) {
     string reason;
     OpenStatus status = OpenStatus::Unavailable;
     if (backend == GpuBackend::D3D12) {
 #if defined(RADRAY_ENABLE_D3D12)
-        status = CreateD3D12Device(reason, directQueueCount, enableRhiValidation);
+        status = CreateD3D12Device(reason, directQueueCount, enableRhiValidation, d3d12CopyQueueCount);
 #else
         reason = "D3D12 backend is not built";
 #endif
@@ -99,14 +137,14 @@ Nullable<Device*> GpuTest::OpenDevice(GpuBackend backend, uint32_t directQueueCo
 #endif
     }
     if (status == OpenStatus::Opened) return _devices.back().get();
-    if (status == OpenStatus::UnsupportedTopology || (status == OpenStatus::Unavailable && !IsRequired(backend)))
+    if (status == OpenStatus::UnsupportedTopology || (status == OpenStatus::Unavailable && !IsBackendRequired(backend)))
         SkipTest(reason);
     else
         FailTest(reason);
     return nullptr;
 }
 
-GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation) {
+GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation, [[maybe_unused]] uint32_t copyQueueCount) {
 #if defined(RADRAY_ENABLE_D3D12)
     if (!_dxgiFactory) {
         auto context = CreateDXGIDiagnosticContext();
@@ -141,7 +179,7 @@ GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, uint32_t directQu
         reason = "no D3D12 adapter is available";
         return OpenStatus::Unavailable;
     }
-    const D3D12DeviceDescriptor desc{.Factory = _dxgiFactory.get(), .AdapterIndex = adapter, .QueueCounts = {directQueueCount, 0, 0}};
+    const D3D12DeviceDescriptor desc{.Factory = _dxgiFactory.get(), .AdapterIndex = adapter, .QueueCounts = {directQueueCount, 0, copyQueueCount}};
     return AddDevice(CreateDevice(desc, {.IsEnabled = enableRhiValidation, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
 #else
     reason = "D3D12 backend is not built";
@@ -149,7 +187,7 @@ GpuTest::OpenStatus GpuTest::CreateD3D12Device(string& reason, uint32_t directQu
 #endif
 }
 
-GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, uint32_t directQueueCount, bool enableRhiValidation) {
+GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, [[maybe_unused]] uint32_t directQueueCount, [[maybe_unused]] bool enableRhiValidation) {
 #if defined(RADRAY_ENABLE_VULKAN)
     if (!_vulkanInstance) {
         _vulkanInstance = InitVulkanEnv({.AppName = "radray_render_test",
@@ -186,7 +224,7 @@ GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, uint32_t directQ
     if (directQueueCount > 1) {
         auto* instance = static_cast<vulkan::InstanceVulkanImpl*>(_vulkanInstance.Get());
         vector<VkPhysicalDevice> devices;
-        if (vulkan::EnumerateVectorFromVkFunc(devices, vkEnumeratePhysicalDevices, instance->_instance) != VK_SUCCESS || *adapter >= devices.size()) {
+        if (vulkan::EnumerateVectorFromVkFunc(devices, vkEnumeratePhysicalDevices, instance->Instance) != VK_SUCCESS || *adapter >= devices.size()) {
             reason = "cannot enumerate physical devices for the queue topology";
             return OpenStatus::Failed;
         }
@@ -200,6 +238,13 @@ GpuTest::OpenStatus GpuTest::CreateVulkanDevice(string& reason, uint32_t directQ
     }
     const VulkanCommandQueueDescriptor queues[]{{QueueType::Direct, directQueueCount}};
     const VulkanDeviceDescriptor desc{.PhysicalDeviceIndex = adapter, .Queues = queues};
+    if (DisableSeparateDepthStencilLayouts) {
+        auto features = vulkan::GetRhiFeatureRequestsVulkan();
+        features.SeparateDepthStencilLayouts = vulkan::FeatureRequirementVulkan::Disabled;
+        auto native = vulkan::CreateDeviceVulkan(desc, features);
+        if (!native) return OpenStatus::Failed;
+        return AddDevice(detail::CreateValidationDevice(native.Release(), {.IsEnabled = true, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
+    }
     return AddDevice(CreateDevice(desc, {.IsEnabled = enableRhiValidation, .LogCallback = OnRhiMessage, .LogUserData = this}), reason);
 #else
     reason = "Vulkan backend is not built";
@@ -221,7 +266,7 @@ GpuTest::OpenStatus GpuTest::AddDevice(Nullable<shared_ptr<Device>> device, stri
 }
 
 void GpuTest::OnNativeMessage(LogLevel level, std::string_view message, void* userData) {
-    if (level != LogLevel::Err && level != LogLevel::Critical) return;
+    if (level != LogLevel::Err && level != LogLevel::Critical && !(level == LogLevel::Warn && static_cast<GpuTest*>(userData)->FailOnNativeWarnings)) return;
     static_cast<GpuTest*>(userData)->_nativeErrors.fetch_add(1, std::memory_order_relaxed);
     RADRAY_ERR_LOG("native validation: {}", message);
 }
@@ -278,7 +323,7 @@ vector<byte> MapAndRead(Buffer& readback) {
 }
 
 uint32_t CopyRowPitch(const Device& device, uint32_t width, uint32_t bytesPerTexel) noexcept {
-    const uint32_t alignment = std::max(1u, device.GetCapabilities().Limits.TextureDataPitchAlignment);
+    const uint32_t alignment = std::max(1u, device.GetCapability(capabilities::TextureDataPitchAlignment));
     return (width * bytesPerTexel + alignment - 1) / alignment * alignment;
 }
 
@@ -302,18 +347,18 @@ void Barrier(CommandBuffer& commands, std::initializer_list<ResourceBarrierDescr
     commands.ResourceBarrier(std::span{barriers.begin(), barriers.size()});
 }
 
-vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferStates state, uint64_t size) {
+vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferSyncState state, uint64_t size) {
     auto readback = CreateReadbackBuffer(device, size).Unwrap();
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
-    Barrier(commands, {BarrierBufferDescriptor{.Target = &buffer, .Before = state, .After = BufferState::CopySource}});
+    Barrier(commands, {MakeBufferBarrier(&buffer, state, BufferSyncState::CopySource())});
     commands.CopyBufferToBuffer(readback.get(), 0, &buffer, 0, size);
-    Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     SubmitAndWait(device, recording);
     return MapAndRead(*readback);
 }
 
-vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, uint32_t layer) {
+vector<byte> ReadTexture(Device& device, Texture& texture, TextureSyncState state, uint32_t layer) {
     const auto desc = texture.GetDesc();
     const uint32_t texelSize = GetTextureFormatBytesPerPixel(desc.Format);
     const uint32_t pitch = CopyRowPitch(device, desc.Width, texelSize);
@@ -321,9 +366,9 @@ vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, 
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
     const SubresourceRange range{layer, 1, 0, 1};
-    Barrier(commands, {BarrierTextureDescriptor{.Target = &texture, .Before = state, .After = TextureState::CopySource, .Range = range}});
+    Barrier(commands, {MakeTextureBarrier(&texture, state, TextureSyncState::CopySource(), range)});
     commands.CopyTextureToBuffer(readback.get(), 0, &texture, range);
-    Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     SubmitAndWait(device, recording);
     const auto pitched = MapAndRead(*readback);
     vector<byte> texels;
@@ -335,7 +380,7 @@ vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, 
     return texels;
 }
 
-void UploadTexture(Device& device, Texture& texture, TextureStates state, std::span<const byte> texels) {
+void UploadTexture(Device& device, Texture& texture, TextureSyncState state, std::span<const byte> texels) {
     const auto desc = texture.GetDesc();
     const uint32_t rowSize = desc.Width * GetTextureFormatBytesPerPixel(desc.Format);
     const uint32_t pitch = CopyRowPitch(device, desc.Width, GetTextureFormatBytesPerPixel(desc.Format));
@@ -345,8 +390,8 @@ void UploadTexture(Device& device, Texture& texture, TextureStates state, std::s
     auto upload = CreateUploadBuffer(device, pitched, BufferUse::CopySource).Unwrap();
     auto recording = BeginRecording(device);
     auto& commands = *recording.Commands;
-    Barrier(commands, {BarrierBufferDescriptor{.Target = upload.get(), .Before = BufferState::HostWrite, .After = BufferState::CopySource},
-                       BarrierTextureDescriptor{.Target = &texture, .Before = state, .After = TextureState::CopyDestination}});
+    Barrier(commands, {MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                       MakeTextureBarrier(&texture, state, TextureSyncState::CopyDest())});
     commands.CopyBufferToTexture(&texture, {0, 1, 0, 1}, upload.get(), 0);
     SubmitAndWait(device, recording);
 }

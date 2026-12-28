@@ -22,14 +22,21 @@ function(radray_check_package_targets package)
 endfunction()
 
 function(radray_check_dxc_package)
-    if (NOT RadRayDXC_VERSION STREQUAL "1.9.2609.radray.4")
-        message(FATAL_ERROR "RadRay requires DXC fork 1.9.2609.radray.4; found '${RadRayDXC_VERSION}'. Run python tools/fetch_sdks.py restore.")
+    if (NOT RadRayDXC_VERSION STREQUAL "1.10.2611.radray.4" OR
+        NOT RadRayDXC_ABI STREQUAL "6" OR NOT RadRayDXC_METADATA_SCHEMA STREQUAL "12")
+        message(FATAL_ERROR "RadRay requires DXC fork 1.10.2611.radray.4 (ABI 6, metadata schema 12), "
+            "found '${RadRayDXC_VERSION}'. "
+            "Run python tools/fetch_sdks.py restore or set RADRAY_DXC_ROOT to the matching SDK.")
     endif()
-    radray_check_package_targets(RadRayDXC RadRayDXC::Headers RadRayDXC::Compiler RadRayDXC::Validator)
-    foreach(target RadRayDXC::Compiler RadRayDXC::Validator)
-        get_target_property(runtime "${target}" IMPORTED_LOCATION)
-        if (NOT EXISTS "${runtime}")
-            message(FATAL_ERROR "RadRayDXC runtime is missing: ${runtime}")
+    radray_check_package_targets(RadRayDXC RadRayDXC::Headers)
+    get_target_property(include_dirs RadRayDXC::Headers INTERFACE_INCLUDE_DIRECTORIES)
+    foreach(include_dir IN LISTS include_dirs)
+        if ((WIN32 OR EXISTS "${include_dir}/dxc/WinAdapter.h") AND
+            EXISTS "${include_dir}/dxc/dxcapi.h" AND EXISTS "${include_dir}/dxc/dxcapi_radrayext.h" AND
+            EXISTS "${include_dir}/dxc/radray_metadata.h" AND EXISTS "${include_dir}/dxc/radray_records.h" AND
+            EXISTS "${include_dir}/dxc/radray_visitors.h" AND EXISTS "${include_dir}/dxc/radray_requests.h")
+            return()
         endif()
     endforeach()
+    message(FATAL_ERROR "RadRayDXC::Headers is missing the schema 12 SDK reader or request headers")
 endfunction()

@@ -1,7 +1,5 @@
 #pragma once
 
-// 固定的 Extract/Prepare/Record/Submit 执行顺序见 docs/architecture/runtime.md。
-
 #include <cstdint>
 
 #include <radray/gpu/types.h>
@@ -55,6 +53,7 @@ public:
     Nullable<const RDGGpuTimingSnapshot*> GetCompletedGpuTiming(const FrameSlot& slot) const noexcept;
 
 protected:
+    virtual void OnFramePrepared(FrameSlot& slot) noexcept;
     virtual void OnFrameSlotRetired(FrameSlot& slot, const RDGGpuTimingSnapshot& snapshot) noexcept;
     virtual void ExtractFrameData(FrameSlot& slot) noexcept = 0;
     // 执行回调可在 Record 期间借用管线输入；清理时不得访问它。
@@ -65,6 +64,7 @@ protected:
 private:
     class SlotState;
     RDGDeviceConstraints _constraints;
+    RDGTransientResourcePool _transientPool;
     vector<unique_ptr<SlotState>> _slotStates;
 };
 

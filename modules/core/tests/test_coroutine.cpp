@@ -18,7 +18,7 @@ using Scheduler = ManualCoroutineScheduler<KeyedRecord>;
 class WaitForDispatch {
 public:
     WaitForDispatch(Scheduler& records, stop_token stop, int key) noexcept
-        : _records(records), _stop(stop), _key(key) {}
+        : _records(records), _stop(std::move(stop)), _key(key) {}
 
     bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> continuation) {

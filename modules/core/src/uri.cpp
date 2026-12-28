@@ -1,5 +1,7 @@
 #include <radray/uri.h>
 
+#include <radray/platform.h>
+
 #include <algorithm>
 #include <charconv>
 #include <radray/text_encoding.h>
@@ -192,7 +194,7 @@ std::optional<Uri> Uri::TryCreate(const Uri& base, const Uri& reference) {
 
 std::optional<Uri> Uri::FromFilePath(const std::filesystem::path& path) {
     if (!path.is_absolute()) return std::nullopt;
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     const auto wide = path.generic_wstring();
     const auto bytes = ToMultiByte(wide);
     if (!bytes || ToWideChar(*bytes) != std::wstring_view{wide}) return std::nullopt;
@@ -202,7 +204,7 @@ std::optional<Uri> Uri::FromFilePath(const std::filesystem::path& path) {
     std::string_view value{bytes};
 #endif
     string result{"file://"};
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     if (value.starts_with("//"))
         value.remove_prefix(2);
     else
@@ -222,7 +224,7 @@ std::optional<std::filesystem::path> Uri::ToFilePath() const {
         !AbsolutePath().starts_with('/')) return std::nullopt;
     string path;
     auto encoded = AbsolutePath();
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     if (!Host().empty()) {
         path = "//";
         encoded = AsString().substr(_host.Offset);
@@ -238,14 +240,14 @@ std::optional<std::filesystem::path> Uri::ToFilePath() const {
         if (c == '%') {
             c = static_cast<char>(16 * Hex(encoded[i + 1]) + Hex(encoded[i + 2]));
             if (c == '/' || c == '\0') return std::nullopt;
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
             if (c == '\\') return std::nullopt;
 #endif
             i += 2;
         }
         path += c;
     }
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     const auto wide = ToWideChar(path);
     if (!wide || ToMultiByte(*wide) != path || path.starts_with("//./") || path.starts_with("//?/")) return std::nullopt;
     std::filesystem::path native{*wide};

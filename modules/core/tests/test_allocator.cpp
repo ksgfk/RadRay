@@ -271,5 +271,53 @@ TEST(BestFitAllocator, FragmentedReuseNeverOverlapsLiveRanges) {
     EXPECT_TRUE(allocator.Allocate(97));
 }
 
+TEST(BestFitAllocator, ExpandAndShrinkPreserveOffsetsAndExtent) {
+    BestFitAllocator allocator{16};
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 0u);
+    const auto a = allocator.Allocate(6);
+    const auto b = allocator.Allocate(4);
+    ASSERT_TRUE(a && b);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 10u);
+
+    // Expanding coalesces with the trailing free block [10, 16) -> [10, 32).
+    allocator.Expand(32);
+    EXPECT_EQ(allocator.GetCapacity(), 32u);
+    EXPECT_EQ(allocator.GetFreeCount(), 22u);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 10u);
+
+    const auto c = allocator.Allocate(22);
+    ASSERT_TRUE(c);
+    EXPECT_EQ(c->Offset, 10u);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 32u);
+    EXPECT_FALSE(allocator.Shrink(16));
+
+    // Freeing the tail lowers extent and allows shrinking down to >= extent.
+    allocator.Destroy(*c);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 10u);
+    EXPECT_FALSE(allocator.Shrink(9));
+    EXPECT_TRUE(allocator.Shrink(12));
+    EXPECT_EQ(allocator.GetCapacity(), 12u);
+    EXPECT_EQ(allocator.GetFreeCount(), 2u);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 10u);
+
+    // Expanding from a completely full allocator appends a new trailing range.
+    const auto d = allocator.Allocate(2);
+    ASSERT_TRUE(d);
+    EXPECT_EQ(allocator.GetFreeCount(), 0u);
+    allocator.Expand(20);
+    EXPECT_EQ(allocator.GetCapacity(), 20u);
+    EXPECT_EQ(allocator.GetFreeCount(), 8u);
+    const auto e = allocator.Allocate(8);
+    ASSERT_TRUE(e);
+    EXPECT_EQ(e->Offset, 12u);
+
+    allocator.Destroy(*e);
+    allocator.Destroy(*d);
+    allocator.Destroy(*b);
+    allocator.Destroy(*a);
+    EXPECT_EQ(allocator.GetAllocatedExtent(), 0u);
+    EXPECT_EQ(allocator.GetFreeCount(), 20u);
+}
+
 }  // namespace
 }  // namespace radray

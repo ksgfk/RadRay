@@ -12,31 +12,13 @@
 
 namespace radray::gpu {
 
-SwapChainFrame::SwapChainFrame(SwapChainFrame&& other) noexcept {
-    swap(*this, other);
-}
-
-SwapChainFrame& SwapChainFrame::operator=(SwapChainFrame&& other) noexcept {
-    SwapChainFrame tmp{std::move(other)};
-    swap(*this, tmp);
-    return *this;
-}
-
-Texture* SwapChainFrame::GetBackBuffer() const noexcept { return _backBuffer; }
-
-uint32_t SwapChainFrame::GetBackBufferIndex() const noexcept { return _backBufferIndex; }
-
-SwapChainSyncObject* SwapChainFrame::GetWaitToDraw() const noexcept { return _waitToDraw; }
-
-SwapChainSyncObject* SwapChainFrame::GetReadyToPresent() const noexcept { return _readyToPresent; }
-
-bool SwapChainFrame::IsValid() const noexcept { return _owner != nullptr; }
-
-bool SwapChainFrame::IsFrom(const SwapChain* owner) const noexcept { return IsValid() && _owner == owner; }
-
 GpuObjectTags PipelineCache::GetTag() const noexcept { return GpuObjectTag::PipelineCache; }
 
+GpuObjectTags GpuObject::GetTag() const noexcept { return GpuObjectTag::UNKNOWN; }
+
 GpuObjectTags Device::GetTag() const noexcept { return GpuObjectTag::Device; }
+
+Nullable<DeviceExtension*> Device::QueryExtension(std::string_view) noexcept { return nullptr; }
 
 Nullable<unique_ptr<PipelineCache>> Device::CreatePipelineCache(std::span<const byte>) noexcept { return nullptr; }
 
@@ -57,35 +39,6 @@ GpuObjectTags GraphicsCommandEncoder::GetTag() const noexcept { return GpuObject
 GpuObjectTags ComputeCommandEncoder::GetTag() const noexcept { return GpuObjectTag::ComputeCmdEncoder; }
 
 GpuObjectTags Fence::GetTag() const noexcept { return GpuObjectTag::Fence; }
-
-GpuObjectTags SwapChainSyncObject::GetTag() const noexcept { return GpuObjectTag::UNKNOWN; }
-
-GpuObjectTags SwapChain::GetTag() const noexcept { return GpuObjectTag::SwapChain; }
-
-SwapChainFrame SwapChain::MakeFrame(
-    SwapChain* owner,
-    uint64_t token,
-    Texture* backBuffer,
-    uint32_t backBufferIndex,
-    SwapChainSyncObject* waitToDraw,
-    SwapChainSyncObject* readyToPresent) noexcept {
-    SwapChainFrame f{};
-    f._owner = owner;
-    f._token = token;
-    f._backBuffer = backBuffer;
-    f._backBufferIndex = backBufferIndex;
-    f._waitToDraw = waitToDraw;
-    f._readyToPresent = readyToPresent;
-    return f;
-}
-
-bool SwapChain::ValidateFrame(const SwapChainFrame& frame, const SwapChain* expectedOwner, uint64_t expectedToken) noexcept {
-    return frame.IsValid() && frame._owner == expectedOwner && frame._token == expectedToken;
-}
-
-void SwapChain::InvalidateFrame(SwapChainFrame& frame) noexcept {
-    frame = SwapChainFrame{};
-}
 
 GpuObjectTags Buffer::GetTag() const noexcept { return GpuObjectTag::Buffer; }
 
@@ -108,10 +61,6 @@ GpuObjectTags GraphicsPipelineState::GetTag() const noexcept { return GpuObjectT
 GpuObjectTags ComputePipelineState::GetTag() const noexcept { return GpuObjectTag::ComputePipelineState; }
 
 GpuObjectTags Sampler::GetTag() const noexcept { return GpuObjectTag::Sampler; }
-
-GpuObjectTags InstanceVulkan::GetTag() const noexcept { return GpuObjectTag::VkInstance; }
-
-GpuObjectTags DXGIFactory::GetTag() const noexcept { return GpuObjectTag::DXGIFactory; }
 
 AttachmentSignature GetAttachmentSignature(const GraphicsPipelineStateDescriptor& desc) {
     AttachmentSignature result{{}, {}, desc.MultiSample.Count};
@@ -140,17 +89,37 @@ std::optional<SubresourceRange> NormalizeSubresourceRange(const TextureDescripto
     return range;
 }
 
-bool AreWaitStagesSupported(QueueType queue, PipelineStages stages) noexcept {
+PipelineStages SupportedStages(QueueType queue) noexcept {
     using enum PipelineStage;
     constexpr auto copy = TopOfPipe | Copy | BottomOfPipe | AllCommands;
     constexpr auto compute = copy | DrawIndirect | ComputeShader;
     constexpr auto direct = compute | VertexInput | VertexShader | PixelShader | DepthStencil | ColorAttachment | AllGraphics;
     switch (queue) {
-        case QueueType::Direct: return stages && !(stages & ~direct);
-        case QueueType::Compute: return stages && !(stages & ~compute);
-        case QueueType::Copy: return stages && !(stages & ~copy);
-        default: return false;
+        case QueueType::Direct: return direct;
+        case QueueType::Compute: return compute;
+        case QueueType::Copy: return copy;
+        default: return {};
     }
+}
+
+bool AreWaitStagesSupported(QueueType queue, PipelineStages stages) noexcept {
+    return stages && !(stages & ~SupportedStages(queue));
+}
+
+bool ValidTextureHints(const TextureDescriptor& desc) noexcept {
+    constexpr auto attachments = TextureUse::RenderTarget | TextureUse::DepthStencilWrite | TextureUse::DepthStencilRead | TextureUse::PixelLocal;
+    return !desc.Hints.HasFlag(ResourceHint::Memoryless) ||
+           (desc.Usage && !(desc.Usage & ~attachments) && !desc.Hints.HasFlag(ResourceHint::External));
+}
+
+BarrierTextureDescriptor MakeTextureBarrier(Texture* target, TextureSyncState before, TextureSyncState after,
+                                            SubresourceRange range, bool discardContent, bool afterWait) noexcept {
+    return {target, range, before, after, discardContent, afterWait};
+}
+
+BarrierBufferDescriptor MakeBufferBarrier(Buffer* target, BufferSyncState before, BufferSyncState after,
+                                          BufferRange range, bool afterWait) noexcept {
+    return {target, range, before, after, afterWait};
 }
 
 bool IsValidShaderStages(ShaderStages stages) noexcept {
@@ -172,9 +141,15 @@ bool IsValidSamplerDescriptor(const SamplerDescriptor& s) noexcept {
 }
 
 bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexcept {
+    constexpr BindingFlags allowedFlags = BindingFlags{BindingFlag::PartiallyBound} | BindingFlag::VariableCount;
+    if ((b.Flags.value() & ~allowedFlags.value()) != 0) return false;
+    const bool bindless = b.Flags.HasFlag(BindingFlag::PartiallyBound) || b.Flags.HasFlag(BindingFlag::VariableCount);
     if (!EnumContains(b.Kind) || !b.Count || !IsValidShaderStages(b.Stages) ||
         (b.ImmutableSampler && (b.Kind != BindingKind::Sampler || b.Count != 1))) return false;
-    const bool singleRootBuffer = b.Count == 1 && CanBeRootDescriptor(b.Kind);
+    if (bindless && b.Kind != BindingKind::RawBuffer && b.Kind != BindingKind::StructuredBuffer && b.Kind != BindingKind::Texture) {
+        return false;
+    }
+    const bool singleRootBuffer = b.Count == 1 && !bindless && CanBeRootDescriptor(b.Kind);
     if (backend == GpuBackend::D3D12 && b.D3D12) {
         const auto& d = *b.D3D12;
         return d.RegisterType == GetBindingRegisterClass(b.Kind) && EnumContains(d.Placement) &&
@@ -183,17 +158,24 @@ bool IsValidBindingMapping(const BindingDescriptor& b, GpuBackend backend) noexc
     }
     if (backend == GpuBackend::Vulkan && b.Vulkan) {
         const auto& v = *b.Vulkan;
-        return EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
+        return (!v.InputAttachmentIndex || (!bindless && b.Kind == BindingKind::Texture && b.Count == 1 && b.Stages == ShaderStage::Pixel && EnumContains(v.InputType))) &&
+               EnumContains(v.Placement) && v.Set != std::numeric_limits<uint32_t>::max() &&
                (v.Placement != VulkanBufferDescriptorPlacement::Dynamic || singleRootBuffer);
     }
     return false;
 }
 
 bool BindingMappingsOverlap(const BindingDescriptor& a, const BindingDescriptor& b, GpuBackend backend) noexcept {
-    if (backend == GpuBackend::D3D12 && a.D3D12 && b.D3D12)
+    if (backend == GpuBackend::D3D12 && a.D3D12 && b.D3D12) {
+        const uint64_t aEnd = a.Flags.HasFlag(BindingFlag::VariableCount)
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : uint64_t{a.D3D12->Register} + a.Count;
+        const uint64_t bEnd = b.Flags.HasFlag(BindingFlag::VariableCount)
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : uint64_t{b.D3D12->Register} + b.Count;
         return a.D3D12->Space == b.D3D12->Space && a.D3D12->RegisterType == b.D3D12->RegisterType &&
-               uint64_t{a.D3D12->Register} < uint64_t{b.D3D12->Register} + b.Count &&
-               uint64_t{b.D3D12->Register} < uint64_t{a.D3D12->Register} + a.Count;
+               uint64_t{a.D3D12->Register} < bEnd && uint64_t{b.D3D12->Register} < aEnd;
+    }
     return backend == GpuBackend::Vulkan && a.Vulkan && b.Vulkan &&
            a.Vulkan->Set == b.Vulkan->Set && a.Vulkan->Binding == b.Vulkan->Binding;
 }
@@ -221,15 +203,14 @@ bool CanBeRootDescriptor(BindingKind kind) noexcept {
            kind == BindingKind::RWStructuredBuffer || kind == BindingKind::RawBuffer || kind == BindingKind::RWRawBuffer;
 }
 
-TextureStates TextureStateForAspect(TextureStates states, TextureAspect aspect) noexcept {
-    const bool depthRead = states.HasFlag(TextureState::DepthReadStencilWrite);
-    const bool stencilRead = states.HasFlag(TextureState::DepthWriteStencilRead);
-    if (!depthRead && !stencilRead) return states;
-    const bool read = aspect == TextureAspect::Depth ? depthRead : stencilRead;
-    auto result = TextureStates{states.value() & ~(uint32_t(TextureState::DepthReadStencilWrite) | uint32_t(TextureState::DepthWriteStencilRead))};
-    if (!read) result = TextureStates{result.value() & ~uint32_t(TextureState::ShaderRead)};
-    result |= read ? TextureState::DepthRead : TextureState::DepthWrite;
-    return result;
+TextureSyncState TextureSyncForAspect(TextureSyncState state, TextureAspect aspect) noexcept {
+    const bool depthRead = state.Layout == TextureLayout::DepthReadStencilWrite;
+    if (!depthRead && state.Layout != TextureLayout::DepthWriteStencilRead) return state;
+    if (aspect != TextureAspect::Depth && aspect != TextureAspect::Stencil) return state;
+    if ((aspect == TextureAspect::Depth) != depthRead) return TextureSyncState::DepthStencilWrite();
+    state.Layout = TextureLayout::DepthStencilRead;
+    state.Access &= ~AccessFlags{AccessFlag::DepthStencilWrite};
+    return state;
 }
 
 bool IsDepthStencilViewUsage(TextureViewUsage usage) noexcept {
@@ -524,15 +505,15 @@ std::string_view format_as(PipelineStage v) noexcept {
     return v == PipelineStage::NONE ? "NONE" : EnumFlagBitNameOr(v);
 }
 
-std::string_view format_as(BufferState v) noexcept {
+std::string_view format_as(AccessFlag v) noexcept {
     // 位标志枚举, 取值超出默认反射范围, 需按位反射。
-    return EnumFlagBitNameOr(v);
+    return v == AccessFlag::None ? "None" : EnumFlagBitNameOr(v);
 }
 
 std::string_view format_as(ResolveMode v) noexcept { return magic_enum::enum_name(v); }
 
-std::string_view format_as(TextureState v) noexcept {
-    return EnumFlagBitNameOr(v);
+std::string_view format_as(TextureLayout v) noexcept {
+    return EnumNameOr(v);
 }
 
 std::string_view format_as(TextureViewUsage v) noexcept {
@@ -558,30 +539,18 @@ std::string_view format_as(GpuObjectTag v) noexcept {
         case GpuObjectTag::PipelineState: return "PipelineState";
         case GpuObjectTag::GraphicsPipelineState: return "GraphicsPipelineState";
         case GpuObjectTag::ComputePipelineState: return "ComputePipelineState";
-        case GpuObjectTag::SwapChain: return "SwapChain";
         case GpuObjectTag::Resource: return "Resource";
         case GpuObjectTag::Buffer: return "Buffer";
         case GpuObjectTag::Texture: return "Texture";
-        case GpuObjectTag::RenderPass: return "RenderPass";
-        case GpuObjectTag::Framebuffer: return "Framebuffer";
         case GpuObjectTag::ResourceView: return "ResourceView";
         case GpuObjectTag::TextureView: return "TextureView";
         case GpuObjectTag::Sampler: return "Sampler";
-        case GpuObjectTag::VkInstance: return "VkInstance";
-        case GpuObjectTag::DXGIFactory: return "DXGIFactory";
+        case GpuObjectTag::PipelineCache: return "PipelineCache";
         default: return "UNKNOWN";
     }
 }
 
-std::string_view format_as(PresentMode v) noexcept {
-    return EnumNameOr(v);
-}
-
 std::string_view format_as(FenceStatus v) noexcept {
-    return EnumNameOr(v);
-}
-
-std::string_view format_as(SwapChainStatus v) noexcept {
     return EnumNameOr(v);
 }
 

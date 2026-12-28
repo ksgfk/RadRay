@@ -1,5 +1,7 @@
 #include <radray/inline_vector.h>
 
+#include <radray/platform.h>
+
 #include <cstdlib>
 #include <iterator>
 #include <new>
@@ -7,7 +9,7 @@
 
 #include <gtest/gtest.h>
 
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
 #include <malloc.h>
 #endif
 
@@ -27,7 +29,7 @@ void* Allocate(size_t size) {
 void* AllocateAligned(size_t size, size_t alignment) {
     if (Enabled) ++Count;
     size = std::max(size, size_t{1});
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     void* result = _aligned_malloc(size, alignment);
 #else
     void* result = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
@@ -37,7 +39,7 @@ void* AllocateAligned(size_t size, size_t alignment) {
 }
 
 void FreeAligned(void* value) noexcept {
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     _aligned_free(value);
 #else
     std::free(value);

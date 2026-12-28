@@ -1,23 +1,8 @@
 # RadRay
 
-C++20 实时渲染器。D3D12 + Vulkan 后端，Windows 为主平台，macOS 走 Vulkan-on-Metal。
+C++20 实时渲染器。Windows 提供 D3D12 和 Vulkan 后端，Linux 使用 Vulkan，提供 XCB 和 Wayland 窗口，支持外部 Xlib 表面和无头构建。macOS 使用 Vulkan-on-Metal。
 
-## 文档
-
-| 我要做什么 | 读哪里 |
-|---|---|
-| 了解仓库结构、定位子系统 | [docs/architecture/overview.md](docs/architecture/overview.md) |
-| 配置、构建、跑测试、拉依赖 | [docs/guide/build-test.md](docs/guide/build-test.md) |
-| 性能采样、基准对照与历史测量 | [性能测量](docs/guide/performance.md) |
-| 配置 IDE / clangd / 调试器 | [docs/guide/dev-env.md](docs/guide/dev-env.md) |
-| 当前设计、术语与取舍 | 从[架构地图](docs/architecture/overview.md)进入所属子系统文档 |
-| 整理文档、使用项目 doc / grill 技能 | [文档维护](docs/guide/documentation.md) |
-| 查阅开发历史、计划与验收记录 | [历史目录](docs/history/README.md) |
-
-[AGENTS.md](AGENTS.md) 也是长期文档，记录仓库级约束与阅读入口。
-长期知识集中在它与 `docs/architecture/`、`docs/guide/`，历史版本由 Git 保存。
-
-当前主线提供 core、window、gpu 契约与 gpu_impl 双后端、[runtime 环境、场景与网格绘制接口](docs/architecture/runtime.md)，以及统一的 shader 编译、反射与布局库。
+当前主线提供 `core`、`window`、`gpu` 契约与 `gpu_impl` 双后端、`runtime` 环境/场景/网格绘制接口，以及统一的 `shader` 编译、反射与布局库。
 
 ## 快速开始
 
@@ -31,9 +16,15 @@ cmake --build --preset win-x64-debug --parallel 24
 ctest --preset win-x64-debug
 ```
 
-二进制在 `build/windows-x64-msvc/Debug/_build/<Config>/`。
-需要将 RadRay 静态链接进 native DLL 并启用 mimalloc 静态覆盖时，使用独立的
-[`-staticcrt` 构建路线](docs/guide/build-test.md#静态-crt-与-mimalloc)。
+二进制输出在 `build/<triplet>/<Config>/_build/<Config>/`。
+
+### 着色器编译器
+
+当前使用 `radray_dxc 1.10.2611.radray.4`（ABI 6，元数据 schema 12）。离线反射和运行时编译只接受 schema 12 的着色器元数据。升级后请从源码重新生成旧版着色器产物、测试数据和编译缓存。运行时编译保留顶点、像素和计算阶段的严格布局约束。Linux 应将 `radray_shader_worker` 与宿主程序放在同一目录。
+
+使用单独解压的 SDK 时，在配置命令中加上 `-DRADRAY_DXC_ROOT=<SDK 根目录>`。测试着色器生成器和 CTest 会使用该配置。直接运行编译工具、示例或基准时，Windows 通过 `. tools/dev_env.ps1 -Triplet windows-x64-msvc -Config Debug -DxcRoot <SDK 根目录>` 设置当前会话，Linux 将 SDK 的 `lib` 目录加入 `LD_LIBRARY_PATH`。
+
+Windows 会优先加载可执行文件旁的 `dxcompiler.dll` 和 `dxil.dll`。如果以前在输出目录部署过这两个文件，升级时应使用同一发布包中的两个 DLL 一起替换。
 
 ## License
 

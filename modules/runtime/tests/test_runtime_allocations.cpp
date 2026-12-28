@@ -1,19 +1,36 @@
+#include <radray/gpu/external_resource.h>
+#include <radray/gpu/validation.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/types.h>
+#include <radray/gpu/vulkan_extension.h>
 #include <gtest/gtest.h>
+
+#include <radray/platform.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <span>
+#include <utility>
 
+#include <radray/intrusive_ptr.h>
+#include <radray/nullable.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/rdg.h>
 #include <radray/runtime/readback_queue.h>
+#include <radray/runtime/render_graph_pipeline.h>
+#include <radray/runtime/surface_presenter.h>
 #include <radray/runtime/transient_parameter_pool.h>
 #include <radray/types.h>
+#ifdef RADRAY_ENABLE_VULKAN
+#include <radray/gpu_impl/backend/swap_chain_vulkan.h>
+#endif
 
 #include "test_fakes.h"
 
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
 #include <malloc.h>
 #endif
 
@@ -46,7 +63,7 @@ void* AllocateAligned(size_t size, size_t alignment) {
         AllocatedBytes += size;
     }
     size = std::max(size, size_t{1});
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     void* result = _aligned_malloc(size, alignment);
 #else
     void* result = std::aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
@@ -57,7 +74,7 @@ void* AllocateAligned(size_t size, size_t alignment) {
 
 void DeallocateAligned(void* ptr) noexcept {
     if (ptr != nullptr && Enabled) ++Deallocations;
-#ifdef _WIN32
+#ifdef RADRAY_PLATFORM_WINDOWS
     _aligned_free(ptr);
 #else
     std::free(ptr);
@@ -153,7 +170,7 @@ TEST(RuntimeAllocationsTest, O2ProbeCalibrationAndSteadyStateZeroAllocations) {
         for (uint32_t i = 0; i < kKeyCount; ++i) {
             ASSERT_TRUE(slot.AcquireParameterSet(layout, keys[i]));
         }
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // Warmup
@@ -200,19 +217,14 @@ TEST(RuntimeAllocationsTest, O1SteadyStateRdgBuildAndInlineGeneratorZeroGlobalAl
                                            std::memcpy(out.Bytes.data(), &val, sizeof(val));
                                            return true;
                                        }));
-        graph.AddRasterPass(longRaster, uint32_t{1}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; })
-            .WriteColor(0, color, gpu::LoadAction::Clear, gpu::StoreAction::Store)
-            .ReadBuffer(dynBuf, gpu::BufferState::CBuffer)
-            .NeverCull();
-        graph.AddComputePass(longCompute, uint32_t{2}, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; })
-            .ReadBuffer(dynBuf, gpu::BufferState::CBuffer)
-            .NeverCull();
+        graph.AddRasterPass(longRaster, uint32_t{1}, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; }).WriteColor(0, color, gpu::LoadAction::Clear, gpu::StoreAction::Store).ReadBuffer(dynBuf, gpu::BufferSyncState::CBuffer()).NeverCull();
+        graph.AddComputePass(longCompute, uint32_t{2}, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; }).ReadBuffer(dynBuf, gpu::BufferSyncState::CBuffer()).NeverCull();
         graph.AddCopyPass(longCopy, uint32_t{3}, +[](const uint32_t&, RDGCopyPassContext&) noexcept { return true; })
             .NeverCull();
         auto compiled = graph.Compile();
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // Warmup settles 128 KiB slot buffer, scratch pool chunks, transient pool, and upload arena.
@@ -221,6 +233,244 @@ TEST(RuntimeAllocationsTest, O1SteadyStateRdgBuildAndInlineGeneratorZeroGlobalAl
     const auto steady = allocation_probe::Measure([&] { runFrame(); });
     EXPECT_EQ(steady.Allocations, 0u);
     EXPECT_EQ(steady.Deallocations, 0u);
+    scheduler->WaitIdle();
+}
+
+TEST(RuntimeAllocationsTest, RenderScopeChecksAllEighteenAttachmentsWithoutAllocating) {
+    using namespace gpu;
+    class ResolveDevice final : public test::FakeDevice {
+    public:
+        AttachmentResolveSupport QueryAttachmentResolveSupport(TextureFormat, uint32_t) const noexcept override {
+            return {.DepthModes = ResolveMode::SampleZero, .ColorAverage = true};
+        }
+    } device;
+    device.EnableTextures = true;
+    auto desc = TextureDescriptor{.Dim = TextureDimension::Dim2DArray, .Width = 8, .Height = 8, .DepthOrArraySize = 8, .MipLevels = 1, .SampleCount = 4, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget};
+    auto color = device.CreateTexture(desc).Unwrap();
+    desc.SampleCount = 1;
+    auto resolved = device.CreateTexture(desc).Unwrap();
+    desc.Format = TextureFormat::D32_FLOAT;
+    desc.Usage = TextureUse::DepthStencilWrite;
+    auto resolvedDepth = device.CreateTexture(desc).Unwrap();
+    desc.SampleCount = 4;
+    auto depth = device.CreateTexture(desc).Unwrap();
+    const auto view = [&](Texture* target, uint32_t layer, TextureViewUsage usage) {
+        const auto texture = target->GetDesc();
+        return device.CreateTextureView({target, texture.Dim, texture.Format, {layer, 1, 0, 1}, usage}).Unwrap();
+    };
+    array<unique_ptr<TextureView>, 8> sources, targets;
+    array<RenderPassColorAttachment, 8> colors{};
+    for (uint32_t i = 0; i < colors.size(); ++i) {
+        sources[i] = view(color.get(), i, TextureViewUsage::RenderTarget);
+        targets[i] = view(resolved.get(), i, TextureViewUsage::RenderTarget);
+        colors[i] = {.View = sources[i].get(), .ResolveTarget = targets[i].get()};
+    }
+    auto ds = view(depth.get(), 0, TextureViewUsage::DepthWrite);
+    auto target = view(resolvedDepth.get(), 0, TextureViewUsage::DepthWrite);
+    const RenderPassBeginDescriptor scope{
+        .Colors = colors,
+        .DepthStencil = RenderPassDepthStencilAttachment{.View = ds.get(), .Resolve = DepthStencilResolveDescriptor{target.get(), ResolveMode::SampleZero}},
+        .Width = 8,
+        .Height = 8};
+    const auto counts = allocation_probe::Measure([&] {
+        const auto signature = ValidateRenderScope(scope, device);
+        ASSERT_TRUE(signature);
+        EXPECT_EQ(signature->Colors.size(), 8u);
+        EXPECT_EQ(signature->DepthStencil, TextureFormat::D32_FLOAT);
+        EXPECT_EQ(signature->Samples, 4u);
+    });
+    EXPECT_EQ(counts.Allocations, 0u);
+    EXPECT_EQ(counts.Deallocations, 0u);
+    colors.back().ResolveTarget = targets.front().get();
+    EXPECT_FALSE(ValidateRenderScope(scope, device));
+    colors.back().ResolveTarget = targets.back().get();
+    colors.back().View = sources.front().get();
+    EXPECT_FALSE(ValidateRenderScope(scope, device));
+}
+
+class RasterCommands final : public test::FakeCommandBuffer {
+public:
+    Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(const gpu::RenderPassBeginDescriptor&) noexcept override {
+        return std::move(Encoder);
+    }
+    void EndRenderPass(unique_ptr<gpu::GraphicsCommandEncoder> encoder) noexcept override {
+        auto& trace = static_cast<test::RecordingEncoder&>(*encoder);
+        trace.Stencils.clear();
+        trace.Order.clear();
+        Encoder = std::move(encoder);
+    }
+    unique_ptr<gpu::GraphicsCommandEncoder> Encoder = make_unique<test::RecordingEncoder>();
+};
+
+TEST(RuntimeAllocationsTest, BatchedOwnershipAndReservedRasterStayInTheFrameSlot) {
+    using namespace gpu;
+    class Ownership final : public test::FakeExternalResourceExtensionBase {
+    public:
+        bool AcquireOwnership(CommandBuffer*, std::span<const ExternalResourceBarrier> batch) noexcept override {
+            ++Acquires;
+            return batch.size() == 1;
+        }
+        bool ReleaseOwnership(CommandBuffer*, std::span<const ExternalResourceBarrier> batch) noexcept override {
+            ++Releases;
+            return batch.size() == 2;
+        }
+        uint32_t Acquires{}, Releases{};
+    };
+    class RasterDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
+    public:
+        RasterDevice() { EnableTextures = true; }
+        GpuBackend GetBackend() noexcept override { return GpuBackend::Vulkan; }
+        Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+            if (name == VulkanExtension::ExtensionName()) return this;
+            if (name == ExternalResourceExtension::ExtensionName()) return &External;
+            return FakeDevice::QueryExtension(name);
+        }
+        Nullable<IntrusivePtr<RenderPassReservation>> PrepareRenderPass(const RenderPassBeginDescriptor& desc) noexcept override {
+            if (!ValidateRenderScope(desc, *this)) return nullptr;
+            ++Reservations;
+            return FakeVulkanExtensionBase::PrepareRenderPass(desc);
+        }
+        Nullable<unique_ptr<VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override { return nullptr; }
+        bool Submit(CommandQueue*, const CommandQueueSubmitDescriptor&, const VulkanSubmitDescriptor&) noexcept override { return false; }
+        Ownership External;
+        uint32_t Reservations{};
+    };
+    auto device = make_shared<RasterDevice>();
+    DeviceContext context{device, &device->Queue};
+    auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena uploads{*device};
+    RasterCommands commands;
+    test::FakeBuffer vertices{256, BufferUse::Vertex};
+    test::FakeTexture source{{.Dim = TextureDimension::Dim2DArray, .Width = 8, .Height = 8, .DepthOrArraySize = 3, .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::CopySource}, device->OnTextureDestroyed};
+    const auto frame = [&] {
+        auto& slot = scheduler->BeginFrame();
+        pool.BeginFrame();
+        staging.BeginFrame();
+        uploads.BeginFrame();
+        RDGBuilder graph{slot};
+        const auto input = graph.ImportTexture({.Target = &source, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
+        const auto geometry = graph.ImportBuffer({.Target = &vertices, .InitialState = BufferSyncState::Common(), .FinalState = BufferSyncState::Common(), .Ownership = {true, true}});
+        graph.AddCopyPass("texture", 0, +[](const int&, RDGCopyPassContext&) noexcept { return true; }).ReadTexture(input).NeverCull();
+        auto raster = graph.AddRasterPass("geometry", 0, +[](const int&, RDGRasterPassContext&) noexcept { return true; });
+        for (uint32_t i = 0; i < 8; ++i) {
+            const auto color = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget});
+            raster.WriteColor(i, color, LoadAction::Clear, StoreAction::Store);
+        }
+        raster.ReadBuffer(geometry, BufferSyncState::Vertex()).NeverCull();
+        auto compiled = graph.Compile();
+        ASSERT_TRUE(compiled);
+        ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
+        commands.Begin();
+        ASSERT_TRUE(compiled->Record(commands));
+        commands.End();
+        CommandBuffer* raw = &commands;
+        ASSERT_TRUE(compiled->CreateSubmitPlan({&raw, 1}).Submit());
+        compiled->CommitSubmittedStates();
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    };
+    for (int i = 0; i < 4; ++i) frame();
+    const auto counts = allocation_probe::Measure([&] { for (int i = 0; i < 12; ++i) frame(); });
+    EXPECT_EQ(device->Reservations, 16u);
+    EXPECT_EQ(device->External.Acquires, 32u);
+    EXPECT_EQ(device->External.Releases, 16u);
+    EXPECT_EQ(counts.Allocations, 0u);
+    EXPECT_EQ(counts.Deallocations, 0u);
+    scheduler->WaitIdle();
+}
+
+TEST(RuntimeAllocationsTest, PixelLocalAcrossSixSlicesIncludingRecordAndPublish) {
+    auto device = make_shared<AllocFakeDevice>();
+    DeviceContext context{device, &device->Queue};
+    auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena uploads{*device};
+    RasterCommands commands;
+    uint32_t layer = 0;
+    const auto frame = [&] {
+        auto& slot = scheduler->BeginFrame();
+        pool.BeginFrame();
+        staging.BeginFrame();
+        uploads.BeginFrame();
+        RDGBuilder graph{slot};
+        const auto target = graph.CreateTexture({.Dim = gpu::TextureDimension::Dim2DArray, .Width = 8, .Height = 4, .DepthOrArraySize = 6, .MipLevels = 1, .SampleCount = 1, .Format = gpu::TextureFormat::RGBA8_UNORM, .Usage = gpu::TextureUse::RenderTarget | gpu::TextureUse::Resource});
+        const RDGAttachmentSlice slice{0, layer++ % 6, 1};
+        graph.AddClearColor(target, {}, slice);
+        graph.AddRasterPass("snapshot", RDGPixelLocalToken{}, [&](RDGRasterPassBuilder& pass, RDGPixelLocalToken& token) {
+            token = pass.ReadPixelLocalSnapshot(target, slice);
+            pass.WriteColor(0, token).NeverCull(); }, +[](const RDGPixelLocalToken& token, RDGRasterPassContext& ctx) noexcept { return bool(ctx.ResolvePixelLocal(token)); });
+        auto compiled = graph.Compile();
+        ASSERT_TRUE(compiled);
+        ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
+        commands.Begin();
+        ASSERT_TRUE(compiled->Record(commands));
+        commands.End();
+        gpu::CommandBuffer* raw = &commands;
+        ASSERT_TRUE(compiled->CreateSubmitPlan({&raw, 1}).Submit());
+        compiled->CommitSubmittedStates();
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    };
+    for (int i = 0; i < 12; ++i) frame();
+    const auto counts = allocation_probe::Measure([&] { for (int i = 0; i < 12; ++i) frame(); });
+    EXPECT_EQ(counts.Allocations, 0u);
+    EXPECT_EQ(counts.Deallocations, 0u);
+    scheduler->WaitIdle();
+}
+
+TEST(RuntimeAllocationsTest, WholeArrayAndAlternatingSlicesWithTiledStages) {
+    auto device = make_shared<AllocFakeDevice>();
+    DeviceContext context{device, &device->Queue};
+    auto scheduler = FrameScheduler::Create(context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
+    RDGTransientResourcePool pool{*device};
+    StagingBufferPool staging{*device};
+    DynamicBufferArena uploads{*device};
+    RasterCommands commands;
+    using namespace gpu;
+    TiledPassLayoutDesc spec;
+    spec.Attachments = {
+        {.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear, .Store = StoreAction::Discard},
+        {.Format = TextureFormat::RGBA8_UNORM, .Load = LoadAction::Clear}};
+    spec.Stages = {{.Colors = {{0}}}, {.Colors = {{1}}, .Inputs = {{0}}}};
+    const auto tiled = device->GetExtension<TiledPassExtension>();
+    ASSERT_TRUE(tiled);
+    auto layout = tiled->CreateTiledPassLayout(spec).Unwrap();
+    uint32_t layer = 0;
+    const auto frame = [&] {
+        auto& slot = scheduler->BeginFrame();
+        pool.BeginFrame();
+        staging.BeginFrame();
+        uploads.BeginFrame();
+        RDGBuilder graph{slot};
+        const TextureDescriptor desc{.Dim = TextureDimension::Dim2DArray, .Width = 8, .Height = 4, .DepthOrArraySize = 256, .MipLevels = 1, .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::RenderTarget | TextureUse::Resource};
+        const auto whole = graph.CreateTexture(desc);
+        const auto sliced = graph.CreateTexture(desc);
+        const RDGAttachmentSlice slice{0, (layer++ % 2) * 255u, 1};
+        graph.AddClearColor(whole, {});
+        graph.AddClearColor(sliced, {}, slice);
+        const auto temp = graph.CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 8, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1, .SampleCount = 1, .Format = desc.Format, .Usage = TextureUse::RenderTarget | TextureUse::PixelLocal, .Hints = ResourceHint::Memoryless});
+        graph.AddTiledPass("two stages", layout, [&](RDGTiledPassBuilder& group) {
+            group.BindAttachment(0, temp).BindAttachment(1, sliced, slice).NeverCull();
+            group.AddStage("produce", 0u, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; });
+            group.AddStage("consume", 0u, +[](const uint32_t&, RDGRasterPassContext& ctx) noexcept { return bool(ctx.ResolvePixelLocal(0)); });
+        });
+        graph.AddRasterPass("sample array", 0u, +[](const uint32_t&, RDGRasterPassContext&) noexcept { return true; }).ReadTexture(whole).WriteColor(0, sliced, LoadAction::Load, StoreAction::Store, {}, slice).NeverCull();
+        auto compiled = graph.Compile();
+        ASSERT_TRUE(compiled);
+        ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
+        commands.Begin();
+        ASSERT_TRUE(compiled->Record(commands));
+        commands.End();
+        gpu::CommandBuffer* raw = &commands;
+        ASSERT_TRUE(compiled->CreateSubmitPlan({&raw, 1}).Submit());
+        compiled->CommitSubmittedStates();
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    };
+    for (int i = 0; i < 12; ++i) frame();
+    const auto counts = allocation_probe::Measure([&] { for (int i = 0; i < 12; ++i) frame(); });
+    EXPECT_EQ(counts.Allocations, 0u);
+    EXPECT_EQ(counts.Deallocations, 0u);
     scheduler->WaitIdle();
 }
 
@@ -248,8 +498,8 @@ TEST(RuntimeAllocationsTest, SteadyStateReadbackReusesRequestsAndStagingAcrossFr
         staging.BeginFrame();
         uploads.BeginFrame();
         RDGBuilder graph{slot};
-        const auto handle = graph.ImportBuffer(source.get(), gpu::BufferState::CopySource);
-        const auto color = graph.ImportTexture(texture.get(), gpu::TextureState::CopySource);
+        const auto handle = graph.ImportBuffer(source.get(), gpu::BufferSyncState::CopySource());
+        const auto color = graph.ImportTexture(texture.get(), gpu::TextureSyncState::CopySource());
         const auto bufferId = ++id, textureId = ++id;
         ASSERT_TRUE(reads.EnqueueBuffer(graph, bufferId, handle, 0, 16));
         ASSERT_TRUE(reads.EnqueueTexture(graph, textureId, color));
@@ -257,7 +507,7 @@ TEST(RuntimeAllocationsTest, SteadyStateReadbackReusesRequestsAndStagingAcrossFr
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
         ASSERT_TRUE(compiled->Record(command));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         reads.MarkSubmitted(id);
         array<byte, 16> data{};
         ReadbackResultInfo info{};
@@ -351,14 +601,14 @@ TEST(RuntimeAllocationsTest, C4DenseBucketedRdgPassSteadyStateZeroGlobalAllocati
         RDGBuilder graph{slot};
         auto pass = graph.AddComputePass("dense_bucketed", uint32_t{0}, +[](const uint32_t&, RDGComputePassContext&) noexcept { return true; });
         for (uint32_t i = 0; i < kBufferCount; ++i) {
-            const auto handle = graph.ImportBuffer(buffers[i].get(), gpu::BufferState::ShaderRead);
-            pass.ReadBuffer(handle, gpu::BufferState::ShaderRead);
+            const auto handle = graph.ImportBuffer(buffers[i].get(), gpu::BufferSyncState::ShaderRead());
+            pass.ReadBuffer(handle, gpu::BufferSyncState::ShaderRead());
         }
         pass.NeverCull();
         auto compiled = graph.Compile();
         ASSERT_TRUE(compiled);
         ASSERT_TRUE(compiled->Prepare(slot, pool, staging, uploads));
-        ASSERT_TRUE(scheduler->RunFrame());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     };
 
     // 预热让 128 KiB 初始槽缓冲、scratch pool 与瞬态池进入稳态；40 项访问激活 AccessBuckets 64->128 扩桶均落在槽线性内存。
@@ -368,6 +618,161 @@ TEST(RuntimeAllocationsTest, C4DenseBucketedRdgPassSteadyStateZeroGlobalAllocati
     EXPECT_EQ(steady.Deallocations, 0u);
     scheduler->WaitIdle();
 }
+
+#ifdef RADRAY_ENABLE_VULKAN
+TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
+    namespace vk = gpu::vulkan;
+    struct FakeImages {
+        uint32_t Count{};
+        uint32_t Next{};
+    };
+    class ZeroAllocExtension final : public gpu::SwapChainExtension {
+    public:
+        ZeroAllocExtension()
+            : Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(this)),
+              Queue(&Native, reinterpret_cast<VkQueue>(this), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
+            auto& api = Native.Ftb;
+            api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
+            api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+            api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
+            api.vkAcquireNextImageKHR = +[](VkDevice, VkSwapchainKHR chain, uint64_t, VkSemaphore, VkFence, uint32_t* index) {
+                auto& imgs = *reinterpret_cast<FakeImages*>(chain);
+                *index = imgs.Next++ % imgs.Count;
+                return VK_SUCCESS;
+            };
+            api.vkGetSwapchainImagesKHR = +[](VkDevice, VkSwapchainKHR chain, uint32_t* count, VkImage* images) {
+                *count = reinterpret_cast<FakeImages*>(chain)->Count;
+                if (images) {
+                    for (uint32_t i = 0; i < *count; ++i) images[i] = reinterpret_cast<VkImage>(uintptr_t{1} + i);
+                }
+                return VK_SUCCESS;
+            };
+            api.vkDestroySwapchainKHR = +[](VkDevice, VkSwapchainKHR chain, const VkAllocationCallbacks*) {
+                delete reinterpret_cast<FakeImages*>(chain);
+            };
+            api.vkReleaseSwapchainImagesEXT = +[](VkDevice, const VkReleaseSwapchainImagesInfoEXT*) { return VK_SUCCESS; };
+            api.vkQueuePresentKHR = +[](VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; };
+            api.vkWaitForPresentKHR = +[](VkDevice, VkSwapchainKHR, uint64_t, uint64_t) { return VK_SUCCESS; };
+            api.vkCreateFence = +[](VkDevice device, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* fence) {
+                *fence = reinterpret_cast<VkFence>(device);
+                return VK_SUCCESS;
+            };
+            api.vkGetFenceStatus = +[](VkDevice, VkFence) { return VK_SUCCESS; };
+            api.vkResetFences = +[](VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; };
+            api.vkWaitForFences = +[](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; };
+            api.vkDestroyFence = +[](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+        }
+        gpu::SwapChainSurfaceSupport QuerySurfaceSupport(gpu::CommandQueue*, const gpu::NativeSurfaceHandle&) const noexcept override {
+            return {.Status = gpu::SwapChainResultCode::Ok, .CanPresent = true};
+        }
+        gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
+            auto desc = requested;
+            desc.PresentQueue = &Queue;
+            Native.PresentWait = true;
+            Native.SwapChainMaintenance = true;
+            auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
+            chain->Chain = reinterpret_cast<VkSwapchainKHR>(new FakeImages{desc.BackBufferCount});
+            EXPECT_EQ(chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), VK_SUCCESS);
+            return {.Status = gpu::SwapChainResultCode::Ok, .Value = std::move(chain)};
+        }
+        vk::InstanceVulkanImpl Instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+        vk::DeviceVulkan Native;
+        vk::QueueVulkan Queue;
+    };
+    class ZeroAllocFence final : public gpu::Fence {
+    public:
+        bool Signal(uint64_t value) noexcept override {
+            Value = value;
+            return true;
+        }
+        bool IsValid() const noexcept override { return true; }
+        void Destroy() noexcept override {}
+        void SetDebugName(std::string_view) noexcept override {}
+        gpu::FenceStatus WaitForStatus(uint64_t value, uint64_t) noexcept override {
+            return Value >= value ? gpu::FenceStatus::Completed : gpu::FenceStatus::Timeout;
+        }
+        uint64_t GetCompletedValue() const noexcept override { return Value; }
+        void Wait(uint64_t) noexcept override {}
+        uint64_t Value{};
+    };
+    class ZeroAllocDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
+    public:
+        ZeroAllocDevice() { EnableTextures = true; }
+        Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<ZeroAllocFence>(); }
+        gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
+        Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
+            if (name == gpu::VulkanExtension::ExtensionName()) return this;
+            return name == gpu::SwapChainExtension::ExtensionName() ? &_ext : nullptr;
+        }
+        bool Submit(gpu::CommandQueue* queue, const gpu::CommandQueueSubmitDescriptor& desc, const gpu::VulkanSubmitDescriptor&) noexcept override {
+            return queue == &Queue && queue->Submit(desc);
+        }
+        Nullable<unique_ptr<gpu::VulkanBinarySemaphore>> CreateBinarySemaphore() noexcept override {
+            ++_semId;
+            return make_unique<vk::VulkanBinarySemaphoreVulkan>(
+                make_unique<vk::LegacySemaphoreVulkan>(&_ext.Native, reinterpret_cast<VkSemaphore>(uintptr_t{_semId})));
+        }
+        Nullable<unique_ptr<gpu::CommandBuffer>> CreateCommandBuffer(gpu::CommandAllocator*) noexcept override {
+            class Cmd final : public test::FakeCommandBuffer {
+                Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> BeginRenderPass(const gpu::RenderPassBeginDescriptor&) noexcept override {
+                    return nullptr;
+                }
+            };
+            return make_unique<Cmd>();
+        }
+        ZeroAllocExtension _ext;
+        uint32_t _semId{};
+    };
+    class ZeroAllocPipeline final : public RenderGraphFramePipeline {
+    public:
+        using RenderGraphFramePipeline::RenderGraphFramePipeline;
+        void Wait(FrameSlot& slot) noexcept override { slot.WaitCompletion(); }
+        void ExtractFrameData(FrameSlot&) noexcept override {}
+        void SetupGraph(RDGBuilder& graph, FrameSlot&) noexcept override {
+            if (ActiveFrame && ActiveFrame->HasImage()) {
+                (void)ActiveFrame->ImportToGraph(graph);
+            }
+        }
+        bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
+            if (auto sig = slot.ReserveCompletionSignal()) plan.AddSignalFence(sig->Target, sig->Value);
+            return RenderGraphFramePipeline::SubmitFrame(slot, plan);
+        }
+        SurfaceFrame* ActiveFrame{nullptr};
+    };
+
+    auto device = make_shared<ZeroAllocDevice>();
+    device->Queue.InspectSubmit = [](const gpu::CommandQueueSubmitDescriptor& desc) {
+        for (const auto& s : desc.SignalFences) s.Target->Signal(s.Value);
+    };
+    DeviceContext context{device, &device->Queue};
+    auto pipe = make_unique<ZeroAllocPipeline>(context, 3);
+    auto* pipePtr = pipe.get();
+    auto scheduler = FrameScheduler::Create(context, std::move(pipe), 3).Unwrap();
+    auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, device.get()}).Unwrap();
+    SurfaceFrame frame;
+    pipePtr->ActiveFrame = &frame;
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .BackBufferCount = 3, .MaxFrameLatency = 2, .Vsync = true};
+
+    const auto runCycle = [&] {
+        ASSERT_EQ(presenter->WaitForPacing(request), SurfacePacingStatus::Ready);
+        auto acquired = presenter->AcquireFrame(request);
+        ASSERT_EQ(acquired.Status, SurfaceAcquireStatus::Acquired);
+        frame = std::move(acquired.Frame);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
+    };
+
+    // 预热 3 个槽的线性 arena、scratch pool、命令缓冲与 PendingFences / SuccessfulIds 环形缓冲。
+    for (int i = 0; i < 12; ++i) runCycle();
+
+    const auto steady = allocation_probe::Measure([&] {
+        for (int i = 0; i < 16; ++i) runCycle();
+    });
+    EXPECT_EQ(steady.Allocations, 0u);
+    EXPECT_EQ(steady.Deallocations, 0u);
+    presenter->Shutdown();
+}
+#endif
 
 }  // namespace
 }  // namespace radray

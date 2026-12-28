@@ -1,3 +1,6 @@
+if (RADRAY_BUILD_SHADER_WORKER)
+    add_subdirectory(shader_worker)
+endif()
 if (RADRAY_BUILD_SHADER_TOOLS)
     add_subdirectory(shader_compile)
 endif()

@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+
+#include <radray/platform.h>
 #include <radray/uri.h>
 #include <radray/json.h>
 #include <fmt/format.h>
@@ -36,7 +38,7 @@ TEST(Uri, FilePathRoundTrip) {
     EXPECT_TRUE(uri->AsString().ends_with("/a%20b%23%25.hlsl"));
     EXPECT_EQ(uri->ToFilePath(), path);
     EXPECT_FALSE(Uri::FromFilePath("relative.hlsl"));
-#if defined(_WIN32)
+#if defined(RADRAY_PLATFORM_WINDOWS)
     const std::filesystem::path unc{LR"(\\server\share\a b)"};
     const auto network = Uri::FromFilePath(unc);
     ASSERT_TRUE(network);

@@ -6,7 +6,7 @@ StagingBufferPool::StagingBufferPool(gpu::Device& device, uint64_t pageSize) noe
     : MappedBufferPages(device, pageSize, gpu::BufferUse::MapWrite | gpu::BufferUse::CopySource, IdlePagePolicy::ReleaseAll) {}
 
 std::optional<UploadAllocation> StagingBufferPool::Allocate(uint64_t size, uint64_t alignment) {
-    return AllocateInDomain(gpu::MemoryType::HostUpload, size, alignment, size, gpu::BufferState::CopySource);
+    return AllocateInDomain(gpu::MemoryType::HostUpload, size, alignment, size, gpu::BufferSyncState::CopySource());
 }
 
 }  // namespace radray

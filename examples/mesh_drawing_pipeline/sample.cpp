@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include "sample.h"
 
 #include <numbers>
@@ -14,7 +15,6 @@
 
 // 阅读入口：RunSample 准备场景并运行多槽帧循环；Processor 与 MeshDrawingFramePipeline 在 pipeline.cpp。
 // UE 对照基线：本地 UnrealEngine 5.8.4，以下源码位置均相对 Engine/Source/Runtime。
-// 构建和运行入口见 docs/guide/build-test.md 的 Mesh Drawing Pipeline 教学样例。
 
 namespace radray::examples::mesh_drawing {
 int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirectory,
@@ -54,6 +54,11 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
     stream.Buffer = gpu.VertexBuffer.Get();
     stream.Size = sizeof(vertices);
     vertexInput.Streams.push_back(stream);
+    VertexInputStream instanceStream;
+    instanceStream.Binding = 1;
+    instanceStream.Buffer = gpu.InstanceBuffer.Get();
+    instanceStream.Size = gpu.InstanceBuffer->GetDesc().Size;
+    vertexInput.Streams.push_back(instanceStream);
     if (!gpu.CreatePipelines(vertexInput, gpu.OpaqueMaterial) ||
         !gpu.CreatePipelines(vertexInput, gpu.TwoSidedMaterial) ||
         !gpu.CreatePipelines(vertexInput, gpu.TransparentMaterial)) return 3;
@@ -119,11 +124,11 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
             MeshBatch batch;
             batch.Material = materials[cube.MaterialSlots[section.MaterialSlot]];
             batch.VertexInput = &vertexInput;
-            batch.Elements.push_back(MeshBatchElement{
+            batch.Element = MeshBatchElement{
                 .IndexBuffer = gpu.IndexBuffer.Get(),
                 .FirstIndex = section.FirstIndex,
                 .IndexCount = section.IndexCount,
-                .VertexOffset = section.VertexOffset});
+                .VertexOffset = section.VertexOffset};
             const auto batchHandle = scene.AddMeshBatch(handle, std::move(batch));
             if (!batchHandle.IsValid()) return 4;
             policies.push_back({batchHandle, cube.SectionPasses[sectionIndex], cube.Name});
@@ -288,7 +293,7 @@ int RunSample(gpu::GpuBackend backend, const std::filesystem::path& shaderDirect
 }
 
 int SampleMain(int argc, char** argv) {
-#if defined(_WIN32)
+#if defined(RADRAY_ENABLE_D3D12)
     auto backend = gpu::GpuBackend::D3D12;
 #else
     auto backend = gpu::GpuBackend::Vulkan;
@@ -355,5 +360,6 @@ int SampleMain(int argc, char** argv) {
 }  // namespace radray::examples::mesh_drawing
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     return radray::examples::mesh_drawing::SampleMain(argc, argv);
 }

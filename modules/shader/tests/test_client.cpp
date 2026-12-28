@@ -1,8 +1,24 @@
 #include <radray/shader/client.h>
+#include <radray/shader/shader_artifact.h>
+#include <radray/shader/shader_compiler_contract.h>
+#include <radray/shader/shader_reflector.h>
 
 #include "compiler_test_utils.h"
+#include "dxc_test_environment.h"
 
+#include <algorithm>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <radray/file.h>
+#include <radray/gpu/types.h>
+#include <radray/platform.h>
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/win32_headers.h>
+#endif
+#ifdef RADRAY_PLATFORM_LINUX
+#include <csignal>
+#include <fstream>
+#endif
 
 namespace radray::shader {
 namespace {
@@ -50,13 +66,221 @@ DiscoveryResult Discover(const Client& client, std::string_view source, std::spa
         includePaths);
 }
 
+TEST(RadRayShaderCompilerClient, ImportsValidatedSpirvAndPreservesHostState) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+#ifdef RADRAY_PLATFORM_LINUX
+    struct sigaction before[3]{};
+    constexpr int signals[]{SIGSEGV, SIGBUS, SIGFPE};
+    for (size_t i = 0; i < 3; ++i) ASSERT_EQ(sigaction(signals[i], nullptr, &before[i]), 0);
+#endif
+    Client client;
+    ASSERT_TRUE(client.IsAvailable());
+    constexpr std::string_view source = R"hlsl(
+struct Element { float4 Value; };
+struct Params { float4x4 Transform; Element Entries[2]; };
+[[vk::binding(0, 0)]] ConstantBuffer<Params> Constants : register(b0);
+#ifdef __spirv__
+struct PushData { float4 Offset; };
+[[vk::push_constant]] ConstantBuffer<PushData> Push : register(b1);
+#endif
+[shader("vertex")]
+float4 VSMain(float3 position : POSITION) : SV_Position {
+    float4 result = mul(Constants.Transform, float4(position, 1.0)) + Constants.Entries[1].Value;
+#ifdef __spirv__
+    result += Push.Offset;
+#endif
+    return result;
+}
+)hlsl";
+    const VariantInput variantInput{
+        .SourceName = "isolation.hlsl",
+        .Source = ToBytes(source),
+        .Targets = ShaderTargetMask::All,
+        .Policy = {.ShaderModel = 610}};
+    const auto compiled = DiscoverAndCompile(client, variantInput, {});
+    ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
+    const auto& lanes = *compiled.Value;
+    ASSERT_EQ(lanes.size(), 2u);
+    for (const auto& lane : lanes) {
+        SCOPED_TRACE(static_cast<uint32_t>(lane.Target));
+        ASSERT_FALSE(lane.Bytecode.empty());
+        ASSERT_EQ(lane.Stages.size(), 1u);
+        EXPECT_EQ(lane.Stages.front().Stage, ShaderStage::Vertex);
+        EXPECT_EQ(lane.Stages.front().EntryPoint, "VSMain");
+        ASSERT_FALSE(lane.Stages.front().Bytecode.empty());
+    }
+    const auto dxLane = std::ranges::find(lanes, ShaderTarget::DXIL, &CompileTargetLane::Target);
+    const auto vkLane = std::ranges::find(lanes, ShaderTarget::SPIRV, &CompileTargetLane::Target);
+    ASSERT_NE(dxLane, lanes.end());
+    ASSERT_NE(vkLane, lanes.end());
+    const auto& stage = vkLane->Stages.front();
+    SpirvImportRequest input{{{stage.Stage, stage.EntryPoint, stage.Bytecode}}, {{0, "POSITION", 0}}};
+    auto imported = client.ImportSpirv(input);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    EXPECT_EQ(imported.Value->Bytecode, stage.Bytecode);
+    ASSERT_EQ(imported.Value->Stages.size(), 1u);
+    EXPECT_EQ(imported.Value->Stages.front().EntryPoint, stage.EntryPoint);
+    const auto options = [](const CompileTargetLane& lane) {
+        return ShaderArtifactDecodeOptions{lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity};
+    };
+    auto dx = DecodeDxilShaderArtifact(dxLane->Metadata, options(*dxLane));
+    auto vk = DecodeSpirvShaderArtifact(vkLane->Metadata, options(*vkLane));
+    ASSERT_TRUE(dx.Succeeded()) << dx.Diagnostics;
+    ASSERT_TRUE(vk.Succeeded()) << vk.Diagnostics;
+    for (const auto* artifact : {&dx.Value->Generic(), &vk.Value->Generic()}) {
+        SCOPED_TRACE(static_cast<uint32_t>(artifact->Envelope().Target));
+        EXPECT_EQ(artifact->Envelope().ToolchainIdentity, kShaderToolchainIdentity);
+        EXPECT_EQ(artifact->Envelope().StageMask, kVertexBit);
+        const auto constants = artifact->FindBinding("Constants");
+        ASSERT_TRUE(constants.has_value());
+        EXPECT_EQ(DecodeBindingKind(constants->Record.Type), gpu::BindingKind::CBuffer);
+        EXPECT_EQ(constants->Record.Group, 0u);
+        EXPECT_EQ(constants->Record.Binding, 0u);
+        EXPECT_EQ(constants->Record.StageMask, kVertexBit);
+    }
+    auto importedVk = DecodeSpirvShaderArtifact(imported.Value->Metadata, options(*imported.Value));
+    ASSERT_TRUE(importedVk.Succeeded()) << importedVk.Diagnostics;
+    ShaderVariantArtifacts variant{"Default", &*dx.Value, &*importedVk.Value};
+    auto family = ReflectShaderFamily(std::span{&variant, 1}, {.AllowTargetOnlyBindings = true});
+    ASSERT_TRUE(family.Succeeded()) << family.Diagnostics;
+    ASSERT_EQ(family.Value->SharedLayout.PushConstants.size(), 1u);
+    ASSERT_EQ(family.Value->Variants.front().SPIRV->VertexInputs.size(), 1u);
+    EXPECT_EQ(family.Value->Variants.front().SPIRV->VertexInputs.front().Semantic, "POSITION");
+
+    // Insert a standard OpExtension after the declared capabilities.
+    auto extended = stage.Bytecode;
+    size_t at = 20;
+    while (at + 4 <= extended.size()) {
+        uint32_t head{};
+        std::memcpy(&head, extended.data() + at, 4);
+        if ((head & 0xffffu) != 17u) break;  // OpCapability
+        at += size_t(head >> 16) * 4;
+    }
+    constexpr char extension[] = "SPV_GOOGLE_hlsl_functionality1";
+    constexpr uint32_t words = 1 + (sizeof(extension) + 3) / 4;
+    const uint32_t opcode = (words << 16) | 10u;  // OpExtension
+    vector<byte> declaration(words * 4);
+    std::memcpy(declaration.data(), &opcode, 4);
+    std::memcpy(declaration.data() + 4, extension, sizeof(extension));
+    extended.insert(extended.begin() + at, declaration.begin(), declaration.end());
+    auto annotated = input;
+    annotated.Stages[0].Bytecode = extended;
+    auto preserved = client.ImportSpirv(annotated);
+    ASSERT_TRUE(preserved.Succeeded()) << preserved.Diagnostics;
+    EXPECT_EQ(preserved.Value->Bytecode, extended);
+    auto invalid = input;
+    invalid.Stages[0].Bytecode = invalid.Stages[0].Bytecode.first(8);
+    EXPECT_FALSE(client.ImportSpirv(invalid).Succeeded());
+    EXPECT_TRUE(client.IsAvailable());
+#ifdef RADRAY_PLATFORM_LINUX
+    std::ifstream processMaps{"/proc/self/maps"};
+    ASSERT_TRUE(processMaps);
+    for (std::string mapping; std::getline(processMaps, mapping);)
+        ASSERT_EQ(mapping.find("libdxcompiler.so"), std::string::npos) << mapping;
+    for (size_t i = 0; i < 3; ++i) {
+        struct sigaction after{};
+        ASSERT_EQ(sigaction(signals[i], nullptr, &after), 0);
+        EXPECT_EQ(after.sa_sigaction, before[i].sa_sigaction);
+    }
+#endif
+}
+
+TEST(RadRayShaderCompilerClient, ImportsGraphicsModulesInCallerOrder) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+    Client client;
+    auto input = Graphics(ShaderTargetMask::SPIRV);
+    input.Policy.SpirvTargetEnv = SpirvTargetEnvironment::Vulkan1_3;
+    const auto compiled = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(compiled.Succeeded()) << compiled.Diagnostics;
+    const auto& source = compiled.Value->front();
+    ASSERT_EQ(source.Stages.size(), 2u);
+    EXPECT_EQ(source.Stages[0].Stage, ShaderStage::Vertex);
+    EXPECT_EQ(source.Stages[1].Stage, ShaderStage::Pixel);
+
+    SpirvImportRequest request{
+        {{ShaderStage::Pixel, "PSMain", source.Stages[1].Bytecode},
+         {ShaderStage::Vertex, {}, source.Stages[0].Bytecode}},
+        {{0, "POSITION", 0}},
+        SpirvTargetEnvironment::Vulkan1_3};
+    const auto imported = client.ImportSpirv(request);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    const auto& lane = *imported.Value;
+    EXPECT_EQ(lane.Envelope.SchemaVersion, kShaderMetadataSchemaVersion);
+    EXPECT_EQ(lane.Envelope.StageMask, source.Envelope.StageMask);
+    EXPECT_NE(lane.Envelope.Flags, source.Envelope.Flags);
+    ASSERT_EQ(lane.Stages.size(), source.Stages.size());
+    auto artifact = DecodeShaderArtifact(lane.Metadata, {lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity});
+    ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+    for (size_t i = 0; i < lane.Stages.size(); ++i) {
+        const auto& expected = source.Stages[1 - i];
+        EXPECT_EQ(lane.Stages[i].Stage, expected.Stage);
+        EXPECT_EQ(lane.Stages[i].EntryPoint, expected.EntryPoint);
+        EXPECT_EQ(lane.Stages[i].Bytecode, expected.Bytecode);
+        const auto code = artifact.Value->FindStageBytecode(expected.Stage);
+        ASSERT_TRUE(code);
+        EXPECT_TRUE(std::ranges::equal(*code, expected.Bytecode));
+    }
+
+    request.Stages.front().EntryPoint = "WrongEntry";
+    EXPECT_FALSE(client.ImportSpirv(request).Succeeded());
+    EXPECT_TRUE(client.IsAvailable());
+}
+
+TEST(RadRayShaderCompilerClient, PreservesIdenticallyNamedEntriesInDifferentSpirvModules) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC disabled";
+    Client client;
+    auto input = Graphics(ShaderTargetMask::SPIRV);
+    input.Defines = {{"VSMain", "main"}};
+    const auto vs = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(vs.Succeeded()) << vs.Diagnostics;
+    input.Defines = {{"PSMain", "main"}};
+    const auto ps = DiscoverAndCompile(client, input);
+    ASSERT_TRUE(ps.Succeeded()) << ps.Diagnostics;
+    const auto& vertex = vs.Value->front().Stages.front();
+    const auto& pixel = ps.Value->front().Stages.back();
+    SpirvImportRequest request{{{ShaderStage::Pixel, "main", pixel.Bytecode}}};
+    const auto single = client.ImportSpirv(request);
+    ASSERT_TRUE(single.Succeeded()) << single.Diagnostics;
+    EXPECT_EQ(single.Value->Envelope.StageMask, kPixelBit);
+    request.Stages.push_back({ShaderStage::Vertex, "main", vertex.Bytecode});
+    const auto imported = client.ImportSpirv(request);
+    ASSERT_TRUE(imported.Succeeded()) << imported.Diagnostics;
+    const auto& lane = *imported.Value;
+    const auto artifact = DecodeShaderArtifact(lane.Metadata, {lane.Target, lane.Envelope.GpuArtifact, kShaderToolchainIdentity});
+    ASSERT_TRUE(artifact.Succeeded()) << artifact.Diagnostics;
+    for (const auto& module : request.Stages) {
+        const auto code = artifact.Value->FindStageBytecode(module.Stage);
+        ASSERT_TRUE(code);
+        EXPECT_TRUE(std::ranges::equal(*code, module.Bytecode));
+    }
+}
+
+#ifndef RADRAY_PLATFORM_WINDOWS
+TEST(RadRayShaderCompilerClient, WorkerDisconnectInvalidatesClient) {
+    Client client{ClientOptions{.WorkerExecutablePath = GetExecutableDirectory() / RADRAY_DISCONNECT_WORKER}};
+    ASSERT_TRUE(client.IsAvailable());
+    auto result = Discover(client, kVertexOnlySource);
+    EXPECT_FALSE(result.Succeeded());
+    EXPECT_FALSE(result.Diagnostics.empty());
+    EXPECT_FALSE(client.IsAvailable());
+    EXPECT_FALSE(client.GetToolchainIdentity());
+}
+#endif
+
 // --- Loading ---
 
 TEST(RadRayShaderCompilerClient, LoadsCanonicalCompilerLibrary) {
     const Client client;
 
-    EXPECT_TRUE(client.IsAvailable());
-    EXPECT_TRUE(client.GetToolchainIdentity().has_value());
+    EXPECT_EQ(client.IsAvailable(), test::IsDxcRuntimeExpected());
+    const auto identity = client.GetToolchainIdentity();
+    ASSERT_EQ(identity.has_value(), test::IsDxcRuntimeExpected());
+    if (identity) {
+#ifdef RADRAY_PLATFORM_WINDOWS
+        EXPECT_NE(GetModuleHandleW(L"dxcompiler.dll"), nullptr);
+#endif
+        EXPECT_EQ(identity->ToHex(), "1b020a017261647261792d312e313000");
+    }
 }
 
 TEST(RadRayShaderCompilerClient, MissingLibraryIsUnavailable) {
@@ -84,7 +308,9 @@ TEST(RadRayShaderCompilerClient, UnavailableClientFailsWithSourceContext) {
 // --- Discovery ---
 
 TEST(RadRayShaderCompilerClient, DiscoveryReportsGraphicsTopologyAndKeywordDomain) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = Discover(client, kGraphicsSource);
 
@@ -102,7 +328,9 @@ TEST(RadRayShaderCompilerClient, DiscoveryReportsGraphicsTopologyAndKeywordDomai
 }
 
 TEST(RadRayShaderCompilerClient, DiscoveryReportsComputeTopology) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = Discover(client, R"hlsl(
 [shader("compute")]
@@ -117,7 +345,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {}
 }
 
 TEST(RadRayShaderCompilerClient, DiscoveryRejectsMixedGraphicsAndCompute) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = Discover(client, R"hlsl(
 [shader("vertex")]
@@ -133,7 +363,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {}
 }
 
 TEST(RadRayShaderCompilerClient, DiscoveryRejectsTopologyThatDiffersBetweenTargets) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto discovery = Discover(client, R"hlsl(
 #if defined(__spirv__)
@@ -154,7 +386,9 @@ float4 PIXEL_ENTRY() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
 }
 
 TEST(RadRayShaderCompilerClient, DiscoveryUsesRequestedShaderModel) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     shader::SourceContractRequest request{
         .SourceName = "client/descriptor_heap.hlsl",
         .RootSource = ToBytes(R"hlsl(
@@ -178,25 +412,33 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 }
 
 TEST(RadRayShaderCompilerClient, DiscoveryAcceptsEverySupportedShaderModel) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
-    for (uint32_t shaderModel = 60; shaderModel <= 69; ++shaderModel) {
-        const auto discovery = client.DiscoverSourceContract(
-            shader::SourceContractRequest{
-                .SourceName = "client/vertex_only.hlsl",
-                .RootSource = ToBytes(kVertexOnlySource),
-                .Defines = {},
-                .Targets = shader::ShaderTargetMask::All,
-                .Policy = {.ShaderModel = shaderModel}},
-            {});
-
+    ASSERT_TRUE(client.IsAvailable());
+    SourceContractRequest request{
+        .SourceName = "client/vertex_only.hlsl",
+        .RootSource = ToBytes(kVertexOnlySource),
+        .Defines = {},
+        .Targets = ShaderTargetMask::All};
+    for (const uint32_t shaderModel : {60u, 61u, 62u, 63u, 64u, 65u, 66u, 67u, 68u, 69u, 610u}) {
+        request.Policy.ShaderModel = shaderModel;
+        const auto discovery = client.DiscoverSourceContract(request, {});
         EXPECT_TRUE(discovery.Succeeded()) << "SM " << shaderModel << ": " << discovery.Diagnostics;
+    }
+    for (const uint32_t shaderModel : {600u, 611u, 70u}) {
+        request.Policy.ShaderModel = shaderModel;
+        const auto discovery = client.DiscoverSourceContract(request, {});
+        EXPECT_FALSE(discovery.Succeeded()) << "SM " << shaderModel;
+        EXPECT_FALSE(discovery.Diagnostics.empty()) << "SM " << shaderModel;
     }
 }
 
 // --- Variant compilation ---
 
 TEST(RadRayShaderCompilerClient, CompileReturnsLanePerRequestedTarget) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Graphics(shader::ShaderTargetMask::All));
 
@@ -218,7 +460,9 @@ TEST(RadRayShaderCompilerClient, CompileReturnsLanePerRequestedTarget) {
 }
 
 TEST(RadRayShaderCompilerClient, CompileOmitsUnrequestedTarget) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, Graphics(shader::ShaderTargetMask::SPIRV));
 
@@ -228,7 +472,9 @@ TEST(RadRayShaderCompilerClient, CompileOmitsUnrequestedTarget) {
 }
 
 TEST(RadRayShaderCompilerClient, CompileIsDeterministic) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto first = DiscoverAndCompile(client, Graphics());
     const auto second = DiscoverAndCompile(client, Graphics());
@@ -243,7 +489,9 @@ TEST(RadRayShaderCompilerClient, CompileIsDeterministic) {
 }
 
 TEST(RadRayShaderCompilerClient, DefinesReachThePreprocessor) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     VariantInput tinted = Graphics(shader::ShaderTargetMask::DXIL);
     tinted.Defines = {{"TINT_RED", "1"}};
 
@@ -256,7 +504,9 @@ TEST(RadRayShaderCompilerClient, DefinesReachThePreprocessor) {
 }
 
 TEST(RadRayShaderCompilerClient, CompileRejectsContractDrift) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const VariantInput input = Graphics();
     shader::CompileVariantRequest request{
         .SourceName = string{input.SourceName},
@@ -273,7 +523,9 @@ TEST(RadRayShaderCompilerClient, CompileRejectsContractDrift) {
 }
 
 TEST(RadRayShaderCompilerClient, CompileRequiresAssignmentForEveryKeywordGroup) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     VariantInput input = Graphics();
     input.Assignments.clear();
 
@@ -284,7 +536,9 @@ TEST(RadRayShaderCompilerClient, CompileRequiresAssignmentForEveryKeywordGroup) 
 }
 
 TEST(RadRayShaderCompilerClient, CompileRejectsValueOutsideKeywordDomain) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     VariantInput input = Graphics();
     input.Assignments = {{"QUALITY", "ultra"}};
 
@@ -295,7 +549,9 @@ TEST(RadRayShaderCompilerClient, CompileRejectsValueOutsideKeywordDomain) {
 }
 
 TEST(RadRayShaderCompilerClient, CompileRejectsAssignmentThatChangesEntryTopology) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const VariantInput input{
         .SourceName = "client/keyword_entry.hlsl",
         .Source = ToBytes(R"hlsl(
@@ -317,7 +573,9 @@ float4 PIXEL_ENTRY() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }
 }
 
 TEST(RadRayShaderCompilerClient, CompileRejectsNonLogicalSourceName) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = client.CompileVariant(
         shader::CompileVariantRequest{.SourceName = "../graphics.hlsl", .RootSource = ToBytes(kVertexOnlySource), .Defines = {}, .Assignments = {}, .Targets = shader::ShaderTargetMask::DXIL},
@@ -328,7 +586,9 @@ TEST(RadRayShaderCompilerClient, CompileRejectsNonLogicalSourceName) {
 }
 
 TEST(RadRayShaderCompilerClient, InvalidSourceFailsWithoutLanes) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const VariantInput input{
         .SourceName = "client/invalid.hlsl",
         .Source = ToBytes(R"hlsl(
@@ -345,7 +605,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
 }
 
 TEST(RadRayShaderCompilerClient, LaneFailureFailsWholeBatch) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     // Valid for DXIL, but the SPIR-V lane rejects the missing VK_BINDING.
     const VariantInput input{
         .SourceName = "client/dxil_only_binding.hlsl",
@@ -365,7 +627,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
 }
 
 TEST(RadRayShaderCompilerClient, AcceptsSupportedNonDefaultPolicy) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     VariantInput input = VertexOnly();
     input.Targets = shader::ShaderTargetMask::All;
     input.Policy = {
@@ -383,8 +647,10 @@ TEST(RadRayShaderCompilerClient, AcceptsSupportedNonDefaultPolicy) {
 }
 
 TEST(RadRayShaderCompilerClient, AcceptsEverySupportedHlslVersion) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
-    for (const uint32_t version : {2016u, 2017u, 2018u, 2021u}) {
+    ASSERT_TRUE(client.IsAvailable());
+    for (const uint32_t version : {2016u, 2017u, 2018u, 2021u, 2029u}) {
         VariantInput input = VertexOnly();
         input.Policy.HlslVersion = version;
 
@@ -395,7 +661,9 @@ TEST(RadRayShaderCompilerClient, AcceptsEverySupportedHlslVersion) {
 }
 
 TEST(RadRayShaderCompilerClient, RejectsUnsupportedPolicyValues) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const auto discovery = client.DiscoverSourceContract("client/vertex_only.hlsl", ToBytes(kVertexOnlySource), shader::ShaderTarget::DXIL, {});
     ASSERT_TRUE(discovery.Succeeded()) << discovery.Diagnostics;
     const shader::CompilePolicy invalid[] = {
@@ -404,7 +672,7 @@ TEST(RadRayShaderCompilerClient, RejectsUnsupportedPolicyValues) {
         {.DebugInfo = 2},
         {.AllResourcesBound = 2},
         {.Warnings = static_cast<shader::WarningPolicy>(2)},
-        {.SpirvTargetEnv = static_cast<shader::SpirvTargetEnvironment>(1)},
+        {.SpirvTargetEnv = static_cast<shader::SpirvTargetEnvironment>(2)},
         {.HlslVersion = 2020},
         {.Reserved = 1},
     };
@@ -441,7 +709,9 @@ float4 VSMain(float3 position : POSITION) : SV_Position {
 )hlsl";
 
 TEST(RadRayShaderCompilerClient, EarlierIncludePathShadowsLater) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const vector<std::filesystem::path> firstThenSecond{
         ProjectPath("modules/shader/tests/data/includes/first"),
         ProjectPath("modules/shader/tests/data/includes/second")};
@@ -464,7 +734,9 @@ TEST(RadRayShaderCompilerClient, EarlierIncludePathShadowsLater) {
 }
 
 TEST(RadRayShaderCompilerClient, MissingIncludeFails) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const VariantInput input{
         .SourceName = "client/shadow.hlsl",
         .Source = ToBytes(kShadowIncludeSource),
@@ -477,7 +749,9 @@ TEST(RadRayShaderCompilerClient, MissingIncludeFails) {
 }
 
 TEST(RadRayShaderCompilerClient, EmptyIncludePathListCompilesIncludeFreeSource) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
 
     const auto result = DiscoverAndCompile(client, VertexOnly(), {});
 
@@ -485,7 +759,9 @@ TEST(RadRayShaderCompilerClient, EmptyIncludePathListCompilesIncludeFreeSource) 
 }
 
 TEST(RadRayShaderCompilerClient, RejectsEmptyIncludePath) {
+    if (!test::IsDxcRuntimeExpected()) GTEST_SKIP() << "DXC runtime intentionally absent";
     const Client client;
+    ASSERT_TRUE(client.IsAvailable());
     const vector<std::filesystem::path> includePaths{std::filesystem::path{}};
 
     const auto result = DiscoverAndCompile(client, VertexOnly(), includePaths);

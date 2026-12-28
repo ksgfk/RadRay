@@ -13,10 +13,10 @@ using test::RecordingEncoder;
 
 class FrameSlotTest : public testing::Test {
 protected:
-    unique_ptr<FrameScheduler> Create(uint32_t slotCount) { return test::CreateScheduler(Gpu.Context, Pipeline, slotCount); }
+    unique_ptr<FrameScheduler> Create(uint32_t slotCount) { return test::CreateScheduler(_gpu.Context, _pipeline, slotCount); }
 
-    test::FakeGpu Gpu;
-    test::CallbackPipeline* Pipeline{nullptr};
+    test::FakeGpu _gpu;
+    test::CallbackPipeline* _pipeline{nullptr};
 };
 
 TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
@@ -38,7 +38,7 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
     EXPECT_EQ(used.LinearOverflow.Calls, 1u);
     EXPECT_GE(used.LinearOverflow.Bytes, overflowSize);
     EXPECT_EQ(used.ScratchGrowth.Calls, 0u);
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
 
     auto& next = scheduler->BeginFrame();
     auto& scratch = next.GetScratchMemoryResource();
@@ -53,17 +53,62 @@ TEST_F(FrameSlotTest, CountsLinearOverflowAndScratchGrowthPerUse) {
     EXPECT_EQ(growth.LinearOverflow.Bytes, 0u);
     EXPECT_GT(growth.ScratchGrowth.Calls, 0u);
     EXPECT_GE(growth.ScratchGrowth.Bytes, scratchSize);
-    ASSERT_TRUE(scheduler->RunFrame());
+    ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
 
     const auto reset = scheduler->BeginFrame().GetMemoryUsage();
     EXPECT_EQ(reset.ScratchGrowth.Calls, 0u);
     EXPECT_EQ(reset.ScratchGrowth.Bytes, 0u);
 }
 
+TEST_F(FrameSlotTest, AdaptiveLinearBufferEliminatesSubsequentOverflows) {
+    constexpr size_t guiLikeBytes = 200 * 1024;
+    auto scheduler = Create(1);
+    ASSERT_TRUE(scheduler);
+
+    // A single transient spike does not permanently grow the initial buffer.
+    {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_GT(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+    {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(16);
+        linear.deallocate(p, 16);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+
+    // Two consecutive overflow frames trigger adaptive initial buffer growth.
+    for (int frame = 0; frame < 2; ++frame) {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_GT(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+
+    // Subsequent frames reuse the adapted capacity with zero linear overflow.
+    for (int frame = 0; frame < 2; ++frame) {
+        auto& slot = scheduler->BeginFrame();
+        auto& linear = slot.GetMemoryResource();
+        auto* p = linear.allocate(guiLikeBytes);
+        linear.deallocate(p, guiLikeBytes);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Calls, 0u);
+        EXPECT_EQ(slot.GetMemoryUsage().LinearOverflow.Bytes, 0u);
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+    }
+}
+
 TEST_F(FrameSlotTest, AcquireReturnsDistinctBuffersWithinFrame) {
     auto scheduler = Create(1);
     ASSERT_TRUE(scheduler);
-    Pipeline->OnPrepare = [](FrameSlot& slot) {
+    _pipeline->OnPrepare = [](FrameSlot& slot) {
         const auto first = slot.AcquireCommandBuffer();
         const auto second = slot.AcquireCommandBuffer();
         ASSERT_TRUE(first && second);
@@ -77,7 +122,7 @@ TEST_F(FrameSlotTest, AcquireReusesBuffersAfterSlotReset) {
     ASSERT_TRUE(scheduler);
     const array<size_t, 3> counts{2, 1, 2};
     vector<vector<gpu::CommandBuffer*>> frames;
-    Pipeline->OnPrepare = [&](FrameSlot& slot) {
+    _pipeline->OnPrepare = [&](FrameSlot& slot) {
         auto& acquired = frames.emplace_back();
         for (size_t index = 0; index < counts[frames.size() - 1]; ++index) acquired.push_back(slot.AcquireCommandBuffer().Get());
     };
@@ -89,8 +134,8 @@ TEST_F(FrameSlotTest, AcquireReusesBuffersAfterSlotReset) {
 TEST_F(FrameSlotTest, AcquireReturnsNullWhenBufferCreationFails) {
     auto scheduler = Create(1);
     ASSERT_TRUE(scheduler);
-    Gpu.Device->FailCommandBuffers = true;
-    Pipeline->OnPrepare = [](FrameSlot& slot) { EXPECT_FALSE(slot.AcquireCommandBuffer()); };
+    _gpu.Device->FailCommandBuffers = true;
+    _pipeline->OnPrepare = [](FrameSlot& slot) { EXPECT_FALSE(slot.AcquireCommandBuffer()); };
     scheduler->RunFrame();
 }
 
@@ -112,11 +157,10 @@ TEST(MeshPassFrameDrawListTest, SortPublishesDynamicPointersAfterCommandStorageG
     list.DynamicContext.Commands.reserve(1);
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.emplace_back();
     const MeshDrawCommand cached{};
     for (uint32_t index = 0; index < 64; ++index) {
         MeshDrawCommand initializer;
-        list.DynamicContext.AddCommand({primitive, batch}, 0, initializer, 63 - index);
+        list.DynamicContext.AddCommand({primitive, batch}, initializer, 63 - index);
         if (index == 31) list.VisibleCommands.push_back({.SortKey = uint64_t{32} << 32, .CachedCommand = &cached});
     }
 
@@ -135,12 +179,11 @@ TEST(MeshPassFrameDrawListTest, MovedListKeepsDynamicContextBoundToItself) {
     lists[0].VisibleCommands.push_back({.SortKey = 42, .CachedCommand = &cached});
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.emplace_back();
     MeshDrawCommand initializer;
-    lists[0].DynamicContext.AddCommand({primitive, batch}, 0, initializer);
+    lists[0].DynamicContext.AddCommand({primitive, batch}, initializer);
     lists.resize(16);
     auto& list = lists[0];
-    auto& command = list.DynamicContext.AddCommand({primitive, batch}, 0, initializer);
+    auto& command = list.DynamicContext.AddCommand({primitive, batch}, initializer);
     ASSERT_EQ(list.VisibleCommands.size(), 3u);
     EXPECT_EQ(list.VisibleCommands[0].CachedCommand.Get(), &cached);
     EXPECT_EQ(list.VisibleCommands[0].SortKey, 42u);
@@ -155,12 +198,11 @@ TEST(MeshPassFrameDrawListTest, MoveAssignmentKeepsBorrowingAndRebindsDynamicCon
     source.VisibleCommands.push_back({.SortKey = 42, .CachedCommand = &cached});
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.emplace_back();
     MeshDrawCommand initializer;
-    source.DynamicContext.AddCommand({primitive, batch}, 0, initializer);
+    source.DynamicContext.AddCommand({primitive, batch}, initializer);
     MeshPassFrameDrawList target;
     target = std::move(source);
-    auto& command = target.DynamicContext.AddCommand({primitive, batch}, 0, initializer);
+    auto& command = target.DynamicContext.AddCommand({primitive, batch}, initializer);
     ASSERT_EQ(target.VisibleCommands.size(), 3u);
     EXPECT_EQ(target.VisibleCommands[0].CachedCommand.Get(), &cached);
     EXPECT_EQ(target.VisibleCommands[0].SortKey, 42u);
@@ -210,7 +252,6 @@ TEST(MeshPassFrameDrawListTest, SubmitDrawsCachedAndDynamicCommands) {
 TEST(MeshPassFrameDrawListTest, SubmitBorrowedAndDynamicCommandsWithPassBindings) {
     FakePipeline pipeline;
     FakeBuffer vertices{128, gpu::BufferUse::Vertex};
-    FakeBuffer instances{128, gpu::BufferUse::Vertex};
     FakeBuffer indices{128, gpu::BufferUse::Index};
     test::FakeParameterSet parameters;
     MeshDrawCommand command;
@@ -218,7 +259,6 @@ TEST(MeshPassFrameDrawListTest, SubmitBorrowedAndDynamicCommandsWithPassBindings
     MeshDrawCommandBindingStorage storage;
     MeshDrawCommandBindings bindings;
     bindings.VertexBuffers.push_back({0, {&vertices, 0, 48}});
-    bindings.InstanceStreamBinding = 1;
     command.IndexBuffer = {&indices, 0, 4};
     command.IndexCount = 3;
     storage.Store(command, bindings);
@@ -230,8 +270,7 @@ TEST(MeshPassFrameDrawListTest, SubmitBorrowedAndDynamicCommandsWithPassBindings
     list.VisibleCommands.push_back({.CachedCommand = &list.DynamicContext.Commands[0], .FirstInstance = 9});
     const MeshShaderParameterBinding passBinding{0, &parameters, {}};
     const MeshPassSubmitArgs args{
-        .ParameterSets = std::span{&passBinding, 1},
-        .InstanceStream = gpu::VertexBufferBinding{1, {&instances, 0, 128}}};
+        .ParameterSets = std::span{&passBinding, 1}};
     RecordingEncoder encoder;
     ASSERT_TRUE(list.Submit(encoder, args));
     ASSERT_EQ(encoder.Draws.size(), 2u);
@@ -242,9 +281,9 @@ TEST(MeshPassFrameDrawListTest, SubmitBorrowedAndDynamicCommandsWithPassBindings
     EXPECT_EQ(encoder.Draws[1].FirstInstance, 9u);
     ASSERT_EQ(encoder.ParameterBinds.size(), 1u);
     EXPECT_EQ(encoder.ParameterBinds[0].Set, &parameters);
-    ASSERT_EQ(encoder.VertexCalls.size(), 2u);
+    ASSERT_EQ(encoder.VertexCalls.size(), 1u);
     ASSERT_EQ(encoder.VertexCalls[0].size(), 1u);
-    EXPECT_EQ(encoder.VertexCalls[0][0].View.Target, &instances);
+    EXPECT_EQ(encoder.VertexCalls[0][0].View.Target, &vertices);
 }
 
 TEST(MeshPassFrameDrawListTest, SortFreezesDynamicPointersForReadOnlySubmitAndClearAllowsNextFrame) {
@@ -252,7 +291,7 @@ TEST(MeshPassFrameDrawListTest, SortFreezesDynamicPointersForReadOnlySubmitAndCl
     FakeBuffer indices{1024, gpu::BufferUse::Index};
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.push_back({.IndexBuffer = &indices, .IndexCount = 3});
+    batch.Element = {.IndexBuffer = &indices, .IndexCount = 3};
     MeshDrawCommand initializer;
     initializer.Pipeline = &pipeline;
     initializer.IndexBuffer = {&indices, 0, 4};
@@ -262,7 +301,7 @@ TEST(MeshPassFrameDrawListTest, SortFreezesDynamicPointersForReadOnlySubmitAndCl
     for (uint32_t frame = 0; frame < 2; ++frame) {
         for (uint32_t index = 0; index < 64; ++index) {
             initializer.FirstIndex = index;
-            list.DynamicContext.AddCommand({primitive, batch}, 0, initializer);
+            list.DynamicContext.AddCommand({primitive, batch}, initializer);
             list.VisibleCommands.back().FirstInstance = frame + index;
             list.VisibleCommands.back().InstanceCount = 2;
         }
@@ -284,7 +323,7 @@ TEST(MeshPassFrameDrawListTest, FinalizedDynamicBindingsSurviveListMoveAndGrowth
     FakeBuffer indices{128, gpu::BufferUse::Index};
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.push_back({.IndexBuffer = &indices, .IndexCount = 3});
+    batch.Element = {.IndexBuffer = &indices, .IndexCount = 3};
     vector<MeshPassFrameDrawList> lists(1);
     auto& context = lists[0].DynamicContext;
     MeshDrawCommand initializer;
@@ -294,7 +333,7 @@ TEST(MeshPassFrameDrawListTest, FinalizedDynamicBindingsSurviveListMoveAndGrowth
     MeshDrawCommandBindings bindings;
     bindings.PushConstants = MeshPushConstantCommandBinding{0, 0, {byte{1}, byte{2}, byte{3}, byte{4}}};
     context.GetBindingStorage().Store(initializer, bindings);
-    context.AddCommand({primitive, batch}, 0, initializer);
+    context.AddCommand({primitive, batch}, initializer);
     lists[0].SortVisibleCommands();
     const auto storage = lists[0].VisibleCommands[0].CachedCommand->BindingStorage;
     lists.resize(16);
@@ -330,12 +369,11 @@ TEST(MeshPassFrameDrawListTest, SortAlreadySortedLargeListPreservesStableOrderAn
     MeshPassFrameDrawList list;
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.emplace_back();
     const MeshDrawCommand cached{};
     for (uint32_t i = 0; i < 80; ++i) {
         if (i % 4 == 0) {
             MeshDrawCommand initializer;
-            list.DynamicContext.AddCommand({primitive, batch}, 0, initializer, i / 8);
+            list.DynamicContext.AddCommand({primitive, batch}, initializer, i / 8);
             list.VisibleCommands.back().FirstInstance = i;
         } else {
             list.VisibleCommands.push_back({.SortKey = uint64_t{i / 8} << 32, .CachedCommand = &cached, .FirstInstance = i});
@@ -354,66 +392,9 @@ TEST(MeshPassFrameDrawListTest, SortAlreadySortedLargeListPreservesStableOrderAn
     }
 }
 
-TEST(MeshPassFrameDrawListTest, IndirectDrawsSurviveSlotGrowthListMovesAndClear) {
-    test::FakeGpu gpu;
-    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<test::CallbackPipeline>(), 1).Unwrap();
-    auto& slot = scheduler->BeginFrame();
-
-    FakePipeline pipeline;
-    FakeBuffer indices{128, gpu::BufferUse::Index};
-    const PrimitiveSceneInfo primitive;
-    MeshBatch batch;
-    batch.Elements.push_back({.IndexBuffer = &indices, .IndexCount = 3});
-
-    auto& list0 = slot.GetPassDrawList({0});
-    MeshDrawCommand initializer;
-    initializer.Pipeline = &pipeline;
-    initializer.IndexBuffer = {&indices, 0, 4};
-    initializer.IndexCount = 3;
-    list0.DynamicContext.AddCommand({primitive, batch}, 0, initializer);
-    list0.SortVisibleCommands();
-    ASSERT_TRUE(BuildMeshPassIndirectDraws(list0.VisibleCommands, list0.IndirectDraws));
-    ASSERT_EQ(list0.IndirectDraws.Batches.size(), 1u);
-    ASSERT_EQ(list0.IndirectDraws.IndexedArguments.size(), 1u);
-
-    // 触发 FrameSlot::_passDrawLists 扩容搬移。
-    (void)slot.GetPassDrawList({16});
-    auto& afterGrowth = slot.GetPassDrawList({0});
-    ASSERT_EQ(afterGrowth.IndirectDraws.Batches.size(), 1u);
-    ASSERT_EQ(afterGrowth.IndirectDraws.IndexedArguments.size(), 1u);
-    EXPECT_EQ(afterGrowth.IndirectDraws.IndexedArguments[0].IndexCount, 3u);
-
-    // 移动构造与移动赋值均完整迁移 IndirectDraws。
-    MeshPassFrameDrawList moveConstructed{std::move(afterGrowth)};
-    ASSERT_EQ(moveConstructed.IndirectDraws.Batches.size(), 1u);
-    EXPECT_EQ(moveConstructed.IndirectDraws.IndexedArguments[0].IndexCount, 3u);
-
-    MeshPassFrameDrawList moveAssigned;
-    moveAssigned = std::move(moveConstructed);
-    ASSERT_EQ(moveAssigned.IndirectDraws.Batches.size(), 1u);
-    EXPECT_EQ(moveAssigned.IndirectDraws.IndexedArguments[0].IndexCount, 3u);
-
-    FakeBuffer indirectBuf{64, gpu::BufferUse::Indirect};
-    gpu::GpuDeviceCapabilities caps{};
-    caps.Features.IndirectDraw = true;
-    caps.Limits.MaxDrawIndirectCount = 4;
-    RecordingEncoder encoder;
-    ASSERT_TRUE(SubmitMeshPassIndirectDraws(encoder, moveAssigned.VisibleCommands, moveAssigned.IndirectDraws, {&indirectBuf, 0, 64}, {}, caps));
-    ASSERT_EQ(encoder.IndexedIndirectDraws.size(), 1u);
-    EXPECT_EQ(encoder.IndexedIndirectDraws[0].Count, 1u);
-
-    const auto batchCap = moveAssigned.IndirectDraws.Batches.capacity();
-    moveAssigned.Clear();
-    EXPECT_TRUE(moveAssigned.IndirectDraws.Batches.empty());
-    EXPECT_TRUE(moveAssigned.IndirectDraws.IndexedArguments.empty());
-    EXPECT_EQ(moveAssigned.IndirectDraws.Batches.capacity(), batchCap);
-    scheduler->WaitIdle();
-}
-
 TEST(MeshPassFrameDrawListTest, SortOddAndEvenActiveBytesPreservesStabilityAndDynamicPointers) {
     const PrimitiveSceneInfo primitive;
     MeshBatch batch;
-    batch.Elements.emplace_back();
     const MeshDrawCommand cached{};
 
     for (const uint32_t activeBytes : {1u, 2u, 3u, 4u, 5u}) {
@@ -435,7 +416,7 @@ TEST(MeshPassFrameDrawListTest, SortOddAndEvenActiveBytesPreservesStabilityAndDy
             }
             if (i % 3 == 0) {
                 MeshDrawCommand initializer;
-                list.DynamicContext.AddCommand({primitive, batch}, 0, initializer, 0);
+                list.DynamicContext.AddCommand({primitive, batch}, initializer, 0);
                 list.VisibleCommands.back().SortKey = key;
                 list.VisibleCommands.back().FirstInstance = i;
                 dynamicIndexByOrder[i] = nextDynamic++;

@@ -288,6 +288,12 @@ string format_as(EnumFlags<T> flags) {
     }
 }
 
+template <typename T>
+struct is_enum_flags_specialization : std::false_type {};
+
+template <is_enum_flags E>
+struct is_enum_flags_specialization<EnumFlags<E>> : std::true_type {};
+
 }  // namespace radray
 
 template <class T>

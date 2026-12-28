@@ -4,6 +4,7 @@
 #include <optional>
 
 #include <radray/gpu/types.h>
+#include <radray/gpu/tiled_pass.h>
 #include <radray/nullable.h>
 #include <radray/runtime/asset_handle.h>
 #include <radray/runtime/gpu_pipeline_layout.h>
@@ -12,9 +13,18 @@
 
 namespace radray {
 
+using gpu::TiledStageTarget;
+
 class FrameSlot;
 class PipelineLayoutRegistry;
 class ShaderAsset;
+
+struct PixelLocalShaderVariant {
+    AssetHandle<ShaderAsset> Shader;
+    uint32_t Variant{};
+    shared_ptr<GpuPipelineLayout> ExplicitLayout{};
+    friend bool operator==(const PixelLocalShaderVariant&, const PixelLocalShaderVariant&) = default;
+};
 
 struct GraphicsPsoKey {
     AssetHandle<ShaderAsset> Shader;
@@ -27,6 +37,7 @@ struct GraphicsPsoKey {
     gpu::MultiSampleState MultiSample{gpu::MultiSampleState::Default()};
     vector<gpu::ColorTargetState> ColorTargets{};
     bool EnablePixelStage{true};
+    std::optional<PixelLocalShaderVariant> PixelLocalVariant{};
     friend bool operator==(const GraphicsPsoKey&, const GraphicsPsoKey&) = default;
 };
 
@@ -45,6 +56,7 @@ public:
     PsoCache(const PsoCache&) = delete;
     PsoCache& operator=(const PsoCache&) = delete;
     Nullable<gpu::GraphicsPipelineState*> AcquireGraphics(const GraphicsPsoKey& key);
+    Nullable<gpu::GraphicsPipelineState*> AcquireGraphics(const GraphicsPsoKey& key, const TiledStageTarget& target);
     Nullable<gpu::ComputePipelineState*> AcquireCompute(const ComputePsoKey& key);
     // The slot must complete after the last GPU use of each invalidated version.
     void RetireInvalidated(FrameSlot& slot);

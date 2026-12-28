@@ -8,7 +8,7 @@
 #include <radray/types.h>
 #include <radray/gpu/types.h>
 
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <wrl.h>
 #include <dxgi1_6.h>
 #include <directx/d3dx12.h>
@@ -47,6 +47,8 @@ bool IsStencilFormatDXGI(DXGI_FORMAT fmt) noexcept;
 DXGI_FORMAT FormatToTypeless(DXGI_FORMAT fmt) noexcept;
 
 DXGI_FORMAT MapShaderResourceType(TextureFormat v) noexcept;
+DXGI_FORMAT MapTexturePlaneFormat(const TextureViewDescriptor& desc, uint32_t plane) noexcept;
+DXGI_FORMAT MapTextureViewFormat(const TextureViewDescriptor& desc, TextureAspects aspects) noexcept;
 
 D3D12_RESOURCE_DESC MakeTextureResourceDesc(const TextureDescriptor& desc, bool allowFormatReinterpretation) noexcept;
 
@@ -56,8 +58,8 @@ D3D12_HEAP_TYPE MapType(MemoryType v) noexcept;
 D3D12_RESOURCE_DIMENSION MapType(TextureDimension v) noexcept;
 D3D12_SHADER_VISIBILITY MapShaderStages(ShaderStages v) noexcept;
 struct MapPrimitiveTopologyResult {
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE type;
-    D3D12_PRIMITIVE_TOPOLOGY topology;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE Type;
+    D3D12_PRIMITIVE_TOPOLOGY Topology;
 };
 MapPrimitiveTopologyResult MapType(PrimitiveTopology v) noexcept;
 D3D12_INPUT_CLASSIFICATION MapType(VertexStepMode v) noexcept;
@@ -67,13 +69,11 @@ D3D12_CULL_MODE MapType(CullMode v) noexcept;
 D3D12_BLEND_OP MapType(BlendOperation v) noexcept;
 D3D12_BLEND MapBlendColor(BlendFactor v) noexcept;
 D3D12_BLEND MapBlendAlpha(BlendFactor v) noexcept;
-std::optional<D3D12_COLOR_WRITE_ENABLE> MapColorWrites(ColorWrites v) noexcept;
 D3D12_COMPARISON_FUNC MapType(CompareFunction v) noexcept;
 D3D12_STENCIL_OP MapType(StencilOperation v) noexcept;
 D3D12_INDEX_BUFFER_STRIP_CUT_VALUE MapType(IndexFormat v) noexcept;
-D3D12_RESOURCE_STATES MapType(BufferStates v) noexcept;
-D3D12_RESOURCE_STATES MapType(TextureStates v) noexcept;
-D3D12_RESOURCE_STATES ResolveShaderResourceStatesD3D12(D3D12_RESOURCE_STATES states, ShaderStages stages, D3D12_COMMAND_LIST_TYPE type) noexcept;
+D3D12_RESOURCE_STATES LegacyBufferStateD3D12(BufferSyncState state, D3D12_COMMAND_LIST_TYPE type) noexcept;
+D3D12_RESOURCE_STATES LegacyTextureStateD3D12(TextureSyncState state, TextureAspect aspect, D3D12_COMMAND_LIST_TYPE type) noexcept;
 bool AreResourceStatesSupportedD3D12(D3D12_RESOURCE_STATES states, D3D12_COMMAND_LIST_TYPE type) noexcept;
 D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE MapType(LoadAction v) noexcept;
 D3D12_RENDER_PASS_ENDING_ACCESS_TYPE MapType(StoreAction v) noexcept;

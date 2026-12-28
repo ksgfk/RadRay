@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <limits>
 
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/capabilities.h>
+#include <radray/gpu/validation.h>
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/vulkan_helper.h>
 #endif
@@ -17,11 +18,10 @@ TEST(TextureReadbackValidation, RejectsInvalidFormatGeometryAndBufferLayout) {
     TextureDescriptor texture{.Dim = TextureDimension::Dim3D, .Width = 12, .Height = 8, .DepthOrArraySize = 4,
                               .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::R8_UNORM, .Usage = TextureUse::CopySource};
     BufferDescriptor buffer{.Size = 512 + 4 * 256 + 3, .Usage = BufferUse::CopyDestination};
-    DeviceLimits limits{};
-    limits.TextureDataPlacementAlignment = 512;
-    limits.TextureDataPitchAlignment = 256;
+    uint64_t placementAlignment = 512;
+    uint32_t pitchAlignment = 256;
     const TextureBufferCopyRegion valid{{0, 0, 2, 1, 3, 2, 1, 2}, 512, 256, 3};
-    auto check = [&](TextureBufferCopyRegion region) { return ValidateTextureReadbackRegion(texture, buffer, region, limits).first; };
+    auto check = [&](TextureBufferCopyRegion region) { return ValidateTextureReadbackRegion(texture, buffer, region, placementAlignment, pitchAlignment).first; };
     EXPECT_TRUE(check(valid));
     --buffer.Size;
     EXPECT_FALSE(check(valid));
@@ -55,7 +55,8 @@ TEST(TextureReadbackValidation, RejectsInvalidFormatGeometryAndBufferLayout) {
         EXPECT_FALSE(check({{0, 0, 0, 0, 12, 8, 0, 4}, 0, 256}));
     }
     texture.Format = TextureFormat::BC1_UNORM;
-    limits.TextureDataPlacementAlignment = limits.TextureDataPitchAlignment = 1;
+    placementAlignment = 1;
+    pitchAlignment = 1;
     region = {{1, 0, 4, 0, 2, 4}, 0, 8};
     EXPECT_TRUE(check(region));
     region.RowPitch = 9;
@@ -96,12 +97,12 @@ TEST_P(TextureUploadTest, RegionTargetsSelectedCubeFace) {
     auto source = test::CreateUploadBuffer(device, pixels, BufferUse::CopySource).Unwrap();
     auto recording = test::BeginRecording(device);
     auto& commands = *recording.Commands;
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = source.get(), .Before = BufferState::HostWrite, .After = BufferState::CopySource},
-                             BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::Undefined, .After = TextureState::CopyDestination}});
+    test::Barrier(commands, {MakeBufferBarrier(source.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                             MakeTextureBarrier(texture.get(), TextureSyncState::Undefined(), TextureSyncState::CopyDest())});
     const bool copied = commands.CopyBufferToTextureRegion({source.get(), texture.get(), {0, pitch, {0, 3, 0, 0, 4, 4}}});
     test::SubmitAndWait(device, recording);
     ASSERT_TRUE(copied);
-    EXPECT_EQ(test::ReadTexture(device, *texture, TextureState::CopyDestination, 3), vector<byte>(16, byte{0x6d}));
+    EXPECT_EQ(test::ReadTexture(device, *texture, TextureSyncState::CopyDest(), 3), vector<byte>(16, byte{0x6d}));
 }
 
 TEST_P(TextureUploadTest, SmallestCompressedMipRoundTripsOneBlock) {
@@ -117,14 +118,14 @@ TEST_P(TextureUploadTest, SmallestCompressedMipRoundTripsOneBlock) {
     auto recording = test::BeginRecording(device);
     auto& commands = *recording.Commands;
     const SubresourceRange mip{0, 1, 3, 1};
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = upload.get(), .Before = BufferState::HostWrite, .After = BufferState::CopySource},
-                             BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::Undefined, .After = TextureState::CopyDestination, .Range = mip}});
+    test::Barrier(commands, {MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                             MakeTextureBarrier(texture.get(), TextureSyncState::Undefined(), TextureSyncState::CopyDest(), mip)});
     EXPECT_TRUE(commands.CopyBufferToTextureRegion({upload.get(), texture.get(), {0, pitch, {3, 0, 0, 0, 1, 1}}}));
-    test::Barrier(commands, {BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::CopyDestination, .After = TextureState::CopySource, .Range = mip}});
+    test::Barrier(commands, {MakeTextureBarrier(texture.get(), TextureSyncState::CopyDest(), TextureSyncState::CopySource(), mip)});
     commands.CopyTextureToBuffer(readback.get(), 0, texture.get(), mip);
     EXPECT_TRUE(commands.CopyTextureToBufferRegion({texture.get(), regionResult.get(), {{3, 0, 0, 0, 1, 1}, 0, pitch}}));
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = regionResult.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    test::Barrier(commands, {MakeBufferBarrier(regionResult.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
+    test::Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     test::SubmitAndWait(device, recording);
     const auto bytes = test::MapAndRead(*readback);
     ASSERT_GE(bytes.size(), block.size());
@@ -141,6 +142,10 @@ TEST_P(TextureUploadTest, BlockFormatsCannotBindAsTexelBuffers) {
     auto set = device.CreateShaderParameterSet({group.get()}).Unwrap();
     EXPECT_FALSE(set->Set(0, 0, ShaderTexelBufferBinding{buffer.get(), {0, 16}, TextureFormat::BC7_UNORM}));
     EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    EXPECT_FALSE(set->Set(0, 0, ShaderTexelBufferBinding{buffer.get(), {0, 15}, TextureFormat::R32_UINT}));
+    EXPECT_EQ(TakeRhiValidationErrors(), 1u);
+    ASSERT_TRUE(set->Set(0, 0, ShaderTexelBufferBinding{buffer.get(), {0, 16}, TextureFormat::R32_UINT}));
+    EXPECT_TRUE(set->FlushWrites());
 }
 
 TEST_P(TextureUploadTest, RegionReadbackPreservesPaddingAndNonzeroDestinationOffset) {
@@ -150,7 +155,7 @@ TEST_P(TextureUploadTest, RegionReadbackPreservesPaddingAndNonzeroDestinationOff
             .MipLevels = 2, .SampleCount = 1, .Format = format, .Usage = TextureUse::CopyDestination | TextureUse::CopySource}).Unwrap();
         const auto block = GetTextureFormatBlockInfo(format);
         const uint32_t pitch = test::CopyRowPitch(device, block.Columns(16), block.BytesPerBlock);
-        const uint32_t offset = std::max(512u, static_cast<uint32_t>(device.GetCapabilities().Limits.TextureDataPlacementAlignment));
+        const uint32_t offset = std::max(512u, static_cast<uint32_t>(device.GetCapability(capabilities::TextureDataPlacementAlignment)));
         vector<byte> pattern(pitch * block.Rows(16));
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = byte((17 * i + i / pitch) & 255);
         vector<byte> expected(offset + pitch * block.Rows(8) + 16, byte{0xad});
@@ -159,15 +164,15 @@ TEST_P(TextureUploadTest, RegionReadbackPreservesPaddingAndNonzeroDestinationOff
         auto output = test::CreateReadbackBuffer(device, expected.size()).Unwrap();
         auto recording = test::BeginRecording(device);
         auto& commands = *recording.Commands;
-        test::Barrier(commands, {BarrierBufferDescriptor{source.get(), BufferState::HostWrite, BufferState::CopySource},
-                                 BarrierBufferDescriptor{sentinel.get(), BufferState::HostWrite, BufferState::CopySource},
-                                 BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::Undefined, .After = TextureState::CopyDestination}});
+        test::Barrier(commands, {MakeBufferBarrier(source.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                                 MakeBufferBarrier(sentinel.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                                 MakeTextureBarrier(texture.get(), TextureSyncState::Undefined(), TextureSyncState::CopyDest())});
         commands.CopyBufferToBuffer(output.get(), 0, sentinel.get(), 0, expected.size());
-        test::Barrier(commands, {BarrierBufferDescriptor{output.get(), BufferState::CopyDestination, BufferState::CopyDestination}});
+        test::Barrier(commands, {MakeBufferBarrier(output.get(), BufferSyncState::CopyDest(), BufferSyncState::CopyDest())});
         ASSERT_TRUE(commands.CopyBufferToTextureRegion({source.get(), texture.get(), {0, pitch, {1, 0, 0, 0, 16, 16}}}));
-        test::Barrier(commands, {BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::CopyDestination, .After = TextureState::CopySource}});
+        test::Barrier(commands, {MakeTextureBarrier(texture.get(), TextureSyncState::CopyDest(), TextureSyncState::CopySource())});
         ASSERT_TRUE(commands.CopyTextureToBufferRegion({texture.get(), output.get(), {{1, 0, 4, 4, 4, 8}, offset, pitch}}));
-        test::Barrier(commands, {BarrierBufferDescriptor{output.get(), BufferState::CopyDestination, BufferState::HostRead}});
+        test::Barrier(commands, {MakeBufferBarrier(output.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
         test::SubmitAndWait(device, recording);
         for (uint32_t row = 0; row < block.Rows(8); ++row)
             std::copy_n(pattern.begin() + (4 / block.BlockHeight + row) * pitch + 4 / block.BlockWidth * block.BytesPerBlock,
@@ -197,26 +202,26 @@ TEST_P(TextureUploadTest, VolumeUploadHonorsRowStrideBetweenSlicesAndDestination
     auto sentinel = test::CreateUploadBuffer(device, expected, BufferUse::CopySource).Unwrap();
     auto recording = test::BeginRecording(device);
     auto& commands = *recording.Commands;
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = upload.get(), .Before = BufferState::HostWrite, .After = BufferState::CopySource},
-                             BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::Undefined, .After = TextureState::CopyDestination}});
+    test::Barrier(commands, {MakeBufferBarrier(upload.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource()),
+                             MakeTextureBarrier(texture.get(), TextureSyncState::Undefined(), TextureSyncState::CopyDest())});
     EXPECT_TRUE(commands.CopyBufferToTextureRegion({upload.get(), texture.get(), {0, pitch, {0, 0, 0, 0, 4, 2, 1, 2}, rowsPerImage}}));
-    test::Barrier(commands, {BarrierTextureDescriptor{.Target = texture.get(), .Before = TextureState::CopyDestination, .After = TextureState::CopySource}});
+    test::Barrier(commands, {MakeTextureBarrier(texture.get(), TextureSyncState::CopyDest(), TextureSyncState::CopySource())});
     commands.CopyTextureToBuffer(readback.get(), 0, texture.get(), {0, 1, 0, 1});
     const TextureBufferCopyRegion sliceRegion{{0, 0, 1, 0, 2, 2, 1, 2}, 0, pitch, rowsPerImage};
-    test::Barrier(commands, {BarrierBufferDescriptor{sentinel.get(), BufferState::HostWrite, BufferState::CopySource}});
+    test::Barrier(commands, {MakeBufferBarrier(sentinel.get(), BufferSyncState::HostWrite(), BufferSyncState::CopySource())});
     commands.CopyBufferToBuffer(padded.get(), 0, sentinel.get(), 0, expected.size());
     commands.CopyBufferToBuffer(tightTail.get(), 0, sentinel.get(), 0, tightTail->GetDesc().Size);
-    test::Barrier(commands, {BarrierBufferDescriptor{padded.get(), BufferState::CopyDestination, BufferState::CopyDestination},
-                             BarrierBufferDescriptor{tightTail.get(), BufferState::CopyDestination, BufferState::CopyDestination}});
+    test::Barrier(commands, {MakeBufferBarrier(padded.get(), BufferSyncState::CopyDest(), BufferSyncState::CopyDest()),
+                             MakeBufferBarrier(tightTail.get(), BufferSyncState::CopyDest(), BufferSyncState::CopyDest())});
     EXPECT_TRUE(commands.CopyTextureToBufferRegion({texture.get(), padded.get(), sliceRegion}));
-    test::Barrier(commands, {BarrierBufferDescriptor{padded.get(), BufferState::CopyDestination, BufferState::HostRead}});
+    test::Barrier(commands, {MakeBufferBarrier(padded.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     auto outside = sliceRegion;
     outside.Source.Z = 3;
     EXPECT_FALSE(commands.CopyTextureToBufferRegion({texture.get(), tightTail.get(), outside}));
     EXPECT_EQ(TakeRhiValidationErrors(), 1u);
     EXPECT_TRUE(commands.CopyTextureToBufferRegion({texture.get(), tightTail.get(), sliceRegion}));
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = tightTail.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
-    test::Barrier(commands, {BarrierBufferDescriptor{.Target = readback.get(), .Before = BufferState::CopyDestination, .After = BufferState::HostRead}});
+    test::Barrier(commands, {MakeBufferBarrier(tightTail.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
+    test::Barrier(commands, {MakeBufferBarrier(readback.get(), BufferSyncState::CopyDest(), BufferSyncState::HostRead())});
     test::SubmitAndWait(device, recording);
     const auto bytes = test::MapAndRead(*readback);
     ASSERT_EQ(bytes.size(), 6 * pitch);

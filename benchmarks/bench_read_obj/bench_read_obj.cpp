@@ -1,3 +1,4 @@
+#include <radray/profiler.h>
 #include <fstream>
 #include <iterator>
 
@@ -7,6 +8,7 @@
 #include <radray/wavefront_obj.h>
 
 int main(int argc, char** argv) {
+    radray::ScopedProfiler profiler;
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 1;
     bool failed = false;

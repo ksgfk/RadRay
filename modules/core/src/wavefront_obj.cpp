@@ -269,7 +269,7 @@ void WavefrontObjReader::Read() {
         }
         Parse(buffer, allLine);
     }
-    if (_error.size() > 0 && *_error.rbegin() == '\n') {
+    if (!_error.empty() && *_error.rbegin() == '\n') {
         _error.erase(_error.begin() + _error.size() - 1);
     }
 }
@@ -320,7 +320,7 @@ void WavefrontObjReader::Parse(std::string_view line, int lineNum) {
         }
         size_t index = _faces.size();
         _faces.emplace_back(face);
-        if (_objects.size() > 0) {
+        if (!_objects.empty()) {
             _objects.rbegin()->Faces.push_back(index);
         }
     } else if (cmd == "o" || cmd == "g") {
@@ -330,14 +330,14 @@ void WavefrontObjReader::Parse(std::string_view line, int lineNum) {
         obj.Name = std::move(name);
     } else if (cmd == "mtllib") {
         std::string_view v = TrimEnd(data);
-        _mtllibs.emplace_back(string{v});
+        _mtllibs.emplace_back(v);
     } else if (cmd == "usemtl") {
-        if (_objects.size() > 0) {
+        if (!_objects.empty()) {
             std::string_view v = TrimEnd(data);
             _objects.rbegin()->Material = u8string{(char8_t*)v.data(), v.size()};
         }
     } else if (cmd == "s") {
-        if (_objects.size() > 0) {
+        if (!_objects.empty()) {
             std::string_view v = TrimEnd(data);
             if (v == "off") {
                 _objects.rbegin()->IsSmooth = false;

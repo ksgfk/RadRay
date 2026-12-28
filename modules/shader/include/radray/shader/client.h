@@ -2,19 +2,27 @@
 
 #include <filesystem>
 #include <optional>
+#include <mutex>
 #include <span>
 #include <string_view>
 
 #include <radray/hash.h>
 #include <radray/types.h>
-#include <radray/dynamic_library.h>
 #include <radray/shader/shader_compiler_contract.h>
 
 namespace radray::shader {
 
+struct ClientOptions {
+    // Worker program for out-of-process compilation on non-Windows platforms.
+    std::filesystem::path WorkerExecutablePath{};
+    std::filesystem::path CompilerLibraryPath{};
+};
+
 class Client {
 public:
-    explicit Client(std::string_view compilerLibraryName = "dxcompiler");
+    explicit Client(const ClientOptions& options = {});
+    explicit Client(std::string_view compilerLibraryName);
+    ~Client() noexcept;
 
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
@@ -39,8 +47,16 @@ public:
         const shader::CompileVariantRequest& request,
         std::span<const std::filesystem::path> includePaths) const;
 
+    DiagnosticResult<CompileTargetLane> ImportSpirv(const SpirvImportRequest& request) const;
+
 private:
-    DynamicLibrary _compilerLibrary;
+    struct Backend;
+    void Initialize(const ClientOptions& options);
+
+    DiagnosticResult<vector<byte>> Exchange(uint32_t op, std::span<const byte> request,
+                                            std::span<const std::filesystem::path> includePaths) const;
+    mutable std::mutex _mutex;
+    mutable unique_ptr<Backend> _backend;
     std::optional<radray::Hash128> _toolchainIdentity;
 };
 

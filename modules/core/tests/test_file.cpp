@@ -29,6 +29,17 @@ private:
     std::filesystem::path _path;
 };
 
+TEST(FileTest, Utf8PathsAndHostingModule) {
+    const std::string_view text = "assets/\xe6\x9d\x90\xe8\xb4\xa8";
+    const auto path = Utf8ToPath(text);
+    ASSERT_TRUE(path);
+    EXPECT_EQ(PathToUtf8(*path), text);
+    EXPECT_FALSE(Utf8ToPath(std::string_view("a\0b", 3)));
+    EXPECT_FALSE(Utf8ToPath("\xff"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(GetCurrentModulePath()));
+    EXPECT_EQ(GetCurrentModuleDirectory(), GetExecutableDirectory());
+}
+
 TEST(FileTest, TextRoundTripPreservesCrLf) {
     const ScopedTempDirectory dir{"text"};
     const auto path = dir.Path() / "a.txt";

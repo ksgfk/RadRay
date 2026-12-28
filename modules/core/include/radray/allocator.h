@@ -73,7 +73,7 @@ private:
 
 static_assert(is_allocator<FirstFitAllocator, FirstFitAllocator::Allocation>, "FirstFitAllocator is not an allocator");
 
-// Fixed-capacity integer ranges. See docs/architecture/core-facilities.md.
+// Fixed-capacity integer ranges.
 class BestFitAllocator final {
 public:
     struct Allocation {
@@ -92,12 +92,17 @@ public:
     std::optional<Allocation> Allocate(uint32_t count);
     // Return an exact live allocation once, after all users have finished.
     void Destroy(Allocation allocation) noexcept;
+    // Grow capacity in place while preserving every live allocation offset.
+    void Expand(uint32_t newCapacity);
+    // Shrink trailing free space down to newCapacity (>= GetAllocatedExtent()).
+    bool Shrink(uint32_t newCapacity);
     uint32_t GetCapacity() const noexcept;
     uint32_t GetFreeCount() const noexcept;
+    uint32_t GetAllocatedExtent() const noexcept;
 
 private:
     void InsertFree(uint32_t offset, uint32_t count);
-    void EraseFree(map<uint32_t, uint32_t>::iterator range) noexcept;
+    void EraseFree(const map<uint32_t, uint32_t>::iterator& range) noexcept;
 
     set<std::pair<uint32_t, uint32_t>> _freeByCount;
     map<uint32_t, uint32_t> _freeByOffset;

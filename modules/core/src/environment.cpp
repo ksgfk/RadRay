@@ -1,12 +1,14 @@
 #include <radray/environment.h>
 
+#include <radray/platform.h>
+
 namespace radray {
 
 }  // namespace radray
 
 #ifdef RADRAY_PLATFORM_WINDOWS
 
-#include <radray/platform/win32_headers.h>
+#include <radray/win32_headers.h>
 #include <cstdlib>
 
 namespace radray {

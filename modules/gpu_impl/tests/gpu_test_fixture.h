@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstring>
 #include <initializer_list>
+#include <iosfwd>
 #include <span>
 #include <string_view>
 
@@ -11,13 +12,24 @@
 #include <radray/logger.h>
 #include <radray/nullable.h>
 #include <radray/types.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/bootstrap.h>
 #include <radray/gpu/types.h>
 
-// Shared GPU test fixture. Rules for GPU tests are in docs/guide/testing.md.
+// Shared GPU test fixture.
+namespace radray::gpu {
+
+void PrintTo(GpuBackend backend, std::ostream* out);
+void PrintTo(NativeSurfaceType type, std::ostream* out);
+
+}  // namespace radray::gpu
+
 namespace radray::gpu::test {
 
 inline constexpr GpuBackend AllBackends[]{GpuBackend::D3D12, GpuBackend::Vulkan};
 
+bool IsInactiveTestDesktop() noexcept;
+bool IsBackendRequired(GpuBackend backend) noexcept;
 const char* BackendParamName(const testing::TestParamInfo<GpuBackend>& info);
 
 // Owns every device a test opens. Devices use native validation and default to RHI validation;
@@ -30,8 +42,11 @@ protected:
     // Returns null after skipping when the backend is not built or has no usable adapter,
     // and after failing when the backend is listed in RADRAY_TEST_REQUIRED_BACKENDS or
     // initialization fails on an available adapter.
-    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true);
+    Nullable<Device*> OpenDevice(GpuBackend backend, uint32_t directQueueCount = 1, bool enableRhiValidation = true,
+                                 uint32_t d3d12CopyQueueCount = 0);
 
+    bool FailOnNativeWarnings{false};
+    bool DisableSeparateDepthStencilLayouts{false};
     uint32_t TakeRhiValidationErrors() noexcept { return _rhiErrors.exchange(0); }
 
 private:
@@ -40,7 +55,7 @@ private:
                             UnsupportedTopology,
                             Failed };
 
-    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
+    OpenStatus CreateD3D12Device(string& reason, uint32_t directQueueCount, bool enableRhiValidation, uint32_t copyQueueCount);
     OpenStatus CreateVulkanDevice(string& reason, uint32_t directQueueCount, bool enableRhiValidation);
     OpenStatus AddDevice(Nullable<shared_ptr<Device>> device, string& reason);
 
@@ -97,15 +112,15 @@ void Barrier(CommandBuffer& commands, std::initializer_list<ResourceBarrierDescr
 
 // Copies the buffer from the given state to a new readback buffer and waits.
 // The buffer is left in CopySource.
-vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferStates state, uint64_t size);
+vector<byte> ReadBuffer(Device& device, Buffer& buffer, BufferSyncState state, uint64_t size);
 
 // Copies one layer of a single-mip 2D color texture and returns tightly packed rows.
 // The texture is left in CopySource.
-vector<byte> ReadTexture(Device& device, Texture& texture, TextureStates state, uint32_t layer = 0);
+vector<byte> ReadTexture(Device& device, Texture& texture, TextureSyncState state, uint32_t layer = 0);
 
 // Uploads tightly packed rows into the first mip and layer of a single-mip 2D color
 // texture from the given state and waits. The texture is left in CopyDestination.
-void UploadTexture(Device& device, Texture& texture, TextureStates state, std::span<const byte> texels);
+void UploadTexture(Device& device, Texture& texture, TextureSyncState state, std::span<const byte> texels);
 
 template <class T>
 std::span<const byte> AsBytes(const T& value) noexcept {

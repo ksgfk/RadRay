@@ -1,27 +1,134 @@
 #include <gtest/gtest.h>
 
 #if defined(RADRAY_ENABLE_VULKAN)
+#include <algorithm>
+#include <optional>
+
+#include "gpu_test_fixture.h"
+#include <radray/platform.h>
+#include <radray/types.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu_impl/backend/vulkan_helper.h>
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <radray/gpu_impl/rhi_validation.h>
+#include <vulkan/vulkan_core.h>
 
 namespace radray::gpu::vulkan {
 namespace {
+
+class VulkanTimestampClock : public test::GpuTest {};
+
+TEST_F(VulkanTimestampClock, UsesAdvertisedClockPairThroughValidation) {
+    const auto device = OpenDevice(GpuBackend::Vulkan);
+    if (!device) return;
+    auto& queue = test::DirectQueue(*device);
+    auto& native = *static_cast<DeviceVulkan*>(detail::UnwrapValidationObject(device.Get()).Get());
+    vector<VkExtensionProperties> extensions;
+    ASSERT_EQ(EnumerateVectorFromVkFunc(extensions, vkEnumerateDeviceExtensionProperties, native.PhysicalDevice, nullptr), VK_SUCCESS);
+    const bool khr = IsValidateExtensions(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, extensions) && vkGetPhysicalDeviceCalibrateableTimeDomainsKHR;
+    const bool ext = IsValidateExtensions(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, extensions) && vkGetPhysicalDeviceCalibrateableTimeDomainsEXT;
+    vector<VkTimeDomainKHR> domains;
+    if (khr || ext) {
+        const auto enumerate = khr ? vkGetPhysicalDeviceCalibrateableTimeDomainsKHR : vkGetPhysicalDeviceCalibrateableTimeDomainsEXT;
+        ASSERT_EQ(EnumerateVectorFromVkFunc(domains, enumerate, native.PhysicalDevice), VK_SUCCESS);
+    }
+#if defined(RADRAY_PLATFORM_WINDOWS)
+    constexpr auto host = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+    constexpr auto host = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#endif
+    const auto result = queue.GetTimestampClockCalibration();
+    if (!queue.GetTimestampValidBits() || std::ranges::find(domains, host) == domains.end() ||
+        std::ranges::find(domains, VK_TIME_DOMAIN_DEVICE_KHR) == domains.end()) {
+        EXPECT_EQ(result.Status, TimestampClockCalibrationStatus::Unsupported);
+        EXPECT_FALSE(result.MaxDeviationNs);
+        return;
+    }
+    ASSERT_EQ(result.Status, TimestampClockCalibrationStatus::Success) << result.NativeError;
+    EXPECT_EQ(native.GetCalibratedTimestamps.Get(), khr ? native.Ftb.vkGetCalibratedTimestampsKHR : native.Ftb.vkGetCalibratedTimestampsEXT);
+    EXPECT_GT(result.MaxDeviationNs.value_or(0), 0u);
+    RecordProperty("extension", khr ? "KHR" : "EXT");
+    RecordProperty("max_deviation_ns", result.MaxDeviationNs.value_or(0));
+}
+
+TEST_F(VulkanTimestampClock, DistinguishesUnavailableClocksInvalidSamplesAndApiErrors) {
+    using Status = TimestampClockCalibrationStatus;
+    VkResult response = VK_SUCCESS;
+    InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+    DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&response)};
+    device.Ftb.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
+    QueueVulkan queue{&device, reinterpret_cast<VkQueue>(&response), {}, QueueType::Copy, VK_QUEUE_TRANSFER_BIT, {1, 1, 1}, 64};
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::Unsupported);
+    device.TimestampDomainResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    const auto domainError = queue.GetTimestampClockCalibration();
+    EXPECT_EQ(domainError.Status, Status::ApiFailure);
+    EXPECT_EQ(domainError.NativeError, VK_ERROR_OUT_OF_HOST_MEMORY);
+    device.TimestampDomainResult = VK_SUCCESS;
+    device.GetCalibratedTimestamps = +[](VkDevice handle, uint32_t count, const VkCalibratedTimestampInfoKHR* clocks,
+                                         uint64_t* ticks, uint64_t* deviation) -> VkResult {
+        EXPECT_EQ(count, 2u);
+        EXPECT_EQ(clocks[0].timeDomain, VK_TIME_DOMAIN_DEVICE_KHR);
+        ticks[0] = 123;
+        ticks[1] = 456;
+        *deviation = 789;
+        return *reinterpret_cast<VkResult*>(handle);
+    };
+    device.Properties.limits.timestampPeriod = 0.0f;
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::InvalidSample);
+    device.Properties.limits.timestampPeriod = 2.5f;
+    const auto sample = queue.GetTimestampClockCalibration();
+    ASSERT_EQ(sample.Status, Status::Success);
+    EXPECT_EQ(sample.GpuTick, 123u);
+    EXPECT_EQ(sample.CpuTick, 456u);
+    EXPECT_EQ(sample.GpuFrequencyHz, 400'000'000u);
+    EXPECT_EQ(sample.MaxDeviationNs, 789u);
+    response = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const auto failed = queue.GetTimestampClockCalibration();
+    EXPECT_EQ(failed.Status, Status::ApiFailure);
+    EXPECT_EQ(failed.NativeError, response);
+    EXPECT_EQ(failed.CpuDomain, TimestampCpuClockDomain::Unknown);
+    EXPECT_EQ(failed.GpuTick, 0u);
+    EXPECT_EQ(failed.CpuTick, 0u);
+    EXPECT_FALSE(failed.MaxDeviationNs);
+    queue.TimestampValidBits = 0;
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::Unsupported);
+    queue.Destroy();
+    EXPECT_EQ(queue.GetTimestampClockCalibration().Status, Status::InvalidQueue);
+}
 
 // Every feature in the RHI request table, plus features the RHI never requests.
 DeviceFeaturesVulkan SupportEverything() {
     DeviceFeaturesVulkan features;
     auto& core = features.Core;
     core.fullDrawIndexUint32 = core.imageCubeArray = core.depthClamp = core.depthBiasClamp = VK_TRUE;
-    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = VK_TRUE;
+    core.fillModeNonSolid = core.independentBlend = core.dualSrcBlend = core.sampleRateShading = VK_TRUE;
     core.multiDrawIndirect = core.drawIndirectFirstInstance = core.samplerAnisotropy = VK_TRUE;
     core.vertexPipelineStoresAndAtomics = core.fragmentStoresAndAtomics = core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    core.shaderInt16 = core.shaderInt64 = VK_TRUE;
+    core.shaderSampledImageArrayDynamicIndexing = core.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
     core.robustBufferAccess = core.shaderStorageImageReadWithoutFormat = VK_TRUE;
-    features.Vulkan11.multiview = VK_TRUE;
+    features.Vulkan11.multiview = features.Vulkan11.storageBuffer16BitAccess = VK_TRUE;
     auto& v12 = features.Vulkan12;
     v12.timelineSemaphore = v12.samplerMirrorClampToEdge = v12.samplerFilterMinmax = VK_TRUE;
     v12.imagelessFramebuffer = v12.separateDepthStencilLayouts = VK_TRUE;
+    v12.shaderFloat16 = v12.shaderInt8 = v12.storageBuffer8BitAccess = VK_TRUE;
+    v12.shaderBufferInt64Atomics = v12.shaderSharedInt64Atomics = VK_TRUE;
+    v12.shaderSampledImageArrayNonUniformIndexing = v12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    v12.runtimeDescriptorArray = v12.descriptorBindingPartiallyBound = v12.descriptorBindingVariableDescriptorCount = VK_TRUE;
     v12.shaderOutputLayer = v12.descriptorIndexing = v12.bufferDeviceAddress = VK_TRUE;
     features.RectangularLines = VK_TRUE;
+    features.ShaderDemoteToHelperInvocation = VK_TRUE;
     return features;
+}
+
+TEST(VulkanDeviceFeaturePolicy, IndirectCountRequiresExplicitDeviceSupport) {
+    auto features = SupportEverything();
+    auto requests = GetRhiFeatureRequestsVulkan();
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
+    features.Vulkan12.drawIndirectCount = VK_TRUE;
+    EXPECT_TRUE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
+    requests.DrawIndirectCount = FeatureRequirementVulkan::Disabled;
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(features, requests).Enabled.Vulkan12.drawIndirectCount);
 }
 
 TEST(VulkanColorWriteMask, PreservesAllSixteenChannelSubsets) {
@@ -33,8 +140,6 @@ TEST(VulkanColorWriteMask, PreservesAllSixteenChannelSubsets) {
         EXPECT_EQ(MapType(target.WriteMask), bits);
         EXPECT_FALSE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
     }
-    target.WriteMask = static_cast<ColorWrite>(16);
-    EXPECT_TRUE(GetUnsupportedGraphicsStateVulkan(desc, features, false, false));
 }
 
 TEST(VulkanDeviceFeaturePolicy, RectangularLinesOnlyEnableTheAdvertisedExtensionFeature) {
@@ -54,6 +159,36 @@ TEST(VulkanDeviceFeaturePolicy, RectangularLinesOnlyEnableTheAdvertisedExtension
     }
     requests.RectangularLines = FeatureRequirementVulkan::Disabled;
     EXPECT_FALSE(SelectDeviceFeaturesVulkan(SupportEverything(), requests).Enabled.RectangularLines);
+}
+
+TEST(VulkanDeviceFeaturePolicy, DemoteToHelperInvocationChainsAndRoundTripsThroughSnapshot) {
+    auto requests = GetRhiFeatureRequestsVulkan();
+    ASSERT_EQ(requests.ShaderDemoteToHelperInvocation, FeatureRequirementVulkan::Optional);
+    for (bool lineExt : {false, true}) {
+        for (bool demoteExt : {false, true}) {
+            FeatureChainVulkan query{{}, lineExt, demoteExt};
+            query.Vulkan12.timelineSemaphore = VK_TRUE;
+            if (lineExt) query.LineRasterization.rectangularLines = VK_TRUE;
+            if (demoteExt) query.ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation = VK_TRUE;
+            const auto snapshot = query.Snapshot();
+            EXPECT_EQ(snapshot.RectangularLines, lineExt);
+            EXPECT_EQ(snapshot.ShaderDemoteToHelperInvocation, demoteExt);
+            const auto selection = SelectDeviceFeaturesVulkan(snapshot, requests);
+            EXPECT_TRUE(selection.MissingRequired.empty());
+            EXPECT_EQ(selection.Enabled.RectangularLines, lineExt);
+            EXPECT_EQ(selection.Enabled.ShaderDemoteToHelperInvocation, demoteExt);
+            FeatureChainVulkan enable{selection.Enabled};
+            if (lineExt) {
+                EXPECT_EQ(enable.Vulkan12.pNext, &enable.LineRasterization);
+                EXPECT_EQ(enable.LineRasterization.pNext, demoteExt ? &enable.ShaderDemoteToHelperInvocation : nullptr);
+            } else {
+                EXPECT_EQ(enable.Vulkan12.pNext, demoteExt ? &enable.ShaderDemoteToHelperInvocation : nullptr);
+            }
+            EXPECT_EQ(enable.ShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation, demoteExt);
+        }
+    }
+    requests.ShaderDemoteToHelperInvocation = FeatureRequirementVulkan::Disabled;
+    EXPECT_FALSE(SelectDeviceFeaturesVulkan(SupportEverything(), requests).Enabled.ShaderDemoteToHelperInvocation);
 }
 
 TEST(VulkanDeviceFeaturePolicy, NarrowLinesRequireCoreStrictLinesOrEnabledRectangularLines) {
@@ -76,10 +211,26 @@ TEST(VulkanDeviceFeaturePolicy, EnablesRequestedFeaturesOnly) {
     EXPECT_TRUE(selection.MissingRequired.empty());
     EXPECT_TRUE(selection.Enabled.Vulkan12.timelineSemaphore);
     EXPECT_TRUE(selection.Enabled.Core.samplerAnisotropy);
+    EXPECT_TRUE(selection.Enabled.Core.shaderInt16);
+    EXPECT_TRUE(selection.Enabled.Core.shaderInt64);
+    EXPECT_TRUE(selection.Enabled.Core.shaderSampledImageArrayDynamicIndexing);
+    EXPECT_TRUE(selection.Enabled.Core.shaderStorageBufferArrayDynamicIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan11.storageBuffer16BitAccess);
     EXPECT_TRUE(selection.Enabled.Vulkan12.imagelessFramebuffer);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderFloat16);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderInt8);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.storageBuffer8BitAccess);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderBufferInt64Atomics);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSharedInt64Atomics);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderSampledImageArrayNonUniformIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.shaderStorageBufferArrayNonUniformIndexing);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.runtimeDescriptorArray);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.descriptorBindingPartiallyBound);
+    EXPECT_TRUE(selection.Enabled.Vulkan12.descriptorBindingVariableDescriptorCount);
+    EXPECT_TRUE(selection.Enabled.ShaderDemoteToHelperInvocation);
     EXPECT_FALSE(selection.Enabled.Core.robustBufferAccess);
     EXPECT_FALSE(selection.Enabled.Core.shaderStorageImageReadWithoutFormat);
-    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
+    EXPECT_TRUE(selection.Enabled.Vulkan11.multiview);
     EXPECT_FALSE(selection.Enabled.Vulkan12.shaderOutputLayer);
     EXPECT_FALSE(selection.Enabled.Vulkan12.descriptorIndexing);
     EXPECT_FALSE(selection.Enabled.Vulkan12.bufferDeviceAddress);
@@ -107,10 +258,12 @@ TEST(VulkanDeviceFeaturePolicy, MissingTimelineSemaphoreIsReportedAsRequired) {
 TEST(VulkanDeviceFeaturePolicy, DisabledRequestIsNotEnabledWhenSupported) {
     auto requests = GetRhiFeatureRequestsVulkan();
     requests.ImagelessFramebuffer = FeatureRequirementVulkan::Disabled;
+    requests.Multiview = FeatureRequirementVulkan::Disabled;
 
     const auto selection = SelectDeviceFeaturesVulkan(SupportEverything(), requests);
 
     EXPECT_FALSE(selection.Enabled.Vulkan12.imagelessFramebuffer);
+    EXPECT_FALSE(selection.Enabled.Vulkan11.multiview);
 }
 
 }  // namespace

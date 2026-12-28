@@ -1,6 +1,7 @@
 #include <radray/runtime/readback_queue.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -9,7 +10,8 @@
 
 #include <radray/enum_flags.h>
 #include <radray/logger.h>
-#include <radray/gpu_impl/validation.h>
+#include <radray/gpu/capabilities.h>
+#include <radray/gpu/validation.h>
 
 namespace radray {
 namespace {
@@ -25,9 +27,20 @@ std::optional<ReadbackTexturePlan> SourcePlan(const RDGBuilder& graph, RDGTextur
 
 std::string_view format_as(ReadbackStatus status) noexcept { return EnumNameOr(status); }
 
-AsyncReadbackQueue::AsyncReadbackQueue(gpu::Device& device, size_t maxActiveRequests) noexcept : _device(device), _maximum(maxActiveRequests) {}
+AsyncReadbackQueue::AsyncReadbackQueue(gpu::Device& device, size_t maxActiveRequests) noexcept
+    : _device(device),
+      _maxBufferSize(device.GetCapability(gpu::capabilities::MaxBufferSize)),
+      _bufferCopyOffsetAlignment(device.GetCapability(gpu::capabilities::BufferCopyOffsetAlignment)),
+      _textureDataPlacementAlignment(device.GetCapability(gpu::capabilities::TextureDataPlacementAlignment)),
+      _textureDataPitchAlignment(device.GetCapability(gpu::capabilities::TextureDataPitchAlignment)),
+      _maximum(maxActiveRequests) {}
 bool AsyncReadbackQueue::HasRequest(uint64_t id) const noexcept { return _requests.contains(id); }
 size_t AsyncReadbackQueue::GetActiveRequestCount() const noexcept { return _requests.size(); }
+
+void AsyncReadbackQueue::BeginFrame() noexcept {
+    for (auto& storage : _free) ++storage.IdleFrames;
+    std::erase_if(_free, [](const Storage& storage) { return storage.IdleFrames >= 8; });
+}
 
 bool AsyncReadbackQueue::ReserveTexture(uint64_t id, const ReadbackTexturePlan& plan) {
     if (!plan.Width || !plan.Height || !plan.Depth || gpu::IsDepthStencilFormat(plan.Format)) return false;
@@ -35,7 +48,7 @@ bool AsyncReadbackQueue::ReserveTexture(uint64_t id, const ReadbackTexturePlan& 
     if (!block.BytesPerBlock) return false;
     const uint64_t rowBytes = uint64_t{block.Columns(plan.Width)} * block.BytesPerBlock;
     const uint64_t rows = uint64_t{block.Rows(plan.Height)} * plan.Depth;
-    const auto alignment = std::lcm<uint64_t>(block.BytesPerBlock, std::max(1u, _device.GetCapabilities().Limits.TextureDataPitchAlignment));
+    const auto alignment = std::lcm<uint64_t>(block.BytesPerBlock, std::max(1u, _textureDataPitchAlignment));
     const auto pitch = ((rowBytes + alignment - 1) / alignment) * alignment;
     if (pitch > std::numeric_limits<uint32_t>::max() || rows > std::numeric_limits<size_t>::max() / pitch) return false;
     return Reserve(id, {false, plan, rowBytes * rows, rowBytes}, pitch, rows);
@@ -49,16 +62,22 @@ bool AsyncReadbackQueue::ReserveBuffer(uint64_t id, uint64_t size) {
 bool AsyncReadbackQueue::Reserve(uint64_t id, const ReadbackResultInfo& info, uint64_t pitch, uint64_t rows) {
     if (HasRequest(id) || _requests.size() >= _maximum || _device.IsDeviceLost()) return false;
     const uint64_t size = pitch * rows;
-    const auto limit = _device.GetCapabilities().Limits.MaxBufferSize;
+    const auto limit = _maxBufferSize;
     if (limit && size > limit) return false;
+    uint64_t maxReusable = limit ? limit : std::numeric_limits<uint64_t>::max();
+    if (size <= 4096)
+        maxReusable = std::min(maxReusable, ((size + 255) / 256) * 256);
+    else if (size <= (uint64_t{1} << 63))
+        maxReusable = std::min(maxReusable, std::bit_ceil(size));
     Storage staging;
     auto best = _free.end();
     for (auto it = _free.begin(); it != _free.end(); ++it) {
         const auto available = it->Buffer->GetDesc().Size;
-        if (available >= size && (best == _free.end() || available < best->Buffer->GetDesc().Size)) best = it;
+        if (available >= size && available <= maxReusable && (best == _free.end() || available < best->Buffer->GetDesc().Size)) best = it;
     }
     if (best != _free.end()) {
         staging = std::move(*best);
+        staging.IdleFrames = 0;
         _free.erase(best);
     } else {
         auto buffer = _device.CreateBuffer({.Size = size, .Memory = gpu::MemoryType::HostReadBack, .Usage = gpu::BufferUse::CopyDestination | gpu::BufferUse::MapRead});
@@ -66,7 +85,6 @@ bool AsyncReadbackQueue::Reserve(uint64_t id, const ReadbackResultInfo& info, ui
         staging.Mapped = static_cast<const byte*>(buffer->GetMappedData().Get());
         if (!staging.Mapped) return false;
         staging.Buffer = buffer.Release();
-        if (!_free.empty()) _free.pop_back();
     }
     _requests.emplace(id, Request{info, std::move(staging), pitch, rows});
     return true;
@@ -78,10 +96,10 @@ bool AsyncReadbackQueue::EnqueueReservedBuffer(RDGBuilder& graph, uint64_t id, R
     auto& request = found->second;
     const auto size = request.Info.PackedByteSize;
     const auto desc = graph.GetBufferDescriptor(source);
-    const auto alignment = std::max<uint64_t>(1, _device.GetCapabilities().Limits.BufferCopyOffsetAlignment);
+    const auto alignment = std::max<uint64_t>(1, _bufferCopyOffsetAlignment);
     if (request.Progress != State::Reserved || request.Info.Texture.Width || !desc || !desc->Usage.HasFlag(gpu::BufferUse::CopySource) ||
         offset % alignment || offset > desc->Size || size > desc->Size - offset) return false;
-    auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferStates{gpu::BufferState::HostRead});
+    auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferSyncState::HostRead());
     struct Copy {
         AsyncReadbackQueue* Queue;
         uint64_t Id, Epoch;
@@ -137,8 +155,8 @@ bool AsyncReadbackQueue::EnqueueReserved(RDGBuilder& graph, uint64_t id, RDGText
     const auto desc = graph.GetTextureDescriptor(source);
     if (!desc || request.Info.Texture != ReadbackTexturePlan{region.Width, region.Height, desc->Format, region.Depth}) return false;
     const gpu::TextureBufferCopyRegion transfer{region, 0, static_cast<uint32_t>(request.RowPitch)};
-    if (!gpu::ValidateTextureReadbackRegion(*desc, request.Staging.Buffer->GetDesc(), transfer, _device.GetCapabilities().Limits).first) return false;
-    const auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferStates{gpu::BufferState::HostRead});
+    if (!gpu::ValidateTextureReadbackRegion(*desc, request.Staging.Buffer->GetDesc(), transfer, _textureDataPlacementAlignment, _textureDataPitchAlignment).first) return false;
+    const auto dst = graph.ImportBuffer(request.Staging.Buffer.get(), request.Staging.LastState, gpu::BufferSyncState::HostRead());
     struct Copy {
         RDGBufferHandle Destination;
         AsyncReadbackQueue* Queue;
@@ -146,11 +164,7 @@ bool AsyncReadbackQueue::EnqueueReserved(RDGBuilder& graph, uint64_t id, RDGText
         RDGTextureHandle Source;
         gpu::TextureBufferCopyRegion Region;
     };
-    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer},
-        +[](const Copy& data, RDGCopyPassContext& context) noexcept {
-            return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region});
-        },
-        +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source).WriteBuffer(dst);
+    graph.AddCopyPass("TextureReadback", Copy{dst, this, _batchEpoch, id, source, transfer}, +[](const Copy& data, RDGCopyPassContext& context) noexcept { return context.GetCommandBuffer().CopyTextureToBufferRegion({&context.Resolve(data.Source), context.ResolveBuffer(data.Destination).Buffer.Get(), data.Region}); }, +[](Copy& data, RDGPrepareContext&) noexcept { return data.Queue->SetSourceInBounds(data.Epoch, data.Id, true); }).ReadTexture(source, {transfer.Source.ArrayLayer, 1, transfer.Source.MipLevel, 1}).WriteBuffer(dst);
     graph.MarkOutput(dst);
     request.Progress = State::Enqueued;
     _pendingGraph = &graph;
@@ -171,9 +185,14 @@ bool AsyncReadbackQueue::EnqueueTexture(RDGBuilder& graph, uint64_t id, RDGTextu
     return false;
 }
 
+void AsyncReadbackQueue::Recycle(Storage&& storage) noexcept {
+    storage.IdleFrames = 0;
+    _free.push_back(std::move(storage));
+}
+
 void AsyncReadbackQueue::ReleaseReservation(uint64_t id) noexcept {
     auto found = _requests.find(id);
-    _free.push_back(std::move(found->second.Staging));
+    Recycle(std::move(found->second.Staging));
     _requests.erase(found);
 }
 
@@ -182,7 +201,7 @@ void AsyncReadbackQueue::CancelUnsubmitted() noexcept {
         if (it->second.Progress == State::Submitted) {
             ++it;
         } else {
-            _free.push_back(std::move(it->second.Staging));
+            Recycle(std::move(it->second.Staging));
             it = _requests.erase(it);
         }
     }
@@ -195,7 +214,7 @@ void AsyncReadbackQueue::MarkSubmitted(uint64_t value) noexcept {
         if (request.Progress != State::Enqueued) continue;
         request.Progress = State::Submitted;
         request.Fence = value;
-        request.Staging.LastState = gpu::BufferState::HostRead;
+        request.Staging.LastState = gpu::BufferSyncState::HostRead();
     }
     _pendingGraph = nullptr;
     if (++_batchEpoch == 0) RADRAY_ABORT("AsyncReadbackQueue: batch epochs exhausted");
@@ -222,7 +241,7 @@ ReadbackStatus AsyncReadbackQueue::Poll(uint64_t id, uint64_t completed, Readbac
         for (uint64_t row = 0; row < request.Rows; ++row) {
             std::memcpy(destination.Get() + row * result.PackedRowPitch, data + row * request.RowPitch, result.PackedRowPitch);
         }
-        _free.push_back(std::move(request.Staging));
+        Recycle(std::move(request.Staging));
         _requests.erase(found);
     }
     info = result;

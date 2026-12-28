@@ -112,7 +112,7 @@ private:
 class MeshDrawingFramePipeline final : public RenderGraphFramePipeline {
 public:
     // GPU resources outlive the scheduler; Scene/candidates/policies stay valid through each explicit sync and RunFrame.
-    MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, const PassContext& view,
+    MeshDrawingFramePipeline(GpuResources& gpu, const Scene& scene, PassContext view,
                              std::span<const PrimitiveHandle> candidates, std::span<const BatchPassPolicy> policies,
                              MaterialParameterIndices parameters, uint32_t slotCount) noexcept;
     // Call once before transferring ownership to FrameScheduler.

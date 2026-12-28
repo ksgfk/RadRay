@@ -1,4 +1,3 @@
-# Dependency contract: docs/guide/build-test.md.
 include("${CMAKE_CURRENT_LIST_DIR}/RuntimeLibrary.cmake")
 file(READ "${CMAKE_CURRENT_LIST_DIR}/DependencyCatalog.json" RADRAY_DEPENDENCY_CATALOG)
 string(JSON _radray_count LENGTH "${RADRAY_DEPENDENCY_CATALOG}")
@@ -22,7 +21,7 @@ foreach(index RANGE ${_radray_last})
     separate_arguments(condition UNIX_COMMAND "${condition}")
     if (${condition})
         if (name STREQUAL "mimalloc")
-            radray_get_mimalloc_linkage(RADRAY_DEP_mimalloc_targets RADRAY_MIMALLOC_LIBRARIES)
+            set(RADRAY_MIMALLOC_LIBRARIES mimalloc-static)
         endif()
         list(APPEND RADRAY_DEPENDENCIES "${name}")
     endif()
