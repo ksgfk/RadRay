@@ -557,6 +557,14 @@ enum class GpuObjectTag : uint32_t {
     PipelineCache = QueryPool << 1
 };
 
+enum class CapabilityValueKind : uint32_t {
+    None = 0,
+    Bool = 1,
+    Uint64 = 2,
+    Int64 = 3,
+    Float64 = 4
+};
+
 }  // namespace radray::gpu
 
 namespace radray {
@@ -1301,67 +1309,120 @@ struct QueueCapabilities {
     PipelineStages SupportedQueueStages{};
 };
 
-struct DeviceLimits {
-    // Maximum record count per native indirect draw call: 0 unsupported, 1 single-record only.
-    uint32_t MaxDrawIndirectCount{0};
-    uint32_t MaxColorAttachments{0};
-    uint32_t MaxVertexInputBindings{0};
-    uint32_t MaxTexture1DDimension{0};
-    uint32_t MaxTexture2DDimension{0};
-    uint32_t MaxTexture3DDimension{0};
-    uint32_t MaxTextureArrayLayers{0};
-    uint64_t MaxBufferSize{0};
-    uint64_t MaxUniformBufferRange{0};
-    uint64_t MaxStorageBufferRange{0};
-    uint32_t MaxPushConstantBytes{0};
-    uint64_t BufferCopyOffsetAlignment{1};
-    uint64_t TextureDataPlacementAlignment{1};
-    uint32_t TextureDataPitchAlignment{1};
-    uint64_t CBufferOffsetAlignment{1};
-    uint64_t StorageBufferOffsetAlignment{1};
-    uint64_t TexelBufferOffsetAlignment{1};
-    float MaxSamplerAnisotropy{1};
-    float MinSamplerLodBias{0}, MaxSamplerLodBias{0};
-    uint64_t HostCoherentAtomSize{1};
-    uint32_t MaxShaderModel{0};
-    uint32_t MinWaveLaneCount{0};
-    uint32_t MaxWaveLaneCount{0};
+struct CapabilityValue {
+    CapabilityValueKind Kind{CapabilityValueKind::None};
+    uint32_t Reserved{0};
+    union Payload {
+        bool Bool;
+        uint64_t Uint64;
+        int64_t Int64;
+        double Float64;
+    } Data{.Uint64 = 0};
+
+    constexpr CapabilityValue() noexcept = default;
+
+    static constexpr CapabilityValue FromBool(bool v) noexcept {
+        CapabilityValue out{};
+        out.Kind = CapabilityValueKind::Bool;
+        out.Data.Bool = v;
+        return out;
+    }
+    static constexpr CapabilityValue FromUint64(uint64_t v) noexcept {
+        CapabilityValue out{};
+        out.Kind = CapabilityValueKind::Uint64;
+        out.Data.Uint64 = v;
+        return out;
+    }
+    static constexpr CapabilityValue FromInt64(int64_t v) noexcept {
+        CapabilityValue out{};
+        out.Kind = CapabilityValueKind::Int64;
+        out.Data.Int64 = v;
+        return out;
+    }
+    static constexpr CapabilityValue FromFloat64(double v) noexcept {
+        CapabilityValue out{};
+        out.Kind = CapabilityValueKind::Float64;
+        out.Data.Float64 = v;
+        return out;
+    }
+
+    template <typename T>
+    static constexpr CapabilityValue From(T value) noexcept {
+        using Base = std::remove_cv_t<T>;
+        if constexpr (std::same_as<Base, bool>) {
+            return FromBool(value);
+        } else if constexpr (is_enum_flags_specialization<Base>::value) {
+            using Raw = decltype(std::declval<Base>().value());
+            if constexpr (std::unsigned_integral<Raw>) {
+                return FromUint64(static_cast<uint64_t>(value.value()));
+            } else {
+                return FromInt64(static_cast<int64_t>(value.value()));
+            }
+        } else if constexpr (std::unsigned_integral<Base>) {
+            return FromUint64(static_cast<uint64_t>(value));
+        } else if constexpr (std::signed_integral<Base>) {
+            return FromInt64(static_cast<int64_t>(value));
+        } else if constexpr (std::floating_point<Base>) {
+            return FromFloat64(static_cast<double>(value));
+        } else {
+            static_assert(sizeof(T) == 0, "Unsupported capability value type");
+        }
+    }
+
+    constexpr explicit operator bool() const noexcept { return Kind != CapabilityValueKind::None; }
+
+    template <typename T>
+    [[nodiscard]] constexpr std::optional<std::remove_cv_t<T>> TryAs() const noexcept {
+        using Base = std::remove_cv_t<T>;
+        if constexpr (std::same_as<Base, bool>) {
+            if (Kind == CapabilityValueKind::Bool) return Data.Bool;
+        } else if constexpr (is_enum_flags_specialization<Base>::value) {
+            using Raw = decltype(std::declval<Base>().value());
+            if constexpr (std::unsigned_integral<Raw>) {
+                if (Kind == CapabilityValueKind::Uint64 && Data.Uint64 <= static_cast<uint64_t>(std::numeric_limits<Raw>::max())) {
+                    return Base{static_cast<Raw>(Data.Uint64)};
+                }
+            } else {
+                if (Kind == CapabilityValueKind::Int64 &&
+                    Data.Int64 >= static_cast<int64_t>(std::numeric_limits<Raw>::min()) &&
+                    Data.Int64 <= static_cast<int64_t>(std::numeric_limits<Raw>::max())) {
+                    return Base{static_cast<Raw>(Data.Int64)};
+                }
+            }
+        } else if constexpr (std::unsigned_integral<Base>) {
+            if (Kind == CapabilityValueKind::Uint64 && Data.Uint64 <= static_cast<uint64_t>(std::numeric_limits<Base>::max())) {
+                return static_cast<Base>(Data.Uint64);
+            }
+        } else if constexpr (std::signed_integral<Base>) {
+            if (Kind == CapabilityValueKind::Int64 &&
+                Data.Int64 >= static_cast<int64_t>(std::numeric_limits<Base>::min()) &&
+                Data.Int64 <= static_cast<int64_t>(std::numeric_limits<Base>::max())) {
+                return static_cast<Base>(Data.Int64);
+            }
+        } else if constexpr (std::floating_point<Base>) {
+            if (Kind == CapabilityValueKind::Float64) return static_cast<Base>(Data.Float64);
+        } else {
+            static_assert(sizeof(T) == 0, "Unsupported capability value type");
+        }
+        return std::nullopt;
+    }
+
+    template <typename T>
+    [[nodiscard]] constexpr std::remove_cv_t<T> ValueOr(std::type_identity_t<std::remove_cv_t<T>> fallback = {}) const noexcept {
+        if (const auto v = TryAs<T>()) return *v;
+        return fallback;
+    }
 };
 
-struct DeviceFeatures {
-    bool TimestampQueries{false};
-    bool IndirectDraw{false};
-    bool IndirectDrawCount{false};
-    bool IndirectFirstInstance{false};  // Nonzero firstInstance is enabled for indirect draws.
-    bool IndirectDispatch{false};
-    bool SubresourceBarriers{false};
-    bool IndependentDepthStencilTransitions{false};
-    bool SampleRateShading{false};
-    ShaderStages UavWriteStages{ShaderStage::UNKNOWN};
-    bool SamplerAnisotropy{false}, SamplerMirrorClampToEdge{false}, SamplerFilterMinmax{false};
-    bool SamplerAnisotropyPointMip{false};
-    bool SamplerUnnormalizedCoordinates{false}, SamplerIntegerBorderColor{false};
-    bool IsLayeredRenderingFromVertexShaderSupported{false};
-    bool NarrowQuadrilateralLines{false};
-    bool SupportsNativeTiledPass{false};
-    bool SupportsMemorylessAttachments{false};
-    ResolveModes DepthResolveModes{}, StencilResolveModes{};
-    uint32_t MaxMultiviewViewCount{};
-    bool ShaderDemoteToHelperInvocation{false};
-    bool ShaderFloat16{false};
-    bool ShaderInt16{false};
-    bool ShaderInt8{false};
-    bool ShaderInt64{false};
-    bool StorageBuffer16BitAccess{false};
-    bool StorageBuffer8BitAccess{false};
-    bool ShaderBufferInt64Atomics{false};
-    bool ShaderSharedInt64Atomics{false};
-    bool SubgroupBasic{false};
-    bool SubgroupVote{false};
-    bool SubgroupArithmetic{false};
-    bool SubgroupBallot{false};
-    bool SubgroupShuffle{false};
-    bool DescriptorIndexing{false};
+static_assert(sizeof(CapabilityValue) == 16);
+static_assert(std::is_standard_layout_v<CapabilityValue>);
+static_assert(std::is_trivially_copyable_v<CapabilityValue>);
+
+/// 编译期单字段描述符（仅携带字段字符串名与未支持时的安全回退值，不构成任何运行期聚合结构体）
+template <typename T>
+struct CapabilityKey {
+    std::string_view Name{};
+    T DefaultValue{};
 };
 
 struct DeviceMemoryInfo {
@@ -1392,8 +1453,6 @@ struct BufferMemoryProperties {
 struct GpuDeviceCapabilities {
     DeviceDetail Detail;
     DeviceMemoryInfo Memory{};
-    DeviceLimits Limits;
-    DeviceFeatures Features;
     array<QueueCapabilities, static_cast<size_t>(QueueType::MAX_COUNT)> Queues{};
     // Allows a completed frame slot to reuse descriptor contents for identical bindings.
     // Validation devices always require fresh writes for resource tracking.
@@ -1492,6 +1551,31 @@ public:
     template <std::derived_from<DeviceExtension> T>
     [[nodiscard]] Nullable<T*> GetExtension() noexcept {
         return dynamic_cast<T*>(QueryExtension(T::ExtensionName()).Get());
+    }
+
+    /// 唯一虚查询入口：未识别或不支持的字段返回 CapabilityValue{} (Kind == None)
+    virtual CapabilityValue QueryCapability(std::string_view name) const noexcept = 0;
+
+    /// 通过强类型字段 Key 获取（自动推导返回类型 T 并使用该字段专属安全默认值）
+    template <typename T>
+    [[nodiscard]] T GetCapability(CapabilityKey<T> key) const noexcept {
+        return QueryCapability(key.Name).template ValueOr<T>(key.DefaultValue);
+    }
+
+    template <typename T>
+    [[nodiscard]] std::optional<std::remove_cv_t<T>> TryGetCapability(CapabilityKey<T> key) const noexcept {
+        return QueryCapability(key.Name).template TryAs<T>();
+    }
+
+    /// 纯裸字符串直接获取（无需包含 capabilities.h，适合动态查询或跨模块解耦调用）
+    template <typename T>
+    [[nodiscard]] std::optional<std::remove_cv_t<T>> TryGetCapability(std::string_view name) const noexcept {
+        return QueryCapability(name).template TryAs<T>();
+    }
+
+    template <typename T>
+    [[nodiscard]] std::remove_cv_t<T> GetCapabilityOr(std::string_view name, std::type_identity_t<std::remove_cv_t<T>> fallback = {}) const noexcept {
+        return QueryCapability(name).template ValueOr<T>(fallback);
     }
 
     virtual const GpuDeviceCapabilities& GetCapabilities() const noexcept = 0;

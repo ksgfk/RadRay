@@ -1,5 +1,7 @@
 #include "gpu_test_fixture.h"
 
+#include <radray/gpu/tiled_pass.h>
+
 namespace radray::gpu {
 namespace {
 
@@ -38,7 +40,7 @@ TEST_P(TextureViewTest, PixelLocalRequiresNativeSupportAndAnExplicitInputLayout)
     constexpr auto format = TextureFormat::RGBA8_UNORM;
     auto image = CreateTexture(format, TextureUse::PixelLocal | TextureUse::Resource);
     TextureViewDescriptor desc{image.get(), TextureDimension::Dim2D, format, {0, 1, 0, 1}, TextureViewUsage::PixelLocal, TextureLayout::PixelLocalRead};
-    if (GetDevice().GetCapabilities().Features.SupportsNativeTiledPass) {
+    if (GetDevice().GetCapability(capabilities::SupportsNativeTiledPass)) {
         auto view = GetDevice().CreateTextureView(desc);
         ASSERT_TRUE(view);
         EXPECT_EQ(view->GetDesc().PixelLocalLayout, desc.PixelLocalLayout);

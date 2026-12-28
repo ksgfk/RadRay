@@ -8,6 +8,7 @@
 #include <utility>
 #include <gtest/gtest.h>
 #include <gtest/gtest-param-test.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/types.h>
 
@@ -390,7 +391,7 @@ TEST_P(ComputeBindingTest, DynamicOffsetSelectsConstantBufferSlice) {
     const PipelineLayoutGroupDescriptor groups[]{{0, group.get()}};
     auto kernel = CreateKernel("ReadConstants", groups);
     auto output = CreateOutput();
-    const auto stride = static_cast<uint32_t>(std::max<uint64_t>(256, device.GetCapabilities().Limits.CBufferOffsetAlignment));
+    const auto stride = static_cast<uint32_t>(std::max<uint64_t>(256, device.GetCapability(capabilities::CBufferOffsetAlignment)));
     vector<uint32_t> slices(2 * stride / sizeof(uint32_t), 0);
     const Constants first{10, 0}, second{20, 1};
     std::memcpy(slices.data(), &first, sizeof(first));
@@ -612,7 +613,7 @@ TEST_P(ConcurrentQueueTest, InvalidatingFirstReadbackPreservesAGatedOverwrite) {
 
 TEST_P(ComputeBindingTest, BindlessVariableCountAndPartiallyBoundValidation) {
     auto& device = GetDevice();
-    if (!device.GetCapabilities().Features.DescriptorIndexing) {
+    if (!device.GetCapability(capabilities::DescriptorIndexing)) {
         GTEST_SKIP() << "device does not support DescriptorIndexing";
     }
     const BindingFlags bindlessFlags = BindingFlags{BindingFlag::PartiallyBound} | BindingFlag::VariableCount;

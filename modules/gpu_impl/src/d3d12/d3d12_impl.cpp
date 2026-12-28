@@ -4,6 +4,7 @@
 #include <radray/platform.h>
 #include <radray/utility.h>
 #include <radray/gpu_impl/factory.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/validation.h>
@@ -953,105 +954,14 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
                 hr);
         }
     }
-    const auto mapShaderModel = [](D3D_SHADER_MODEL sm) noexcept -> uint32_t {
-        switch (sm) {
-            case D3D_SHADER_MODEL_5_1: return 0x51u;
-            case D3D_SHADER_MODEL_6_0: return 0x60u;
-            case D3D_SHADER_MODEL_6_1: return 0x61u;
-            case D3D_SHADER_MODEL_6_2: return 0x62u;
-            case D3D_SHADER_MODEL_6_3: return 0x63u;
-            case D3D_SHADER_MODEL_6_4: return 0x64u;
-            case D3D_SHADER_MODEL_6_5: return 0x65u;
-            case D3D_SHADER_MODEL_6_6: return 0x66u;
-            case D3D_SHADER_MODEL_6_7: return 0x67u;
-#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 606)
-            case D3D_SHADER_MODEL_6_8: return 0x68u;
-#endif
-#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 612)
-            case D3D_SHADER_MODEL_6_9: return 0x69u;
-#endif
-            default: return 0u;
-        }
-    };
-    const bool hasFeatureSupport = SUCCEEDED(fs.GetStatus());
-    const uint32_t maxShaderModel = hasFeatureSupport ? mapShaderModel(fs.HighestShaderModel()) : 0u;
-    const bool waveOps = hasFeatureSupport && fs.WaveOps() != FALSE;
-    const bool native16 = hasFeatureSupport && fs.Native16BitShaderOpsSupported() != FALSE;
-    const bool int64Ops = hasFeatureSupport && fs.Int64ShaderOps() != FALSE;
-    const bool bufferInt64Atomics = maxShaderModel >= 0x66u && int64Ops;
-    const bool sharedInt64Atomics = bufferInt64Atomics && fs.AtomicInt64OnGroupSharedSupported() != FALSE;
-
     auto& caps = result->Capabilities;
     caps.CanRetainParameterBindings = true;
-    caps.Limits = {
-        .MaxDrawIndirectCount = std::numeric_limits<uint32_t>::max(),
-        .MaxColorAttachments = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
-        .MaxVertexInputBindings = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
-        .MaxTexture1DDimension = D3D12_REQ_TEXTURE1D_U_DIMENSION,
-        .MaxTexture2DDimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
-        .MaxTexture3DDimension = D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
-        .MaxTextureArrayLayers = D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION,
-        .MaxBufferSize = D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_A_TERM * uint64_t{1024 * 1024},
-        .MaxUniformBufferRange = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * uint64_t{16},
-        .MaxPushConstantBytes = D3D12_MAX_ROOT_COST * 4,
-        .BufferCopyOffsetAlignment = 1,
-        .TextureDataPlacementAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-        .TextureDataPitchAlignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
-        .CBufferOffsetAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-        .StorageBufferOffsetAlignment = 4,
-        .MaxShaderModel = maxShaderModel,
-        .MinWaveLaneCount = waveOps ? fs.WaveLaneCountMin() : 0u,
-        .MaxWaveLaneCount = waveOps ? fs.WaveLaneCountMax() : 0u};
-    caps.Features = {
-        .TimestampQueries = true,
-        .IndirectDraw = true,
-        .IndirectDrawCount = true,
-        .IndirectFirstInstance = true,
-        .IndirectDispatch = true,
-        .SubresourceBarriers = true,
-        .IndependentDepthStencilTransitions = true,
-        .SampleRateShading = true,
-        .UavWriteStages = gpu::ShaderStage::Pixel | gpu::ShaderStage::Compute,
-        .IsLayeredRenderingFromVertexShaderSupported = layeredRenderingFromVS,
-        .ShaderDemoteToHelperInvocation = maxShaderModel >= 0x60u,
-        .ShaderFloat16 = native16,
-        .ShaderInt16 = native16,
-        .ShaderInt8 = maxShaderModel >= 0x69u,
-        .ShaderInt64 = int64Ops,
-        .StorageBuffer16BitAccess = native16,
-        .StorageBuffer8BitAccess = maxShaderModel >= 0x69u,
-        .ShaderBufferInt64Atomics = bufferInt64Atomics,
-        .ShaderSharedInt64Atomics = sharedInt64Atomics,
-        .SubgroupBasic = waveOps,
-        .SubgroupVote = waveOps,
-        .SubgroupArithmetic = waveOps,
-        .SubgroupBallot = waveOps,
-        .SubgroupShuffle = waveOps,
-        .DescriptorIndexing = maxShaderModel >= 0x60u};
-    if (hasFeatureSupport &&
-        fs.MaxSupportedFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) {
-        caps.Features.UavWriteStages |= gpu::ShaderStage::Vertex;
-    }
-    caps.Features.SamplerAnisotropy = caps.Features.SamplerMirrorClampToEdge = true;
-    caps.Features.SamplerAnisotropyPointMip = fs.AnisoFilterWithPointMipSupported();
-    caps.Features.SamplerFilterMinmax = fs.TiledResourcesTier() >= D3D12_TILED_RESOURCES_TIER_2;
-    {
-        ComPtr<ID3D12Device2> device2;
-        caps.Features.DepthResolveModes = ResolveMode::Average | ResolveMode::Min | ResolveMode::Max;
-        caps.Features.StencilResolveModes = ResolveMode::Min | ResolveMode::Max;
-        caps.Features.NarrowQuadrilateralLines = fs.RasterizerDesc2Supported() && fs.NarrowQuadrilateralLinesSupported() &&
-                                                 SUCCEEDED(device.As(&device2));
-    }
-    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", caps.Features.NarrowQuadrilateralLines);
-    caps.Limits.MaxSamplerAnisotropy = D3D12_REQ_MAXANISOTROPY;
-    caps.Limits.MinSamplerLodBias = D3D12_MIP_LOD_BIAS_MIN;
-    caps.Limits.MaxSamplerLodBias = D3D12_MIP_LOD_BIAS_MAX;
-    DXGI_ADAPTER_DESC1 memoryDesc{};
-    if (SUCCEEDED(adapter->GetDesc1(&memoryDesc))) {
-        const uint64_t memory = memoryDesc.DedicatedVideoMemory != 0 ? memoryDesc.DedicatedVideoMemory : memoryDesc.SharedSystemMemory;
-        caps.Limits.MaxBufferSize = std::max(caps.Limits.MaxBufferSize,
-                                             std::min(uint64_t{D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_C_TERM} * 1024 * 1024, memory / 4));
-    }
+    const bool narrowQuadLines = fs.RasterizerDesc2Supported() && fs.NarrowQuadrilateralLinesSupported() &&
+                                 [&]() noexcept {
+                                     ComPtr<ID3D12Device2> device2;
+                                     return SUCCEEDED(device.As(&device2));
+                                 }();
+    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", narrowQuadLines);
     if (!result->CreateQueues(desc.QueueCounts)) return nullptr;
     if (result->Diagnostics && (!detail::FlushDiagnostics(result->Diagnostics) || !detail::IsDiagnosticHealthy(result->Diagnostics) ||
                                 !detail::IsDiagnosticHealthy(result->DiagnosticChannel))) return nullptr;
@@ -1111,6 +1021,59 @@ TextureSupport DeviceD3D12::QueryTextureSupport(const TextureSupportQuery& query
     return QueryTextureSupportWithNativeStatus(query, status);
 }
 
+namespace {
+
+uint32_t MapShaderModelD3D12(D3D_SHADER_MODEL sm) noexcept {
+    switch (sm) {
+        case D3D_SHADER_MODEL_5_1: return 0x51u;
+        case D3D_SHADER_MODEL_6_0: return 0x60u;
+        case D3D_SHADER_MODEL_6_1: return 0x61u;
+        case D3D_SHADER_MODEL_6_2: return 0x62u;
+        case D3D_SHADER_MODEL_6_3: return 0x63u;
+        case D3D_SHADER_MODEL_6_4: return 0x64u;
+        case D3D_SHADER_MODEL_6_5: return 0x65u;
+        case D3D_SHADER_MODEL_6_6: return 0x66u;
+        case D3D_SHADER_MODEL_6_7: return 0x67u;
+#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 606)
+        case D3D_SHADER_MODEL_6_8: return 0x68u;
+#endif
+#if defined(D3D12_SDK_VERSION) && (D3D12_SDK_VERSION >= 612)
+        case D3D_SHADER_MODEL_6_9: return 0x69u;
+#endif
+        default: return 0u;
+    }
+}
+
+uint64_t GetMaxBufferSizeD3D12(IDXGIAdapter1* adapter) noexcept {
+    uint64_t maxBufferSize = D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_A_TERM * uint64_t{1024 * 1024};
+    DXGI_ADAPTER_DESC1 memoryDesc{};
+    if (adapter && SUCCEEDED(adapter->GetDesc1(&memoryDesc))) {
+        const uint64_t memory = memoryDesc.DedicatedVideoMemory != 0 ? memoryDesc.DedicatedVideoMemory : memoryDesc.SharedSystemMemory;
+        maxBufferSize = std::max(maxBufferSize,
+                                 std::min(uint64_t{D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_C_TERM} * 1024 * 1024, memory / 4));
+    }
+    return maxBufferSize;
+}
+
+bool SupportsDescriptorIndexingD3D12(const CD3DX12FeatureSupport& fs) noexcept {
+    return SUCCEEDED(fs.GetStatus()) && MapShaderModelD3D12(fs.HighestShaderModel()) >= 0x60u;
+}
+
+bool SupportsNarrowQuadrilateralLinesD3D12(ID3D12Device* device, const CD3DX12FeatureSupport& fs) noexcept {
+    if (!device || !fs.RasterizerDesc2Supported() || !fs.NarrowQuadrilateralLinesSupported()) return false;
+    ComPtr<ID3D12Device2> device2;
+    return SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device2)));
+}
+
+bool SupportsLayeredRenderingFromVSD3D12(ID3D12Device* device) noexcept {
+    if (!device) return false;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+           options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation != FALSE;
+}
+
+}  // namespace
+
 TextureSupport DeviceD3D12::QueryTextureSupportWithNativeStatus(const TextureSupportQuery& query, HRESULT& status) const noexcept {
     status = S_OK;
     if (!IsValidTextureSupportQuery(query)) return {};
@@ -1144,18 +1107,17 @@ TextureSupport DeviceD3D12::QueryTextureSupportWithNativeStatus(const TextureSup
         (sampledSupport.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) == 0) return {};
     TextureSupport result{};
     result.LinearFiltering = (sampledSupport.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0;
-    result.MinMaxFiltering = Capabilities.Features.SamplerFilterMinmax && result.LinearFiltering && !IsUintFormat(query.Format) && !IsSintFormat(query.Format);
+    result.MinMaxFiltering = (Features.TiledResourcesTier() >= D3D12_TILED_RESOURCES_TIER_2) && result.LinearFiltering && !IsUintFormat(query.Format) && !IsSintFormat(query.Format);
     result.Blending = (support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
     const bool is1D = query.Dimension == TextureDimension::Dim1D || query.Dimension == TextureDimension::Dim1DArray;
     const bool is3D = query.Dimension == TextureDimension::Dim3D;
-    const auto& limits = Capabilities.Limits;
-    result.MaxWidth = is1D ? limits.MaxTexture1DDimension : is3D ? limits.MaxTexture3DDimension
-                                                                 : limits.MaxTexture2DDimension;
+    result.MaxWidth = is1D ? D3D12_REQ_TEXTURE1D_U_DIMENSION : is3D ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                                                                    : D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     result.MaxHeight = is1D ? 1 : result.MaxWidth;
-    result.MaxDepth = is3D ? limits.MaxTexture3DDimension : 1;
-    result.MaxArrayLayers = is3D ? 1 : limits.MaxTextureArrayLayers;
+    result.MaxDepth = is3D ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : 1;
+    result.MaxArrayLayers = is3D ? 1 : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
     result.MaxMipLevels = D3D12_REQ_MIP_LEVELS;
-    result.MaxResourceSize = limits.MaxBufferSize;
+    result.MaxResourceSize = GetMaxBufferSizeD3D12(DxgiAdapter.Get());
     for (uint32_t samples = 1; samples <= 16; samples *= 2) {
         if (samples > 1 && (query.Usage.HasFlag(TextureUse::UnorderedAccess) ||
                             (query.Dimension != TextureDimension::Dim2D && query.Dimension != TextureDimension::Dim2DArray))) break;
@@ -1744,10 +1706,10 @@ static D3D12_ROOT_PARAMETER_TYPE MapRootType(BindingRegisterClass kind) noexcept
         default: Unreachable();
     }
 }
-static std::optional<D3D12_SAMPLER_DESC> MakeSamplerD3D12(const SamplerDescriptor& desc, const DeviceFeatures& features) noexcept {
+static std::optional<D3D12_SAMPLER_DESC> MakeSamplerD3D12(const SamplerDescriptor& desc, const CD3DX12FeatureSupport& fs) noexcept {
     if (desc.MipLodBias < D3D12_MIP_LOD_BIAS_MIN || desc.MipLodBias > D3D12_MIP_LOD_BIAS_MAX ||
-        desc.UnnormalizedCoordinates || (desc.AnisotropyClamp > 1 && desc.MipmapFilter == FilterMode::Nearest && !features.SamplerAnisotropyPointMip) ||
-        (desc.Reduction != SamplerReductionMode::WeightedAverage && !features.SamplerFilterMinmax) ||
+        desc.UnnormalizedCoordinates || (desc.AnisotropyClamp > 1 && desc.MipmapFilter == FilterMode::Nearest && !fs.AnisoFilterWithPointMipSupported()) ||
+        (desc.Reduction != SamplerReductionMode::WeightedAverage && fs.TiledResourcesTier() < D3D12_TILED_RESOURCES_TIER_2) ||
         (static_cast<uint32_t>(desc.BorderColor) & 1u)) {
         RADRAY_ERR_LOG("unsupported D3D12 sampler configuration");
         return std::nullopt;
@@ -1817,7 +1779,7 @@ Nullable<unique_ptr<BindingGroupLayout>> DeviceD3D12::CreateBindingGroupLayout(c
         const auto& native = *binding.D3D12;
         const bool variable = binding.Flags.HasFlag(BindingFlag::VariableCount);
         const bool partiallyBound = binding.Flags.HasFlag(BindingFlag::PartiallyBound);
-        if ((variable || partiallyBound) && !Capabilities.Features.DescriptorIndexing) return nullptr;
+        if ((variable || partiallyBound) && !SupportsDescriptorIndexingD3D12(Features)) return nullptr;
         auto& entry = result->Entries[i];
         entry.Binding = binding.BindingId;
         entry.LogicalKind = binding.Kind;
@@ -1887,7 +1849,7 @@ Nullable<unique_ptr<PipelineLayout>> DeviceD3D12::CreatePipelineLayout(const Pip
         }
         for (const auto& binding : group->Bindings) {
             if (!binding.ImmutableSampler) continue;
-            const auto raw = MakeSamplerD3D12(*binding.ImmutableSampler, Capabilities.Features);
+            const auto raw = MakeSamplerD3D12(*binding.ImmutableSampler, Features);
             if (!raw) return nullptr;
             D3D12_STATIC_SAMPLER_DESC sampler{};
             sampler.Filter = raw->Filter;
@@ -2320,7 +2282,7 @@ static wstring GraphicsLibraryName(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso
 Nullable<unique_ptr<GraphicsPipelineState>> DeviceD3D12::CreateGraphicsPipelineState(const GraphicsPipelineStateDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     const auto lineMode = desc.Primitive.LineRasterization;
-    if (lineMode == LineRasterizationMode::RectangularNarrow && !Capabilities.Features.NarrowQuadrilateralLines) return nullptr;
+    if (lineMode == LineRasterizationMode::RectangularNarrow && !SupportsNarrowQuadrilateralLinesD3D12(Device.Get(), Features)) return nullptr;
     const auto fillMode = MapType(desc.Primitive.Poly);
     if (!fillMode) return nullptr;
     auto [topoClass, topo] = MapType(desc.Primitive.Topology);
@@ -2546,7 +2508,7 @@ Nullable<unique_ptr<ComputePipelineState>> DeviceD3D12::CreateComputePipelineSta
 
 Nullable<unique_ptr<Sampler>> DeviceD3D12::CreateSampler(const SamplerDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
-    const auto raw = MakeSamplerD3D12(desc, Capabilities.Features);
+    const auto raw = MakeSamplerD3D12(desc, Features);
     if (!raw) return nullptr;
     const auto& rawDesc = *raw;
     auto alloc = this->CpuSamplerAlloc.get();
@@ -4087,6 +4049,150 @@ GpuMemoryBudget DeviceD3D12::QueryMemoryBudget() const noexcept {
 uint64_t BufferD3D12::GetBindingIdentity() const noexcept { return BindingIdentity; }
 uint64_t TextureViewD3D12::GetBindingIdentity() const noexcept { return BindingIdentity; }
 uint64_t SamplerD3D12::GetBindingIdentity() const noexcept { return SamplerId; }
+
+CapabilityValue DeviceD3D12::QueryCapability(std::string_view name) const noexcept {
+    const bool hasFs = SUCCEEDED(Features.GetStatus());
+    const uint32_t maxShaderModel = hasFs ? MapShaderModelD3D12(Features.HighestShaderModel()) : 0u;
+    const bool waveOps = hasFs && Features.WaveOps() != FALSE;
+    const bool native16 = hasFs && Features.Native16BitShaderOpsSupported() != FALSE;
+    const bool int64Ops = hasFs && Features.Int64ShaderOps() != FALSE;
+    const bool bufferInt64Atomics = maxShaderModel >= 0x66u && int64Ops;
+
+    // --- Buffer / Texture / Copy / Host ---
+    if (name == capabilities::MaxBufferSize.Name) {
+        return CapabilityValue::From(GetMaxBufferSizeD3D12(DxgiAdapter.Get()));
+    } else if (name == capabilities::MaxUniformBufferRange.Name) {
+        return CapabilityValue::From(D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * uint64_t{16});
+    } else if (name == capabilities::MaxStorageBufferRange.Name) {
+        return CapabilityValue::From(uint64_t{0});
+    } else if (name == capabilities::BufferCopyOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{1});
+    } else if (name == capabilities::TextureDataPlacementAlignment.Name) {
+        return CapabilityValue::From(uint64_t{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT});
+    } else if (name == capabilities::TextureDataPitchAlignment.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_TEXTURE_DATA_PITCH_ALIGNMENT});
+    } else if (name == capabilities::CBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT});
+    } else if (name == capabilities::StorageBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{4});
+    } else if (name == capabilities::TexelBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{1});
+    } else if (name == capabilities::HostCoherentAtomSize.Name) {
+        return CapabilityValue::From(uint64_t{1});
+    } else if (name == capabilities::MaxTexture1DDimension.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_REQ_TEXTURE1D_U_DIMENSION});
+    } else if (name == capabilities::MaxTexture2DDimension.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION});
+    } else if (name == capabilities::MaxTexture3DDimension.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION});
+    } else if (name == capabilities::MaxTextureArrayLayers.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION});
+    // --- Binding & Sampler ---
+    } else if (name == capabilities::MaxPushConstantBytes.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_MAX_ROOT_COST * 4});
+    } else if (name == capabilities::DescriptorIndexing.Name) {
+        return CapabilityValue::From(maxShaderModel >= 0x60u);
+    } else if (name == capabilities::MaxSamplerAnisotropy.Name) {
+        return CapabilityValue::From(static_cast<float>(D3D12_REQ_MAXANISOTROPY));
+    } else if (name == capabilities::MinSamplerLodBias.Name) {
+        return CapabilityValue::From(static_cast<float>(D3D12_MIP_LOD_BIAS_MIN));
+    } else if (name == capabilities::MaxSamplerLodBias.Name) {
+        return CapabilityValue::From(static_cast<float>(D3D12_MIP_LOD_BIAS_MAX));
+    } else if (name == capabilities::SamplerAnisotropy.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SamplerAnisotropyPointMip.Name) {
+        return CapabilityValue::From(Features.AnisoFilterWithPointMipSupported() != FALSE);
+    } else if (name == capabilities::SamplerMirrorClampToEdge.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SamplerFilterMinmax.Name) {
+        return CapabilityValue::From(Features.TiledResourcesTier() >= D3D12_TILED_RESOURCES_TIER_2);
+    } else if (name == capabilities::SamplerUnnormalizedCoordinates.Name) {
+        return CapabilityValue::From(false);
+    } else if (name == capabilities::SamplerIntegerBorderColor.Name) {
+        return CapabilityValue::From(false);
+    // --- Graphics, Raster & Resolve ---
+    } else if (name == capabilities::MaxColorAttachments.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT});
+    } else if (name == capabilities::MaxVertexInputBindings.Name) {
+        return CapabilityValue::From(uint32_t{D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT});
+    } else if (name == capabilities::MaxMultiviewViewCount.Name) {
+        return CapabilityValue::From(uint32_t{0});
+    } else if (name == capabilities::DepthResolveModes.Name) {
+        return CapabilityValue::From(ResolveModes{ResolveMode::Average | ResolveMode::Min | ResolveMode::Max});
+    } else if (name == capabilities::StencilResolveModes.Name) {
+        return CapabilityValue::From(ResolveModes{ResolveMode::Min | ResolveMode::Max});
+    } else if (name == capabilities::SampleRateShading.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IsLayeredRenderingFromVertexShaderSupported.Name) {
+        return CapabilityValue::From(SupportsLayeredRenderingFromVSD3D12(Device.Get()));
+    } else if (name == capabilities::NarrowQuadrilateralLines.Name) {
+        return CapabilityValue::From(SupportsNarrowQuadrilateralLinesD3D12(Device.Get(), Features));
+    // --- Shader & Subgroup ---
+    } else if (name == capabilities::MaxShaderModel.Name) {
+        return CapabilityValue::From(maxShaderModel);
+    } else if (name == capabilities::UavWriteStages.Name) {
+        ShaderStages stages = ShaderStage::Pixel | ShaderStage::Compute;
+        if (hasFs && Features.MaxSupportedFeatureLevel() >= D3D_FEATURE_LEVEL_11_1) {
+            stages |= ShaderStage::Vertex;
+        }
+        return CapabilityValue::From(stages);
+    } else if (name == capabilities::ShaderDemoteToHelperInvocation.Name) {
+        return CapabilityValue::From(maxShaderModel >= 0x60u);
+    } else if (name == capabilities::ShaderFloat16.Name) {
+        return CapabilityValue::From(native16);
+    } else if (name == capabilities::ShaderInt16.Name) {
+        return CapabilityValue::From(native16);
+    } else if (name == capabilities::ShaderInt8.Name) {
+        return CapabilityValue::From(maxShaderModel >= 0x69u);
+    } else if (name == capabilities::ShaderInt64.Name) {
+        return CapabilityValue::From(int64Ops);
+    } else if (name == capabilities::StorageBuffer16BitAccess.Name) {
+        return CapabilityValue::From(native16);
+    } else if (name == capabilities::StorageBuffer8BitAccess.Name) {
+        return CapabilityValue::From(maxShaderModel >= 0x69u);
+    } else if (name == capabilities::ShaderBufferInt64Atomics.Name) {
+        return CapabilityValue::From(bufferInt64Atomics);
+    } else if (name == capabilities::ShaderSharedInt64Atomics.Name) {
+        return CapabilityValue::From(bufferInt64Atomics && Features.AtomicInt64OnGroupSharedSupported() != FALSE);
+    } else if (name == capabilities::MinWaveLaneCount.Name) {
+        return CapabilityValue::From(waveOps ? Features.WaveLaneCountMin() : 0u);
+    } else if (name == capabilities::MaxWaveLaneCount.Name) {
+        return CapabilityValue::From(waveOps ? Features.WaveLaneCountMax() : 0u);
+    } else if (name == capabilities::SubgroupBasic.Name) {
+        return CapabilityValue::From(waveOps);
+    } else if (name == capabilities::SubgroupVote.Name) {
+        return CapabilityValue::From(waveOps);
+    } else if (name == capabilities::SubgroupArithmetic.Name) {
+        return CapabilityValue::From(waveOps);
+    } else if (name == capabilities::SubgroupBallot.Name) {
+        return CapabilityValue::From(waveOps);
+    } else if (name == capabilities::SubgroupShuffle.Name) {
+        return CapabilityValue::From(waveOps);
+    // --- Indirect, Barriers & Queries ---
+    } else if (name == capabilities::MaxDrawIndirectCount.Name) {
+        return CapabilityValue::From(std::numeric_limits<uint32_t>::max());
+    } else if (name == capabilities::IndirectDraw.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndirectDrawCount.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndirectFirstInstance.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndirectDispatch.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SubresourceBarriers.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndependentDepthStencilTransitions.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::TimestampQueries.Name) {
+        return CapabilityValue::From(true);
+    // --- TiledPass ---
+    } else if (name == capabilities::SupportsNativeTiledPass.Name) {
+        return CapabilityValue::From(false);
+    } else if (name == capabilities::SupportsMemorylessAttachments.Name) {
+        return CapabilityValue::From(false);
+    }
+    return {};
+}
 
 const GpuDeviceCapabilities& DeviceD3D12::GetCapabilities() const noexcept {
     return Capabilities;

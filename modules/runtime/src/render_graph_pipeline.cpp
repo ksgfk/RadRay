@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <radray/gpu/capabilities.h>
 #include <radray/logger.h>
 #include <radray/profiler.h>
 #include <radray/runtime/gpu_device.h>
@@ -11,7 +12,11 @@ namespace radray {
 
 class RenderGraphFramePipeline::SlotState {
 public:
-    SlotState(gpu::Device& device, uint64_t pageSize) noexcept : Staging(device, pageSize), Dynamic(device, std::min<uint64_t>(pageSize, 2u << 20)) {}
+    SlotState(gpu::Device& device, uint64_t pageSize) noexcept
+        : Staging(device, pageSize),
+          Dynamic(device, std::min<uint64_t>(pageSize, 2u << 20)),
+          SupportsTimestampQueries(device.GetCapability(gpu::capabilities::TimestampQueries)) {}
+    bool SupportsTimestampQueries{false};
     std::optional<uint64_t> InFlight;
     StagingBufferPool Staging;
     DynamicBufferArena Dynamic;
@@ -68,7 +73,7 @@ void RenderGraphFramePipeline::SlotState::PrepareTiming(FrameSlot& slot) {
 
     Timing.Status = PendingProfiling == RDGGpuProfilingMode::Off ? RDGGpuTimingStatus::Off : RDGGpuTimingStatus::Unavailable;
     auto& device = slot.GetDevice();
-    if (PendingProfiling == RDGGpuProfilingMode::Off || !device.GetCapabilities().Features.TimestampQueries ||
+    if (PendingProfiling == RDGGpuProfilingMode::Off || !SupportsTimestampQueries ||
         !slot.GetQueue().GetTimestampValidBits()) return;
     uint32_t count = 2;
     if (PendingProfiling == RDGGpuProfilingMode::FrameAndPasses) {

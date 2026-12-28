@@ -71,6 +71,7 @@ public:
     bool IsDeviceLost() const noexcept override { return false; }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::D3D12; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view) noexcept override { return nullptr; }
+    gpu::CapabilityValue QueryCapability(std::string_view) const noexcept override { return {}; }
     const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return _caps; }
     gpu::GpuMemoryBudget QueryMemoryBudget() const noexcept override { return {}; }
     gpu::TextureSupport QueryTextureSupport(const gpu::TextureSupportQuery&) const noexcept override { return {}; }

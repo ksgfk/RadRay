@@ -11,7 +11,7 @@
 
 namespace radray::gpu::detail {
 std::optional<SubresourceRange> NormalizeExternalTextureRange(
-    const TextureDescriptor& desc, SubresourceRange range, const DeviceFeatures& features) noexcept;
+    const TextureDescriptor& desc, SubresourceRange range, bool independentDepthStencilTransitions) noexcept;
 std::string_view ExternalHandleName(ExternalMemoryHandleType type) noexcept;
 std::string_view ExternalHandleName(ExternalFenceHandleType type) noexcept;
 ExternalError LogExternalError(std::string_view operation, GpuBackend backend, ExternalError error, std::string_view parameters) noexcept;

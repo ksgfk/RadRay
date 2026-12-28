@@ -4,6 +4,7 @@
 #include <radray/gpu_impl/rhi_validation.h>
 #include "../../gpu_impl/tests/gpu_test_fixture.h"
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/gpu_device.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/platform.h>
@@ -92,10 +93,9 @@ TEST(DeviceExtensionTest, ValidationForwardsBackendExtensionsAndChecksTheirDynam
 
 TEST(DeviceContextTest, SupportsIndirectRequiresBothIndirectFeatures) {
     test::FakeGpu gpu;
-    auto& features = gpu.Device->Capabilities.Features;
-    features.IndirectDraw = true;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::IndirectDraw, true);
     EXPECT_FALSE(gpu.Context.SupportsIndirect());
-    features.IndirectFirstInstance = true;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::IndirectFirstInstance, true);
     EXPECT_TRUE(gpu.Context.SupportsIndirect());
 }
 

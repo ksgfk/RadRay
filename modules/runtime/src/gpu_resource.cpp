@@ -5,6 +5,7 @@
 #include <limits>
 
 #include <radray/runtime/rdg.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/validation.h>
 
 #include <radray/logger.h>
@@ -20,8 +21,8 @@ bool CanAllocateDeviceUpload(const gpu::Device& device, uint64_t size) noexcept 
 }
 
 Nullable<IntrusivePtr<GpuBuffer>> GpuBuffer::Create(gpu::Device& device, const GpuBufferDescriptor& desc) {
-    const auto& limits = device.GetCapabilities().Limits;
-    if (!desc.Size || (limits.MaxBufferSize && desc.Size > limits.MaxBufferSize) ||
+    const uint64_t maxBufferSize = device.GetCapability(gpu::capabilities::MaxBufferSize);
+    if (!desc.Size || (maxBufferSize && desc.Size > maxBufferSize) ||
         (desc.Usage & (gpu::BufferUse::MapRead | gpu::BufferUse::MapWrite))) return nullptr;
     const bool local = desc.Memory == GpuBufferMemory::DeviceLocal;
     gpu::BufferDescriptor native{.Size = desc.Size,
@@ -47,10 +48,14 @@ Nullable<IntrusivePtr<GpuBuffer>> GpuBuffer::Create(gpu::Device& device, const G
     if (local) return IntrusivePtr<GpuBuffer>{new GpuBuffer{desc, buffer.Release(), nullptr, 1}};
     auto* mapped = static_cast<byte*>(buffer->GetMappedData().Get());
     if (!mapped) return nullptr;
-    auto alignment = std::max<uint64_t>(1, limits.HostCoherentAtomSize);
-    if (desc.Usage.HasFlag(gpu::BufferUse::CBuffer)) alignment = std::max(alignment, limits.CBufferOffsetAlignment);
-    if (desc.Usage.HasFlag(gpu::BufferUse::Resource)) alignment = std::max({alignment, limits.StorageBufferOffsetAlignment, limits.TexelBufferOffsetAlignment});
-    if (desc.Usage.HasFlag(gpu::BufferUse::CopySource)) alignment = std::max(alignment, limits.BufferCopyOffsetAlignment);
+    auto alignment = std::max<uint64_t>(1, device.GetCapability(gpu::capabilities::HostCoherentAtomSize));
+    if (desc.Usage.HasFlag(gpu::BufferUse::CBuffer)) alignment = std::max(alignment, device.GetCapability(gpu::capabilities::CBufferOffsetAlignment));
+    if (desc.Usage.HasFlag(gpu::BufferUse::Resource)) {
+        alignment = std::max({alignment,
+                              device.GetCapability(gpu::capabilities::StorageBufferOffsetAlignment),
+                              device.GetCapability(gpu::capabilities::TexelBufferOffsetAlignment)});
+    }
+    if (desc.Usage.HasFlag(gpu::BufferUse::CopySource)) alignment = std::max(alignment, device.GetCapability(gpu::capabilities::BufferCopyOffsetAlignment));
     if (desc.Usage.HasFlag(gpu::BufferUse::Indirect) || desc.Usage.HasFlag(gpu::BufferUse::Index)) alignment = std::max<uint64_t>(alignment, 4);
     return IntrusivePtr<GpuBuffer>{new GpuBuffer{desc, buffer.Release(), mapped, alignment}};
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/validation.h>
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/vulkan_helper.h>
@@ -17,11 +18,10 @@ TEST(TextureReadbackValidation, RejectsInvalidFormatGeometryAndBufferLayout) {
     TextureDescriptor texture{.Dim = TextureDimension::Dim3D, .Width = 12, .Height = 8, .DepthOrArraySize = 4,
                               .MipLevels = 2, .SampleCount = 1, .Format = TextureFormat::R8_UNORM, .Usage = TextureUse::CopySource};
     BufferDescriptor buffer{.Size = 512 + 4 * 256 + 3, .Usage = BufferUse::CopyDestination};
-    DeviceLimits limits{};
-    limits.TextureDataPlacementAlignment = 512;
-    limits.TextureDataPitchAlignment = 256;
+    uint64_t placementAlignment = 512;
+    uint32_t pitchAlignment = 256;
     const TextureBufferCopyRegion valid{{0, 0, 2, 1, 3, 2, 1, 2}, 512, 256, 3};
-    auto check = [&](TextureBufferCopyRegion region) { return ValidateTextureReadbackRegion(texture, buffer, region, limits).first; };
+    auto check = [&](TextureBufferCopyRegion region) { return ValidateTextureReadbackRegion(texture, buffer, region, placementAlignment, pitchAlignment).first; };
     EXPECT_TRUE(check(valid));
     --buffer.Size;
     EXPECT_FALSE(check(valid));
@@ -55,7 +55,8 @@ TEST(TextureReadbackValidation, RejectsInvalidFormatGeometryAndBufferLayout) {
         EXPECT_FALSE(check({{0, 0, 0, 0, 12, 8, 0, 4}, 0, 256}));
     }
     texture.Format = TextureFormat::BC1_UNORM;
-    limits.TextureDataPlacementAlignment = limits.TextureDataPitchAlignment = 1;
+    placementAlignment = 1;
+    pitchAlignment = 1;
     region = {{1, 0, 4, 0, 2, 4}, 0, 8};
     EXPECT_TRUE(check(region));
     region.RowPitch = 9;
@@ -154,7 +155,7 @@ TEST_P(TextureUploadTest, RegionReadbackPreservesPaddingAndNonzeroDestinationOff
             .MipLevels = 2, .SampleCount = 1, .Format = format, .Usage = TextureUse::CopyDestination | TextureUse::CopySource}).Unwrap();
         const auto block = GetTextureFormatBlockInfo(format);
         const uint32_t pitch = test::CopyRowPitch(device, block.Columns(16), block.BytesPerBlock);
-        const uint32_t offset = std::max(512u, static_cast<uint32_t>(device.GetCapabilities().Limits.TextureDataPlacementAlignment));
+        const uint32_t offset = std::max(512u, static_cast<uint32_t>(device.GetCapability(capabilities::TextureDataPlacementAlignment)));
         vector<byte> pattern(pitch * block.Rows(16));
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = byte((17 * i + i / pitch) & 255);
         vector<byte> expected(offset + pitch * block.Rows(8) + 16, byte{0xad});

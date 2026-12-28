@@ -74,6 +74,10 @@ private:
     bool SetSourceInBounds(uint64_t epoch, uint64_t id, bool inBounds) noexcept;
     void ReleaseReservation(uint64_t id) noexcept;
     gpu::Device& _device;
+    uint64_t _maxBufferSize{0};
+    uint64_t _bufferCopyOffsetAlignment{1};
+    uint64_t _textureDataPlacementAlignment{1};
+    uint32_t _textureDataPitchAlignment{1};
     size_t _maximum;
     uint64_t _batchEpoch{0};
     HeapMemoryResource _heap;

@@ -1,6 +1,7 @@
 #include <radray/runtime/gpu_device.h>
 
 #include <algorithm>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu_impl/factory.h>
 #include <radray/runtime/rdg.h>
 
@@ -28,8 +29,8 @@ DeviceContext::~DeviceContext() noexcept {
 }
 
 bool DeviceContext::SupportsIndirect() const noexcept {
-    const auto& cap = _device->GetCapabilities();
-    return cap.Features.IndirectDraw && cap.Features.IndirectFirstInstance;
+    return _device->GetCapability(gpu::capabilities::IndirectDraw) &&
+           _device->GetCapability(gpu::capabilities::IndirectFirstInstance);
 }
 
 Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(

@@ -41,6 +41,10 @@ namespace {
 
 using Flags = EnumFlags<TestFlags>;
 
+static_assert(is_enum_flags_specialization<Flags>::value);
+static_assert(!is_enum_flags_specialization<TestFlags>::value);
+static_assert(!is_enum_flags_specialization<uint32_t>::value);
+
 TEST(EnumFlagsTest, DefaultHasNoBits) {
     const Flags flags;
 

@@ -11,6 +11,11 @@
 
 namespace radray::gpu {
 
+namespace capabilities {
+inline constexpr CapabilityKey<bool> SupportsNativeTiledPass{"radray.gpu.tiled_pass.supports_native", false};
+inline constexpr CapabilityKey<bool> SupportsMemorylessAttachments{"radray.gpu.tiled_pass.supports_memoryless_attachments", false};
+}  // namespace capabilities
+
 enum class TiledPassMode {
     Auto,
     ForceMultiPassLowering

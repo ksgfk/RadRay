@@ -15,6 +15,7 @@
 
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/gpu_device.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu/validation.h>
@@ -248,6 +249,7 @@ struct RDGData {
     RDGCompileOptions Options;
     uint64_t Generation{};
     bool SeparatePlanes{};
+    uint32_t MaxColorAttachments{};
     gpu::PipelineStages QueueStages{};
     size_t TextureCells{};
     std::pmr::vector<RDGTexture> Textures{&MemoryResource};
@@ -1147,10 +1149,17 @@ void RDGAccessTable::Rehash(size_t bucketCount) {
 }
 
 RDGDeviceConstraints QueryRDGDeviceConstraints(const gpu::Device& device) noexcept {
-    const auto& limits = device.GetCapabilities().Limits;
-    return {limits.BufferCopyOffsetAlignment, limits.TextureDataPlacementAlignment, limits.TextureDataPitchAlignment,
-            limits.CBufferOffsetAlignment, limits.CBufferOffsetAlignment, limits.StorageBufferOffsetAlignment,
-            limits.TexelBufferOffsetAlignment, limits.MaxBufferSize, limits.MaxUniformBufferRange, limits.MaxStorageBufferRange};
+    const uint64_t cbufferAlign = device.GetCapability(gpu::capabilities::CBufferOffsetAlignment);
+    return {device.GetCapability(gpu::capabilities::BufferCopyOffsetAlignment),
+            device.GetCapability(gpu::capabilities::TextureDataPlacementAlignment),
+            device.GetCapability(gpu::capabilities::TextureDataPitchAlignment),
+            cbufferAlign,
+            cbufferAlign,
+            device.GetCapability(gpu::capabilities::StorageBufferOffsetAlignment),
+            device.GetCapability(gpu::capabilities::TexelBufferOffsetAlignment),
+            device.GetCapability(gpu::capabilities::MaxBufferSize),
+            device.GetCapability(gpu::capabilities::MaxUniformBufferRange),
+            device.GetCapability(gpu::capabilities::MaxStorageBufferRange)};
 }
 
 size_t RDGTexture::CellCount() const noexcept { return IsSplit ? TextureSubresourceCount(Desc) : 1; }
@@ -1532,8 +1541,10 @@ public:
         detail::RDGViewKey Key;
         unique_ptr<gpu::TextureView> View;
     };
-    explicit Impl(gpu::Device& device) noexcept : Device(device) {}
+    explicit Impl(gpu::Device& device) noexcept
+        : Device(device), MaxBufferSize(device.GetCapability(gpu::capabilities::MaxBufferSize)) {}
     gpu::Device& Device;
+    uint64_t MaxBufferSize{0};
     uint64_t FrameId{};
     deque<TextureEntry> Textures;
     vector<BufferEntry> Buffers;
@@ -1650,7 +1661,7 @@ RDGTransientBufferAllocation RDGTransientResourcePool::AcquireBuffer(const gpu::
         } else {
             bucketSize = desc.Size;
         }
-        const uint64_t maxBufferSize = _impl->Device.GetCapabilities().Limits.MaxBufferSize;
+        const uint64_t maxBufferSize = _impl->MaxBufferSize;
         if (maxBufferSize != 0 && bucketSize > maxBufferSize) bucketSize = desc.Size;
     }
     Nullable<Impl::BufferEntry*> best{nullptr};
@@ -1780,7 +1791,8 @@ RDGBuilder::RDGBuilder(FrameSlot& slot, RDGCompileOptions options) noexcept
     : _slot(slot), _data(*slot.Emplace<detail::RDGData>(slot.GetMemoryResource(), slot.GetScratchMemoryResource())), _blackboard(*slot.Emplace<RDGBlackboard>(slot)) {
     _data.Constraints = detail::QueryRDGDeviceConstraints(slot.GetDevice());
     _data.Generation = ++slot._rdgGeneration;
-    _data.SeparatePlanes = slot.GetDevice().GetCapabilities().Features.IndependentDepthStencilTransitions;
+    _data.SeparatePlanes = slot.GetDevice().GetCapability(gpu::capabilities::IndependentDepthStencilTransitions);
+    _data.MaxColorAttachments = slot.GetDevice().GetCapability(gpu::capabilities::MaxColorAttachments);
     const auto queue = slot.GetQueue().GetQueueType();
     _data.QueueStages = slot.GetDevice().GetCapabilities().Queues[static_cast<size_t>(queue)].SupportedQueueStages;
     if (!_data.QueueStages) _data.QueueStages = gpu::SupportedStages(queue);
@@ -3370,7 +3382,7 @@ Nullable<CompiledRDG*> RDGBuilder::Compile() {
     std::pmr::vector<uint32_t> seenOrder(_data.Passes.size(), std::numeric_limits<uint32_t>::max(), &_data.ScratchResource);
     {
         RADRAY_PROFILE_SCOPE_N("RadRay.RDG.Compile.Dependencies");
-        const auto maxColors = _slot.GetDevice().GetCapabilities().Limits.MaxColorAttachments;
+        const auto maxColors = _data.MaxColorAttachments;
         for (const uint32_t index : declarationOrder) {
             auto& pass = _data.Passes[index];
             const auto addEdge = [index](auto& dependencies, auto& seen, uint32_t predecessor) {

@@ -1,5 +1,6 @@
 #include "external_resource_d3d12.h"
 #include "../external_resource.h"
+#include <radray/gpu/capabilities.h>
 
 #include <radray/logger.h>
 #include <radray/gpu/external_resource.h>
@@ -74,7 +75,7 @@ ExternalResult<ExternalDeviceIdentity> ExternalResourceD3D12::GetDeviceIdentity(
     return result;
 }
 ExternalSupport ExternalResourceD3D12::QueryBufferSupport(const BufferDescriptor& d, const ExternalResourceDescriptor& e) const noexcept {
-    if (d.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(d, _device->GetCapabilities().Limits)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
+    if (d.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(d, _device->GetCapability(capabilities::MaxBufferSize))) return {false, false, {"External buffers require valid DeviceLocal usage"}};
     if (e.HandleType != ExternalMemoryHandleType::D3D12Resource) return {false, false, {"D3D12 supports only D3D12_RESOURCE memory handles"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
@@ -82,7 +83,9 @@ ExternalSupport ExternalResourceD3D12::QueryBufferSupport(const BufferDescriptor
 }
 ExternalSupport ExternalResourceD3D12::QueryTextureSupport(const TextureDescriptor& d, const ExternalTextureDescriptor& e) const noexcept {
     if (d.Hints.HasFlag(ResourceHint::Memoryless)) return {false, false, {"Memoryless textures cannot be shared"}};
-    auto [valid, reason] = ValidateTextureDescriptor(d, _device->GetCapabilities().Limits);
+    auto [valid, reason] = ValidateTextureDescriptor(
+        d, D3D12_REQ_TEXTURE1D_U_DIMENSION, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+        D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION, D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION);
     if (!valid) return {false, false, {std::move(reason)}};
     if (e.HandleType != ExternalMemoryHandleType::D3D12Resource) return {false, false, {"D3D12 supports only D3D12_RESOURCE memory handles"}};
     const auto identity = GetDeviceIdentity();
@@ -205,8 +208,9 @@ ExternalResult<ExternalFenceExport> ExternalResourceD3D12::ExportFence(Fence* f)
 
 ExternalResult<unique_ptr<Buffer>> ExternalResourceD3D12::ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept {
     const auto params = radray::format("handleType={} size={} nativeSize={} usage={}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Descriptor.Size, info.NativeSize, info.Descriptor.Usage);
+    const uint64_t maxBufferSize = _device->GetCapability(capabilities::MaxBufferSize);
     if (info.NativeSize < info.Descriptor.Size ||
-        (_device->GetCapabilities().Limits.MaxBufferSize && info.NativeSize > _device->GetCapabilities().Limits.MaxBufferSize))
+        (maxBufferSize && info.NativeSize > maxBufferSize))
         return Fail("ImportBuffer", {"Invalid exported native buffer size"}, params);
     if (info.HandleType != ExternalMemoryHandleType::D3D12Resource) return Fail("ImportBuffer", {"D3D12 does not support the requested external handle type"}, params);
     if (handle.Kind != ExternalSystemHandleKind::Win32Handle || !handle.IsValid())

@@ -1,5 +1,6 @@
 add_library(radraygpu STATIC
     src/types.cpp
+    src/capabilities.cpp
     src/bootstrap.cpp
     src/vulkan_extension.cpp
     src/tiled_pass.cpp

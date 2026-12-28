@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <radray/enum_flags.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
 
@@ -67,7 +68,7 @@ std::string_view BuildLoweredPlan(Device& owner, TiledPassLayoutDesc& desc, vect
         }
         uses[i].Steps.resize(desc.Stages.size());
     }
-    const auto maxColors = owner.GetCapabilities().Limits.MaxColorAttachments;
+    const auto maxColors = owner.GetCapability(capabilities::MaxColorAttachments);
     for (uint32_t j = 0; j < desc.Stages.size(); ++j) {
         auto& stage = desc.Stages[j];
         // Regular render scopes cannot express a sparse view mask.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/dynamic_buffer_arena.h>
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/staging_buffer_pool.h>
@@ -255,7 +256,7 @@ TEST(MappedBufferPools, EighthIdleRecycleKeepsOneStandardPagePerDynamicMemoryTyp
     MappingProbe probe;
     ObservedDevice device{probe};
     device.Capabilities.Memory.HostVisibleDeviceLocalBytes = 4096;
-    device.Capabilities.Limits.MaxBufferSize = 64;
+    device.CapabilitiesTable.Set(gpu::capabilities::MaxBufferSize, 64);
     DynamicBufferArena arena{device, 128};
     StagingBufferPool staging{device, 128};
     for (auto residency : {DynamicBufferResidency::HostOnly, DynamicBufferResidency::PreferDevice}) {

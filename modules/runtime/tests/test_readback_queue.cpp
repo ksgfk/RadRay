@@ -3,6 +3,7 @@
 #include <thread>
 #include "test_fakes.h"
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/readback_queue.h>
@@ -136,7 +137,7 @@ TEST(AsyncReadbackQueue, CancelledGraphCannotPrepareAReusedRequestId) {
 TEST(AsyncReadbackQueue, ReusesTheSmallestBufferWithinTheBucketAndDeviceLimit) {
     test::FakeGpu gpu;
     gpu.Device->EnableHostBuffers = true;
-    gpu.Device->Capabilities.Limits.MaxBufferSize = 6000;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::MaxBufferSize, 6000);
     AsyncReadbackQueue reads{*gpu.Device};
     for (uint64_t size : {300u, 510u, 6000u}) ASSERT_TRUE(reads.ReserveBuffer(size, size));
     reads.CancelUnsubmitted();
@@ -253,7 +254,7 @@ TEST_P(ReadbackQueueTest, OnlySubmittedGraphCanBeConsumedAndOnlyAfterCopy) {
     EXPECT_EQ(reads.Poll(3, completed, info), ReadbackStatus::InvalidRequest);
 }
 TEST_P(ReadbackQueueTest, PersistentUploadOwnedByGraphSuppliesBufferReadback) {
-    EXPECT_GE(GetDevice().GetCapabilities().Limits.HostCoherentAtomSize, 1u);
+    EXPECT_GE(GetDevice().GetCapability(gpu::capabilities::HostCoherentAtomSize), 1u);
     class Pipeline final : public RenderGraphFramePipeline {
     public:
         Pipeline(DeviceContext& ctx, AsyncReadbackQueue& reads, gpu::Fence& fence)

@@ -16,6 +16,7 @@
 
 #include <radray/utility.h>
 #include <radray/nullable.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/validation.h>
@@ -1359,7 +1360,7 @@ Nullable<unique_ptr<Buffer>> DeviceVulkan::CreateBuffer(const BufferDescriptor& 
     bufInfo.flags = 0;
     uint64_t allocSize = desc.Size;
     if (desc.Usage.HasFlag(BufferUse::CBuffer)) {
-        const uint64_t align = std::max<uint64_t>(1, Capabilities.Limits.CBufferOffsetAlignment);
+        const uint64_t align = std::max<uint64_t>(1, Properties.limits.minUniformBufferOffsetAlignment);
         allocSize = Align(allocSize, align);
         if (allocSize < logicalSize) return nullptr;
     }
@@ -1625,10 +1626,30 @@ static VkDescriptorType DescriptorType(const BindingDescriptor& binding) noexcep
 
 // == Device: pipeline layout and parameter set ==
 
+namespace {
+
+float GetMaxSamplerLodBiasVulkan(VkPhysicalDevice physical, const VkPhysicalDeviceLimits& limits) noexcept {
+    if (physical != VK_NULL_HANDLE) {
+        uint32_t extCount = 0;
+        if (vkEnumerateDeviceExtensionProperties(physical, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+            vector<VkExtensionProperties> exts(extCount);
+            if (vkEnumerateDeviceExtensionProperties(physical, nullptr, &extCount, exts.data()) == VK_SUCCESS) {
+                for (const auto& ext : exts) {
+                    if (std::string_view{ext.extensionName} == "VK_KHR_portability_subset") return 0.0f;
+                }
+            }
+        }
+    }
+    return limits.maxSamplerLodBias;
+}
+
+}  // namespace
+
 Nullable<unique_ptr<SamplerVulkan>> DeviceVulkan::CreateSamplerInternal(const SamplerDescriptor& desc) noexcept {
     if (IsDeviceLost()) return nullptr;
     const auto& limits = Properties.limits;
-    if (desc.MipLodBias < Capabilities.Limits.MinSamplerLodBias || desc.MipLodBias > Capabilities.Limits.MaxSamplerLodBias ||
+    const float maxSamplerLodBias = GetMaxSamplerLodBiasVulkan(PhysicalDevice, limits);
+    if (desc.MipLodBias < -maxSamplerLodBias || desc.MipLodBias > maxSamplerLodBias ||
         (desc.AnisotropyClamp > 1 && (!EnabledFeatures.Core.samplerAnisotropy || desc.AnisotropyClamp > limits.maxSamplerAnisotropy)) ||
         (desc.Reduction != SamplerReductionMode::WeightedAverage && !EnabledFeatures.Vulkan12.samplerFilterMinmax) ||
         ((desc.AddressS == AddressMode::MirrorClampToEdge || desc.AddressT == AddressMode::MirrorClampToEdge || desc.AddressR == AddressMode::MirrorClampToEdge) && !EnabledFeatures.Vulkan12.samplerMirrorClampToEdge)) {
@@ -3071,88 +3092,6 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     deviceR->ExtProperties = *extProperties;
     {
         auto& caps = deviceR->Capabilities;
-        const auto& limits = deviceR->Properties.limits;
-        caps.Limits = {
-            .MaxDrawIndirectCount = deviceR->EnabledFeatures.Core.multiDrawIndirect ? limits.maxDrawIndirectCount : 1u,
-            .MaxColorAttachments = limits.maxColorAttachments,
-            .MaxVertexInputBindings = limits.maxVertexInputBindings,
-            .MaxTexture1DDimension = limits.maxImageDimension1D,
-            .MaxTexture2DDimension = limits.maxImageDimension2D,
-            .MaxTexture3DDimension = limits.maxImageDimension3D,
-            .MaxTextureArrayLayers = limits.maxImageArrayLayers,
-            .MaxBufferSize = extProperties->Vulkan11.maxMemoryAllocationSize,
-            .MaxUniformBufferRange = limits.maxUniformBufferRange,
-            .MaxStorageBufferRange = limits.maxStorageBufferRange,
-            .MaxPushConstantBytes = limits.maxPushConstantsSize,
-            .BufferCopyOffsetAlignment = 1,
-            .TextureDataPlacementAlignment = limits.optimalBufferCopyOffsetAlignment,
-            .TextureDataPitchAlignment = static_cast<uint32_t>(limits.optimalBufferCopyRowPitchAlignment),
-            .CBufferOffsetAlignment = limits.minUniformBufferOffsetAlignment,
-            .StorageBufferOffsetAlignment = limits.minStorageBufferOffsetAlignment,
-            .TexelBufferOffsetAlignment = limits.minTexelBufferOffsetAlignment,
-            .HostCoherentAtomSize = std::max<uint64_t>(1, limits.nonCoherentAtomSize),
-            .MaxShaderModel = 0,
-            .MinWaveLaneCount = deviceR->ExtProperties.Vulkan11.subgroupSize,
-            .MaxWaveLaneCount = deviceR->ExtProperties.Vulkan11.subgroupSize};
-        caps.Features = {
-            .TimestampQueries = false,
-            .IndirectDraw = true,
-            .IndirectDrawCount = deviceR->EnabledFeatures.Vulkan12.drawIndirectCount == VK_TRUE,
-            .IndirectFirstInstance = deviceR->EnabledFeatures.Core.drawIndirectFirstInstance == VK_TRUE,
-            .IndirectDispatch = true,
-            .SubresourceBarriers = true,
-            .IndependentDepthStencilTransitions = deviceR->EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0,
-            .SampleRateShading = deviceR->EnabledFeatures.Core.sampleRateShading != 0,
-            .UavWriteStages = gpu::ShaderStage::Compute,
-            .IsLayeredRenderingFromVertexShaderSupported = false};
-        caps.Features.SamplerAnisotropy = deviceR->EnabledFeatures.Core.samplerAnisotropy != 0;
-        caps.Features.SamplerAnisotropyPointMip = caps.Features.SamplerAnisotropy;
-        caps.Features.SamplerMirrorClampToEdge = deviceR->EnabledFeatures.Vulkan12.samplerMirrorClampToEdge != 0;
-        caps.Features.SamplerFilterMinmax = deviceR->EnabledFeatures.Vulkan12.samplerFilterMinmax != 0;
-        caps.Features.SamplerUnnormalizedCoordinates = caps.Features.SamplerIntegerBorderColor = true;
-        caps.Features.NarrowQuadrilateralLines = deviceR->EnabledFeatures.SupportsNarrowQuadrilateralLines(limits.strictLines);
-        caps.Limits.MaxSamplerAnisotropy = caps.Features.SamplerAnisotropy ? limits.maxSamplerAnisotropy : 1.0f;
-        const float maxSamplerLodBias = needExts.contains("VK_KHR_portability_subset") ? 0.0f : limits.maxSamplerLodBias;
-        caps.Limits.MinSamplerLodBias = -maxSamplerLodBias;
-        caps.Limits.MaxSamplerLodBias = maxSamplerLodBias;
-        caps.Features.SupportsNativeTiledPass = true;
-        for (uint32_t j = 0; j < physical.memoryTypeCount; ++j)
-            caps.Features.SupportsMemorylessAttachments |= (physical.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
-        caps.Features.DepthResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedDepthResolveModes};
-        caps.Features.StencilResolveModes = ResolveModes{deviceR->ExtProperties.Vulkan12.supportedStencilResolveModes};
-        caps.Features.MaxMultiviewViewCount = deviceR->EnabledFeatures.Vulkan11.multiview ? deviceR->ExtProperties.Vulkan11.maxMultiviewViewCount : 0;
-        caps.Features.ShaderDemoteToHelperInvocation = deviceR->EnabledFeatures.ShaderDemoteToHelperInvocation != 0;
-        caps.Features.ShaderFloat16 = deviceR->EnabledFeatures.Vulkan12.shaderFloat16 != 0;
-        caps.Features.ShaderInt16 = deviceR->EnabledFeatures.Core.shaderInt16 != 0;
-        caps.Features.ShaderInt8 = deviceR->EnabledFeatures.Vulkan12.shaderInt8 != 0;
-        caps.Features.ShaderInt64 = deviceR->EnabledFeatures.Core.shaderInt64 != 0;
-        caps.Features.StorageBuffer16BitAccess = deviceR->EnabledFeatures.Vulkan11.storageBuffer16BitAccess != 0;
-        caps.Features.StorageBuffer8BitAccess = deviceR->EnabledFeatures.Vulkan12.storageBuffer8BitAccess != 0;
-        caps.Features.ShaderBufferInt64Atomics = deviceR->EnabledFeatures.Vulkan12.shaderBufferInt64Atomics != 0;
-        caps.Features.ShaderSharedInt64Atomics = deviceR->EnabledFeatures.Vulkan12.shaderSharedInt64Atomics != 0;
-        const VkSubgroupFeatureFlags subgroupOps =
-            (deviceR->ExtProperties.Vulkan11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
-                ? deviceR->ExtProperties.Vulkan11.subgroupSupportedOperations
-                : 0u;
-        caps.Features.SubgroupBasic = (subgroupOps & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
-        caps.Features.SubgroupVote = (subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0;
-        caps.Features.SubgroupArithmetic = (subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-        caps.Features.SubgroupBallot = (subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
-        caps.Features.SubgroupShuffle = (subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
-        caps.Features.DescriptorIndexing =
-            deviceR->EnabledFeatures.Core.shaderSampledImageArrayDynamicIndexing != 0 &&
-            deviceR->EnabledFeatures.Core.shaderStorageBufferArrayDynamicIndexing != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.shaderSampledImageArrayNonUniformIndexing != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.shaderStorageBufferArrayNonUniformIndexing != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.runtimeDescriptorArray != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.descriptorBindingPartiallyBound != 0 &&
-            deviceR->EnabledFeatures.Vulkan12.descriptorBindingVariableDescriptorCount != 0;
-        if (deviceR->EnabledFeatures.Core.fragmentStoresAndAtomics) {
-            caps.Features.UavWriteStages |= gpu::ShaderStage::Pixel;
-        }
-        if (deviceR->EnabledFeatures.Core.vertexPipelineStoresAndAtomics) {
-            caps.Features.UavWriteStages |= gpu::ShaderStage::Vertex;
-        }
         for (size_t index = 0; index < deviceR->Queues.size(); ++index) {
             const auto& queues = deviceR->Queues[index];
             auto& queueCaps = caps.Queues[index];
@@ -3166,7 +3105,6 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
                                                   ? uint32_t{VK_QUEUE_GRAPHICS_BIT} | uint32_t{VK_QUEUE_COMPUTE_BIT}
                                                   : uint32_t{VK_QUEUE_GRAPHICS_BIT};
                 queueCaps.Dedicated &= (family.queueFlags & unwanted) == 0;
-                if (family.timestampValidBits > 0) caps.Features.TimestampQueries = true;
             }
         }
     }
@@ -3191,7 +3129,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         RADRAY_INFO_LOG("Conformance Version: {}.{}.{}.{}", conformance.major, conformance.minor, conformance.subminor, conformance.patch);
     }
     RADRAY_INFO_LOG("Enabled Features (API baseline 1.2): {}", fmt::join(selection.EnabledNames, ", "));
-    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", deviceR->Capabilities.Features.NarrowQuadrilateralLines);
+    RADRAY_INFO_LOG("Narrow Quadrilateral Lines: {}", deviceR->EnabledFeatures.SupportsNarrowQuadrilateralLines(deviceR->Properties.limits.strictLines));
     RADRAY_INFO_LOG("Physical Device Type: {}", selectPhyDevice.Properties.deviceType);
     RADRAY_INFO_LOG("Queue:");
     for (size_t i = 0; i < deviceR->Queues.size(); ++i) {
@@ -3202,9 +3140,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         }
     }
     RADRAY_INFO_LOG("Conservative Rasterization: {}", deviceR->ExtProperties.ConservativeRasterization.has_value() ? true : false);
-    RADRAY_INFO_LOG(
-        "Layered Rendering From Vertex Shader: {}",
-        deviceR->Capabilities.Features.IsLayeredRenderingFromVertexShaderSupported);
+    RADRAY_INFO_LOG("Layered Rendering From Vertex Shader: {}", false);
     RADRAY_INFO_LOG("=============================");
     return deviceR;
 }
@@ -3943,7 +3879,7 @@ void CommandBufferVulkan::CopyBufferToTexture(Texture* dst_, SubresourceRange ds
     uint32_t mipLevels = dstRange.MipLevelCount;
     uint32_t layerCount = dstRange.ArrayLayerCount;
     bool is3D = dst->Dim == TextureDimension::Dim3D;
-    const uint64_t rowPitchAlignment = std::max<uint64_t>(IsDepthStencilFormat(dst->Format) ? 4 : 1, Device->Capabilities.Limits.TextureDataPitchAlignment);
+    const uint64_t rowPitchAlignment = std::max<uint64_t>(IsDepthStencilFormat(dst->Format) ? 4 : 1, Device->Properties.limits.optimalBufferCopyRowPitchAlignment);
     const VkImageAspectFlags aspectMask = dstRange.Aspects.value();
     uint64_t bufferOffset = srcOffset;
     for (uint32_t mip = 0; mip < mipLevels; mip++) {
@@ -3981,7 +3917,7 @@ void CommandBufferVulkan::CopyTextureToBuffer(Buffer* dst_, uint64_t dstOffset, 
     uint32_t mipLevels = srcRange.MipLevelCount;
     uint32_t layerCount = srcRange.ArrayLayerCount;
     bool is3D = src->Dim == TextureDimension::Dim3D;
-    const uint64_t rowPitchAlignment = std::max<uint64_t>(IsDepthStencilFormat(src->Format) ? 4 : 1, Device->Capabilities.Limits.TextureDataPitchAlignment);
+    const uint64_t rowPitchAlignment = std::max<uint64_t>(IsDepthStencilFormat(src->Format) ? 4 : 1, Device->Properties.limits.optimalBufferCopyRowPitchAlignment);
     const VkImageAspectFlags aspectMask = srcRange.Aspects.value();
     uint64_t bufferOffset = dstOffset;
     for (uint32_t mip = 0; mip < mipLevels; mip++) {
@@ -5127,6 +5063,169 @@ GpuMemoryBudget DeviceVulkan::QueryMemoryBudget() const noexcept {
     }
     if (uma) result.DeviceUpload = result.DeviceLocal;
     return result;
+}
+
+CapabilityValue DeviceVulkan::QueryCapability(std::string_view name) const noexcept {
+    const auto& limits = Properties.limits;
+    const auto subgroupOps =
+        (ExtProperties.Vulkan11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            ? ExtProperties.Vulkan11.subgroupSupportedOperations
+            : 0u;
+
+    // --- Buffer / Texture / Copy / Host ---
+    if (name == capabilities::MaxBufferSize.Name) {
+        return CapabilityValue::From(uint64_t{ExtProperties.Vulkan11.maxMemoryAllocationSize});
+    } else if (name == capabilities::MaxUniformBufferRange.Name) {
+        return CapabilityValue::From(uint64_t{limits.maxUniformBufferRange});
+    } else if (name == capabilities::MaxStorageBufferRange.Name) {
+        return CapabilityValue::From(uint64_t{limits.maxStorageBufferRange});
+    } else if (name == capabilities::BufferCopyOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{1});
+    } else if (name == capabilities::TextureDataPlacementAlignment.Name) {
+        return CapabilityValue::From(uint64_t{limits.optimalBufferCopyOffsetAlignment});
+    } else if (name == capabilities::TextureDataPitchAlignment.Name) {
+        return CapabilityValue::From(static_cast<uint32_t>(limits.optimalBufferCopyRowPitchAlignment));
+    } else if (name == capabilities::CBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{limits.minUniformBufferOffsetAlignment});
+    } else if (name == capabilities::StorageBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{limits.minStorageBufferOffsetAlignment});
+    } else if (name == capabilities::TexelBufferOffsetAlignment.Name) {
+        return CapabilityValue::From(uint64_t{limits.minTexelBufferOffsetAlignment});
+    } else if (name == capabilities::HostCoherentAtomSize.Name) {
+        return CapabilityValue::From(std::max<uint64_t>(1, limits.nonCoherentAtomSize));
+    } else if (name == capabilities::MaxTexture1DDimension.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxImageDimension1D});
+    } else if (name == capabilities::MaxTexture2DDimension.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxImageDimension2D});
+    } else if (name == capabilities::MaxTexture3DDimension.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxImageDimension3D});
+    } else if (name == capabilities::MaxTextureArrayLayers.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxImageArrayLayers});
+    // --- Binding & Sampler ---
+    } else if (name == capabilities::MaxPushConstantBytes.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxPushConstantsSize});
+    } else if (name == capabilities::DescriptorIndexing.Name) {
+        return CapabilityValue::From(
+            EnabledFeatures.Core.shaderSampledImageArrayDynamicIndexing != 0 &&
+            EnabledFeatures.Core.shaderStorageBufferArrayDynamicIndexing != 0 &&
+            EnabledFeatures.Vulkan12.shaderSampledImageArrayNonUniformIndexing != 0 &&
+            EnabledFeatures.Vulkan12.shaderStorageBufferArrayNonUniformIndexing != 0 &&
+            EnabledFeatures.Vulkan12.runtimeDescriptorArray != 0 &&
+            EnabledFeatures.Vulkan12.descriptorBindingPartiallyBound != 0 &&
+            EnabledFeatures.Vulkan12.descriptorBindingVariableDescriptorCount != 0);
+    } else if (name == capabilities::MaxSamplerAnisotropy.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.samplerAnisotropy != 0 ? limits.maxSamplerAnisotropy : 1.0f);
+    } else if (name == capabilities::MinSamplerLodBias.Name) {
+        return CapabilityValue::From(-GetMaxSamplerLodBiasVulkan(PhysicalDevice, limits));
+    } else if (name == capabilities::MaxSamplerLodBias.Name) {
+        return CapabilityValue::From(GetMaxSamplerLodBiasVulkan(PhysicalDevice, limits));
+    } else if (name == capabilities::SamplerAnisotropy.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.samplerAnisotropy != 0);
+    } else if (name == capabilities::SamplerAnisotropyPointMip.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.samplerAnisotropy != 0);
+    } else if (name == capabilities::SamplerMirrorClampToEdge.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.samplerMirrorClampToEdge != 0);
+    } else if (name == capabilities::SamplerFilterMinmax.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.samplerFilterMinmax != 0);
+    } else if (name == capabilities::SamplerUnnormalizedCoordinates.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SamplerIntegerBorderColor.Name) {
+        return CapabilityValue::From(true);
+    // --- Graphics, Raster & Resolve ---
+    } else if (name == capabilities::MaxColorAttachments.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxColorAttachments});
+    } else if (name == capabilities::MaxVertexInputBindings.Name) {
+        return CapabilityValue::From(uint32_t{limits.maxVertexInputBindings});
+    } else if (name == capabilities::MaxMultiviewViewCount.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan11.multiview ? ExtProperties.Vulkan11.maxMultiviewViewCount : 0u);
+    } else if (name == capabilities::DepthResolveModes.Name) {
+        return CapabilityValue::From(ResolveModes{ExtProperties.Vulkan12.supportedDepthResolveModes});
+    } else if (name == capabilities::StencilResolveModes.Name) {
+        return CapabilityValue::From(ResolveModes{ExtProperties.Vulkan12.supportedStencilResolveModes});
+    } else if (name == capabilities::SampleRateShading.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.sampleRateShading != 0);
+    } else if (name == capabilities::IsLayeredRenderingFromVertexShaderSupported.Name) {
+        return CapabilityValue::From(false);
+    } else if (name == capabilities::NarrowQuadrilateralLines.Name) {
+        return CapabilityValue::From(EnabledFeatures.SupportsNarrowQuadrilateralLines(limits.strictLines));
+    // --- Shader & Subgroup ---
+    } else if (name == capabilities::MaxShaderModel.Name) {
+        return CapabilityValue::From(uint32_t{0});
+    } else if (name == capabilities::UavWriteStages.Name) {
+        ShaderStages stages = ShaderStage::Compute;
+        if (EnabledFeatures.Core.fragmentStoresAndAtomics) stages |= ShaderStage::Pixel;
+        if (EnabledFeatures.Core.vertexPipelineStoresAndAtomics) stages |= ShaderStage::Vertex;
+        return CapabilityValue::From(stages);
+    } else if (name == capabilities::ShaderDemoteToHelperInvocation.Name) {
+        return CapabilityValue::From(EnabledFeatures.ShaderDemoteToHelperInvocation != 0);
+    } else if (name == capabilities::ShaderFloat16.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.shaderFloat16 != 0);
+    } else if (name == capabilities::ShaderInt16.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.shaderInt16 != 0);
+    } else if (name == capabilities::ShaderInt8.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.shaderInt8 != 0);
+    } else if (name == capabilities::ShaderInt64.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.shaderInt64 != 0);
+    } else if (name == capabilities::StorageBuffer16BitAccess.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan11.storageBuffer16BitAccess != 0);
+    } else if (name == capabilities::StorageBuffer8BitAccess.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.storageBuffer8BitAccess != 0);
+    } else if (name == capabilities::ShaderBufferInt64Atomics.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.shaderBufferInt64Atomics != 0);
+    } else if (name == capabilities::ShaderSharedInt64Atomics.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.shaderSharedInt64Atomics != 0);
+    } else if (name == capabilities::MinWaveLaneCount.Name) {
+        return CapabilityValue::From(uint32_t{ExtProperties.Vulkan11.subgroupSize});
+    } else if (name == capabilities::MaxWaveLaneCount.Name) {
+        return CapabilityValue::From(uint32_t{ExtProperties.Vulkan11.subgroupSize});
+    } else if (name == capabilities::SubgroupBasic.Name) {
+        return CapabilityValue::From((subgroupOps & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0);
+    } else if (name == capabilities::SubgroupVote.Name) {
+        return CapabilityValue::From((subgroupOps & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0);
+    } else if (name == capabilities::SubgroupArithmetic.Name) {
+        return CapabilityValue::From((subgroupOps & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
+    } else if (name == capabilities::SubgroupBallot.Name) {
+        return CapabilityValue::From((subgroupOps & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0);
+    } else if (name == capabilities::SubgroupShuffle.Name) {
+        return CapabilityValue::From((subgroupOps & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0);
+    // --- Indirect, Barriers & Queries ---
+    } else if (name == capabilities::MaxDrawIndirectCount.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.multiDrawIndirect ? limits.maxDrawIndirectCount : 1u);
+    } else if (name == capabilities::IndirectDraw.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndirectDrawCount.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.drawIndirectCount == VK_TRUE);
+    } else if (name == capabilities::IndirectFirstInstance.Name) {
+        return CapabilityValue::From(EnabledFeatures.Core.drawIndirectFirstInstance == VK_TRUE);
+    } else if (name == capabilities::IndirectDispatch.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SubresourceBarriers.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::IndependentDepthStencilTransitions.Name) {
+        return CapabilityValue::From(EnabledFeatures.Vulkan12.separateDepthStencilLayouts != 0);
+    } else if (name == capabilities::TimestampQueries.Name) {
+        for (const auto& queues : Queues) {
+            for (const auto& queue : queues) {
+                if (queue && queue->TimestampValidBits > 0) return CapabilityValue::From(true);
+            }
+        }
+        return CapabilityValue::From(false);
+    // --- TiledPass ---
+    } else if (name == capabilities::SupportsNativeTiledPass.Name) {
+        return CapabilityValue::From(true);
+    } else if (name == capabilities::SupportsMemorylessAttachments.Name) {
+        if (PhysicalDevice != VK_NULL_HANDLE) {
+            VkPhysicalDeviceMemoryProperties memProps{};
+            vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, &memProps);
+            for (uint32_t j = 0; j < memProps.memoryTypeCount; ++j) {
+                if ((memProps.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) {
+                    return CapabilityValue::From(true);
+                }
+            }
+        }
+        return CapabilityValue::From(false);
+    }
+    return {};
 }
 
 const GpuDeviceCapabilities& DeviceVulkan::GetCapabilities() const noexcept {

@@ -1,3 +1,4 @@
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/rdg.h>
 #if defined(VOLK_H_) || defined(AMD_VULKAN_MEMORY_ALLOCATOR_H)
 #error "The RDG API must not include Vulkan headers"
@@ -82,7 +83,7 @@ TEST_P(GpuTimingTest, PublishesOnlyRequestedScopesWithSubmittedUserSequence) {
         scheduler->WaitIdle();
         ASSERT_EQ(runner->Retired.size(), id - 19);
         const auto result = runner->GetCompletedGpuTiming(slot);
-        if (mode == RDGGpuProfilingMode::Off || !device.GetCapabilities().Features.TimestampQueries || !slot.GetQueue().GetTimestampValidBits()) {
+        if (mode == RDGGpuProfilingMode::Off || !device.GetCapability(gpu::capabilities::TimestampQueries) || !slot.GetQueue().GetTimestampValidBits()) {
             EXPECT_FALSE(result);
             EXPECT_EQ(runner->Retired.back(), mode == RDGGpuProfilingMode::Off ? RDGGpuTimingStatus::Off : RDGGpuTimingStatus::Unavailable);
         } else {
@@ -101,7 +102,7 @@ TEST_P(GpuTimingTest, PublishesOnlyRequestedScopesWithSubmittedUserSequence) {
 TEST_P(GpuTimingTest, ExternalQueryPoolSurvivesOverwriteAndIndependentCopyScheduling) {
     auto& device = GetDevice();
     auto& queue = gpu::test::DirectQueue(device);
-    if (!device.GetCapabilities().Features.TimestampQueries || !queue.GetTimestampValidBits()) GTEST_SKIP();
+    if (!device.GetCapability(gpu::capabilities::TimestampQueries) || !queue.GetTimestampValidBits()) GTEST_SKIP();
     DeviceContext context{shared_ptr<Device>{&device, [](Device*) {}}, &queue};
     auto queries = device.CreateQueryPool({QueryType::Timestamp, 2, "external RDG timestamps"}).Unwrap();
     auto result = gpu::test::CreateReadbackBuffer(device, 2 * sizeof(uint64_t)).Unwrap();
@@ -713,7 +714,7 @@ void VulkanBoundaryTest::Timestamp(bool recorded) {
     auto compiled = graph.Compile();
     ASSERT_TRUE(compiled);
     ASSERT_TRUE(compiled->Prepare(slot, pool, staging, dynamic));
-    if (!device->GetCapabilities().Features.TimestampQueries || !slot.GetQueue().GetTimestampValidBits()) GTEST_SKIP();
+    if (!device->GetCapability(gpu::capabilities::TimestampQueries) || !slot.GetQueue().GetTimestampValidBits()) GTEST_SKIP();
     auto poolA = device->CreateQueryPool({QueryType::Timestamp, 6, "A"}).Unwrap();
     auto poolB = device->CreateQueryPool({QueryType::Timestamp, 6, "B"}).Unwrap();
     auto destination = gpu::test::CreateReadbackBuffer(*device, 6 * sizeof(uint64_t)).Unwrap();
@@ -920,7 +921,7 @@ TEST_F(VulkanBoundaryTest, IndependentStencilLayoutAndDiscardSurviveHandoff) {
     auto device = OpenDevice(GpuBackend::Vulkan);
     if (!device) return;
     FailOnNativeWarnings = true;
-    if (!device->GetCapabilities().Features.IndependentDepthStencilTransitions) GTEST_SKIP();
+    if (!device->GetCapability(gpu::capabilities::IndependentDepthStencilTransitions)) GTEST_SKIP();
     const auto format = TextureFormat::D32_FLOAT_S8_UINT;
     RenderPassDescriptionVulkan desc{
         .Attachments = {{.Format = format, .Load = LoadAction::Clear, .StencilLoad = LoadAction::Clear, .StencilStore = StoreAction::Discard, .Final = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, .StencilFinal = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL}},
@@ -1215,7 +1216,7 @@ TEST_F(VulkanRDGTest, TimesSubpassesWithDifferentViewCountsWithoutOverlappingQue
     if (!device) return;
     FailOnNativeWarnings = true;
     auto& queue = gpu::test::DirectQueue(*device);
-    if (!device->GetCapabilities().Features.TimestampQueries || !queue.GetTimestampValidBits()) GTEST_SKIP() << "timestamps unavailable";
+    if (!device->GetCapability(gpu::capabilities::TimestampQueries) || !queue.GetTimestampValidBits()) GTEST_SKIP() << "timestamps unavailable";
     RenderPassDescriptionVulkan desc{.Subpasses = {{.ViewMask = 5}, {.ViewMask = 7}, {.ViewMask = 2}}};
     if (RenderPassLayoutVulkan::QuerySupport(*device, desc).Status == RenderPassStatusVulkan::Unsupported) GTEST_SKIP() << "three multiview views required";
     const auto layout = RenderPassLayoutVulkan::Create(*device, desc).Unwrap();
@@ -1442,7 +1443,7 @@ TEST_P(VulkanRDGDepthInputTest, ReadsDepthAndStencilThroughIndependentSparseInpu
     const auto depth = TextureFormat::D32_FLOAT_S8_UINT;
     const auto color = TextureFormat::RGBA8_UNORM;
     const auto usage = TextureUse::DepthStencilWrite;
-    const bool separate = device->GetCapabilities().Features.IndependentDepthStencilTransitions;
+    const bool separate = device->GetCapability(gpu::capabilities::IndependentDepthStencilTransitions);
     const auto aspect = [separate, inputLayout](TextureAspect a) {
         AttachmentReferenceVulkan ref{.Attachment = 1, .Layout = inputLayout, .Aspects = a};
         if (separate && inputLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
@@ -1509,9 +1510,9 @@ TEST_P(PixelLocalGpuTest, CopiesAndSamplesIndividualValuesInSecondArrayLayer) {
         return support.Supported && support.SampleCounts.HasFlag(static_cast<SampleCount>(samples));
     };
     if (!supported(format, dsUsage) || !supported(TextureFormat::RGBA8_UNORM, colorUsage)) GTEST_SKIP() << "unsupported format / sample count";
-    if (samples > 1 && !device.GetCapabilities().Features.SampleRateShading) GTEST_SKIP() << "sample-frequency fragment shading unavailable";
+    if (samples > 1 && !device.GetCapability(gpu::capabilities::SampleRateShading)) GTEST_SKIP() << "sample-frequency fragment shading unavailable";
     if (mode == 2) {
-        EXPECT_FALSE(device.GetCapabilities().Features.IndependentDepthStencilTransitions);
+        EXPECT_FALSE(device.GetCapability(gpu::capabilities::IndependentDepthStencilTransitions));
     }
     shader::Client compiler;
     const bool native = mode >= 3;
@@ -2111,13 +2112,13 @@ protected:
                     const auto width = 4u >> mip;
                     const TextureRegion2D region{mip, layer, 0, 0, width, width};
                     if (initialization == Initialization::CopyPass) {
-                        const auto pitchAlignment = std::max(1u, device.GetCapabilities().Limits.TextureDataPitchAlignment);
+                        const auto pitchAlignment = std::max(1u, device.GetCapability(gpu::capabilities::TextureDataPitchAlignment));
                         const auto pitch = ((width * 4 + pitchAlignment - 1) / pitchAlignment) * pitchAlignment;
                         vector<byte> bytes(pitch * (width - 1) + width * 4);
                         for (uint32_t row = 0; row < width; ++row)
                             std::memcpy(bytes.data() + row * pitch, expected.data() + offsets[layer][mip] + row * width, width * 4);
                         const auto sourceSize = bytes.size();
-                        const auto source = graph.CreateDynamicBuffer(RDGDynamicBufferDescriptor{sourceSize, BufferUse::CopySource, device.GetCapabilities().Limits.TextureDataPlacementAlignment}, RDGUploadSource::OwnedBytes(std::move(bytes)));
+                        const auto source = graph.CreateDynamicBuffer(RDGDynamicBufferDescriptor{sourceSize, BufferUse::CopySource, device.GetCapability(gpu::capabilities::TextureDataPlacementAlignment)}, RDGUploadSource::OwnedBytes(std::move(bytes)));
                         struct Data {
                             RDGBufferHandle Source;
                             RDGTextureHandle Target;

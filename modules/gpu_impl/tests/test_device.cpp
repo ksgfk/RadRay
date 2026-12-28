@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <gtest/gtest-param-test.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 
 #include <radray/platform.h>
@@ -148,8 +149,8 @@ TEST_P(DeviceTest, ValidationDisablesBindingRetentionWithoutChangingNativeCapabi
     EXPECT_EQ(&capabilities, &device.GetCapabilities());
     EXPECT_FALSE(capabilities.CanRetainParameterBindings);
     EXPECT_EQ(capabilities.Detail.GpuName, native->GetCapabilities().Detail.GpuName);
-    EXPECT_EQ(capabilities.Limits.MaxColorAttachments, native->GetCapabilities().Limits.MaxColorAttachments);
-    EXPECT_EQ(capabilities.Features.SupportsNativeTiledPass, native->GetCapabilities().Features.SupportsNativeTiledPass);
+    EXPECT_EQ(device.GetCapability(capabilities::MaxColorAttachments), native->GetCapability(capabilities::MaxColorAttachments));
+    EXPECT_EQ(device.GetCapability(capabilities::SupportsNativeTiledPass), native->GetCapability(capabilities::SupportsNativeTiledPass));
     const bool retain = GetParam() == GpuBackend::D3D12;
     ASSERT_EQ(native->GetCapabilities().CanRetainParameterBindings, retain);
     for (Device* owner : {&device, native}) {
@@ -400,11 +401,12 @@ TEST_P(DeviceTest, CreatesDirectQueueAndReportsAdapter) {
     EXPECT_FALSE(capabilities.Detail.GpuName.empty());
     EXPECT_FALSE(capabilities.Detail.DriverVersion.empty());
     EXPECT_NE(capabilities.Detail.VendorId, 0u);
-    EXPECT_GT(capabilities.Limits.MaxVertexInputBindings, 0u);
-    EXPECT_GE(capabilities.Limits.BufferCopyOffsetAlignment, 1u);
-    EXPECT_GE(capabilities.Limits.TextureDataPlacementAlignment, 1u);
-    EXPECT_GE(capabilities.Limits.TextureDataPitchAlignment, 1u);
-    EXPECT_GE(capabilities.Limits.CBufferOffsetAlignment, 1u);
+    EXPECT_GT(device.GetCapability(capabilities::MaxVertexInputBindings), 0u);
+    EXPECT_GE(device.GetCapability(capabilities::BufferCopyOffsetAlignment), 1u);
+    EXPECT_GE(device.GetCapability(capabilities::TextureDataPlacementAlignment), 1u);
+    EXPECT_GE(device.GetCapability(capabilities::TextureDataPitchAlignment), 1u);
+    EXPECT_GE(device.GetCapability(capabilities::CBufferOffsetAlignment), 1u);
+    EXPECT_FALSE(device.QueryCapability("radray.gpu.cap.does_not_exist"));
     RecordProperty("adapter", capabilities.Detail.GpuName.c_str());
 }
 
@@ -485,7 +487,7 @@ TEST_P(DeviceTest, TiledExtensionKeepsThePublicOwnerForBothExecutionModes) {
         ASSERT_TRUE(automatic);
         EXPECT_EQ(&automatic->GetOwner(), device);
         EXPECT_EQ(automatic->IsNativeTiled(), GetParam() == GpuBackend::Vulkan);
-        EXPECT_EQ(automatic->IsNativeTiled(), device->GetCapabilities().Features.SupportsNativeTiledPass);
+        EXPECT_EQ(automatic->IsNativeTiled(), device->GetCapability(capabilities::SupportsNativeTiledPass));
         desc.Mode = TiledPassMode::ForceMultiPassLowering;
         auto lowered = extension->CreateTiledPassLayout(desc, "lowered");
         ASSERT_TRUE(lowered);

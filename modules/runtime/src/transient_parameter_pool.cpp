@@ -226,9 +226,9 @@ void TransientParameterSetPool::BeginFrame() noexcept {
 }
 
 std::optional<UploadAllocation> AllocateDynamicUniform(DynamicBufferArena& arena, std::span<const byte> bytes) {
-    const auto& caps = arena.GetDevice().GetCapabilities();
-    if (bytes.empty() || (caps.Limits.MaxUniformBufferRange && bytes.size() > caps.Limits.MaxUniformBufferRange)) return std::nullopt;
-    const auto alignment = std::max<uint64_t>(1, caps.Limits.CBufferOffsetAlignment);
+    const uint64_t maxUniformRange = arena.GetMaxUniformBufferRange();
+    if (bytes.empty() || (maxUniformRange && bytes.size() > maxUniformRange)) return std::nullopt;
+    const auto alignment = std::max<uint64_t>(1, arena.GetCBufferOffsetAlignment());
     const auto padding = (alignment - bytes.size() % alignment) % alignment;
     if (padding > std::numeric_limits<uint64_t>::max() - bytes.size()) return std::nullopt;
     auto allocation = arena.Allocate(bytes.size(), alignment, bytes.size() + padding, gpu::BufferSyncState::CBuffer());

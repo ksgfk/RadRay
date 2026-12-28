@@ -3,6 +3,7 @@
 #include <string_view>
 
 #include <radray/gpu/external_resource.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/vulkan_extension.h>
@@ -64,7 +65,7 @@ Nullable<unique_ptr<gpu::GraphicsCommandEncoder>> FakeVulkanExtensionBase::Begin
     return command->BeginRenderPass(desc);
 }
 
-FakeDevice::FakeDevice() noexcept { Capabilities.Limits.MaxColorAttachments = 8; }
+FakeDevice::FakeDevice() noexcept { CapabilitiesTable.Set(gpu::capabilities::MaxColorAttachments, 8); }
 
 Nullable<gpu::DeviceExtension*> FakeDevice::QueryExtension(std::string_view name) noexcept {
     return !Lost && name == gpu::TiledPassExtension::ExtensionName() ? &Tiled : nullptr;

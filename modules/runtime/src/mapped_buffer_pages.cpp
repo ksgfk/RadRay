@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/validation.h>
 #include <radray/profiler.h>
 #include <radray/runtime/gpu_resource.h>
@@ -10,7 +11,11 @@
 namespace radray::detail {
 
 MappedBufferPages::MappedBufferPages(gpu::Device& device, uint64_t pageSize, gpu::BufferUses usage, IdlePagePolicy idlePagePolicy) noexcept
-    : _device(device), _pageSize(pageSize), _usage(usage), _idlePagePolicy(idlePagePolicy) {}
+    : _device(device),
+      _maxBufferSize(device.GetCapability(gpu::capabilities::MaxBufferSize)),
+      _pageSize(pageSize),
+      _usage(usage),
+      _idlePagePolicy(idlePagePolicy) {}
 
 void MappedBufferPages::BeginFrame() noexcept {
     _deviceUploadExhausted = false;
@@ -70,7 +75,7 @@ std::optional<UploadAllocation> MappedBufferPages::AllocateInDomain(gpu::MemoryT
         }
         hasBasePage |= page.IsBasePage;
     }
-    const auto maximum = _device.GetCapabilities().Limits.MaxBufferSize;
+    const auto maximum = _maxBufferSize;
     if (maximum && reservedSize > maximum) return std::nullopt;
     const auto standardCapacity = maximum ? std::min(_pageSize, maximum) : _pageSize;
     const auto capacity = std::max(standardCapacity, reservedSize);

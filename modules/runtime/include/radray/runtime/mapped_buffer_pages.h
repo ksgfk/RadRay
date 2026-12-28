@@ -65,6 +65,7 @@ private:
         gpu::BufferSyncState SubmittedState{gpu::BufferSyncState::HostWrite()};
     };
     gpu::Device& _device;
+    uint64_t _maxBufferSize{0};
     bool _deviceUploadExhausted{};
     uint64_t _pageSize;
     gpu::BufferUses _usage;

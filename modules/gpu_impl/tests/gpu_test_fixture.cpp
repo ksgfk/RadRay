@@ -1,4 +1,5 @@
 #include "gpu_test_fixture.h"
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu_impl/factory.h>
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
@@ -322,7 +323,7 @@ vector<byte> MapAndRead(Buffer& readback) {
 }
 
 uint32_t CopyRowPitch(const Device& device, uint32_t width, uint32_t bytesPerTexel) noexcept {
-    const uint32_t alignment = std::max(1u, device.GetCapabilities().Limits.TextureDataPitchAlignment);
+    const uint32_t alignment = std::max(1u, device.GetCapability(capabilities::TextureDataPitchAlignment));
     return (width * bytesPerTexel + alignment - 1) / alignment * alignment;
 }
 

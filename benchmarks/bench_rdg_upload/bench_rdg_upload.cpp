@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/gpu_resource.h>
 #include <radray/runtime/mesh_draw_command.h>
 #include <radray/runtime/rdg.h>
@@ -113,8 +114,8 @@ public:
     explicit Device(Probe& probe) noexcept : _probe(probe) {
         EnableHostBuffers = true;
         EnableTextures = true;
-        Capabilities.Limits.MaxTexture2DDimension = 4096;
-        Capabilities.Limits.MaxTextureArrayLayers = 256;
+        CapabilitiesTable.Set(capabilities::MaxTexture2DDimension, 4096);
+        CapabilitiesTable.Set(capabilities::MaxTextureArrayLayers, 256);
         OnCreateBuffer = [&probe](const BufferDescriptor&) { ++probe.Creates; };
         OnMap = [&probe] { ++probe.Maps; };
         OnFlush = [&probe](BufferRange) { ++probe.Flushes; };

@@ -1,6 +1,7 @@
 #include "gpu_test_fixture.h"
 
 #include <gtest/gtest.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/vulkan_extension.h>
@@ -112,7 +113,7 @@ TEST_P(RenderPassTest, ReportsPixelLocalUsageAndNativeTiledSupport) {
     const auto support = device.QueryTextureSupport({TextureDimension::Dim2D, format, TextureUse::PixelLocal});
     EXPECT_TRUE(support.Supported);
     if (device.GetBackend() == GpuBackend::D3D12) {
-        EXPECT_FALSE(device.GetCapabilities().Features.SupportsNativeTiledPass);
+        EXPECT_FALSE(device.GetCapability(capabilities::SupportsNativeTiledPass));
         EXPECT_EQ(vulkan::RenderPassLayoutVulkan::QuerySupport(device, {.Subpasses = {{}}}).Status, vulkan::RenderPassStatusVulkan::Unsupported);
         auto recording = test::BeginRecording(device);
         EXPECT_FALSE(vulkan::BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, {}));
@@ -410,7 +411,7 @@ TEST_F(VulkanRenderPassTest, MultiviewClearsEachLayerOnFirstUseAndAcceptsOnlyDec
     const RenderPassInstanceVulkan pass{layout, {&bound, 1}};
     auto recording = test::BeginRecording(*device);
     auto encoder = BeginRenderPassVulkan(*recording.Commands, {.Width = Size, .Height = Size}, pass).Unwrap();
-    if (device->GetCapabilities().Features.TimestampQueries && test::DirectQueue(*device).GetTimestampValidBits()) {
+    if (device->GetCapability(capabilities::TimestampQueries) && test::DirectQueue(*device).GetTimestampValidBits()) {
         auto one = device->CreateQueryPool({.Count = 1}).Unwrap();
         recording.Commands->WriteTimestamp({one.get(), QueryPipelineStage::Top, 0});
         EXPECT_EQ(TakeRhiValidationErrors(), 1u);
@@ -919,7 +920,7 @@ TEST_P(RenderPassTest, ExplicitNarrowLineCreationMatchesDeviceCapability) {
     for (Device* device : {&GetDevice(), native.Get()}) {
         LineProgram program{*device};
         ASSERT_TRUE(program.CreatePipeline(*device, PrimitiveTopology::LineList, LineRasterizationMode::Default));
-        const bool supported = device->GetCapabilities().Features.NarrowQuadrilateralLines;
+        const bool supported = device->GetCapability(capabilities::NarrowQuadrilateralLines);
         EXPECT_EQ(bool(program.CreatePipeline(*device, PrimitiveTopology::LineList, LineRasterizationMode::RectangularNarrow)), supported);
         EXPECT_EQ(TakeRhiValidationErrors(), !supported && device == &GetDevice() ? 1u : 0u);
     }
@@ -957,7 +958,7 @@ class NarrowLineTest : public test::GpuTest {};
 TEST_F(NarrowLineTest, D3D12PipelineLibraryRoundTripsBothLineModes) {
     auto device = OpenDevice(GpuBackend::D3D12);
     if (!device) return;
-    if (!device->GetCapabilities().Features.NarrowQuadrilateralLines) GTEST_SKIP() << "narrow lines unavailable";
+    if (!device->GetCapability(capabilities::NarrowQuadrilateralLines)) GTEST_SKIP() << "narrow lines unavailable";
     LineProgram program{*device};
     auto cache = device->CreatePipelineCache().Unwrap();
     if (cache->GetData().empty()) GTEST_SKIP() << "native pipeline library unavailable";
@@ -1003,7 +1004,7 @@ TEST_P(NarrowLinePixels, BackendsMatchCoverageAndPerspectiveInterpolation) {
     auto vk = OpenDevice(GpuBackend::Vulkan, 1, GetParam());
     if (!vk) return;
     for (auto device : {dx, vk}) {
-        if (!device->GetCapabilities().Features.NarrowQuadrilateralLines) GTEST_SKIP() << format_as(device->GetBackend()) << " lacks narrow lines";
+        if (!device->GetCapability(capabilities::NarrowQuadrilateralLines)) GTEST_SKIP() << format_as(device->GetBackend()) << " lacks narrow lines";
     }
     LineProgram dxProgram{*dx}, vkProgram{*vk};
     for (auto topology : {PrimitiveTopology::LineList, PrimitiveTopology::LineStrip, PrimitiveTopology::TriangleList}) {

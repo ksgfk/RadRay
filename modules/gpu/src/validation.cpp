@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <limits>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/inline_vector.h>
 #include <radray/types.h>
@@ -121,7 +122,7 @@ bool TextureSyncMatchesUsage(TextureSyncState state, TextureUses usage, bool sou
 
 std::optional<AttachmentSignature> ValidateRenderScope(const RenderPassBeginDescriptor& desc, Device& device) noexcept {
     if ((desc.Colors.empty() && !desc.DepthStencil) || !desc.Width || !desc.Height || !desc.Layers ||
-        desc.Colors.size() > device.GetCapabilities().Limits.MaxColorAttachments) return std::nullopt;
+        desc.Colors.size() > device.GetCapability(capabilities::MaxColorAttachments)) return std::nullopt;
     const auto area = desc.RenderArea.value_or(Rect{0, 0, desc.Width, desc.Height});
     if (area.X < 0 || area.Y < 0 || !area.Width || !area.Height || uint64_t(area.X) + area.Width > desc.Width || uint64_t(area.Y) + area.Height > desc.Height) return std::nullopt;
     const auto validLoad = [](LoadAction value) { return value == LoadAction::DontCare || value == LoadAction::Load || value == LoadAction::Clear; };
@@ -279,12 +280,12 @@ std::pair<bool, std::string_view> ValidateTextureRegion(const TextureDescriptor&
 
 std::pair<bool, std::string_view> ValidateTransferLayout(
     const TextureDescriptor& texture, const TextureRegion2D& target, uint64_t capacity,
-    uint64_t offset, uint32_t rowPitch, uint32_t rowsPerImage, const DeviceLimits& limits) {
+    uint64_t offset, uint32_t rowPitch, uint32_t rowsPerImage, uint64_t placementAlignment, uint32_t pitchAlignment) {
     const auto block = GetTextureFormatBlockInfo(texture.Format);
     const uint64_t rowBytes = uint64_t{block.Columns(target.Width)} * block.BytesPerBlock;
-    if (offset % std::max(uint64_t{1}, limits.TextureDataPlacementAlignment) != 0 ||
+    if (offset % std::max(uint64_t{1}, placementAlignment) != 0 ||
         offset % block.BytesPerBlock != 0 || rowPitch < rowBytes || rowPitch % block.BytesPerBlock != 0 ||
-        rowPitch % std::max(1u, limits.TextureDataPitchAlignment) != 0)
+        rowPitch % std::max(1u, pitchAlignment) != 0)
         return {false, "Texture transfer buffer offset or row pitch is not aligned"};
     const uint32_t rows = block.Rows(target.Height);
     const uint32_t imageRows = rowsPerImage ? rowsPerImage : rows;
@@ -305,11 +306,11 @@ std::pair<bool, std::string_view> ValidateTextureUploadRegion(const TextureDescr
 
 std::pair<bool, std::string_view> ValidateBufferTextureCopyRegion(
     const BufferDescriptor& source, const TextureDescriptor& destination,
-    const BufferTextureCopyRegion& r, const DeviceLimits& limits) {
+    const BufferTextureCopyRegion& r, uint64_t placementAlignment, uint32_t pitchAlignment) {
     if (!source.Usage.HasFlag(BufferUse::CopySource)) return {false, "Region upload requires a copy source buffer"};
     auto status = ValidateTextureUploadRegion(destination, r.Destination);
     if (!status.first) return status;
-    return ValidateTransferLayout(destination, r.Destination, source.Size, r.SourceOffset, r.RowPitch, r.RowsPerImage, limits);
+    return ValidateTransferLayout(destination, r.Destination, source.Size, r.SourceOffset, r.RowPitch, r.RowsPerImage, placementAlignment, pitchAlignment);
 }
 
 std::pair<bool, std::string_view> ValidateTextureReadbackRegion(const TextureDescriptor& source, const TextureRegion2D& region) {
@@ -318,11 +319,11 @@ std::pair<bool, std::string_view> ValidateTextureReadbackRegion(const TextureDes
 
 std::pair<bool, std::string_view> ValidateTextureReadbackRegion(
     const TextureDescriptor& source, const BufferDescriptor& destination,
-    const TextureBufferCopyRegion& r, const DeviceLimits& limits) {
+    const TextureBufferCopyRegion& r, uint64_t placementAlignment, uint32_t pitchAlignment) {
     if (!destination.Usage.HasFlag(BufferUse::CopyDestination)) return {false, "Region readback requires a copy destination buffer"};
     auto status = ValidateTextureReadbackRegion(source, r.Source);
     if (!status.first) return status;
-    return ValidateTransferLayout(source, r.Source, destination.Size, r.DestinationOffset, r.RowPitch, r.RowsPerImage, limits);
+    return ValidateTransferLayout(source, r.Source, destination.Size, r.DestinationOffset, r.RowPitch, r.RowsPerImage, placementAlignment, pitchAlignment);
 }
 
 bool IsValidTextureSupportQuery(const TextureSupportQuery& query) noexcept {
@@ -349,8 +350,8 @@ bool BufferRangeFits(uint64_t bufferSize, BufferRange range) noexcept {
            (range.Size == BufferRange::All() || range.Size <= bufferSize - range.Offset);
 }
 
-bool IsValidBufferDescriptor(const BufferDescriptor& desc, const DeviceLimits& limits) noexcept {
-    return desc.Size && (!limits.MaxBufferSize || desc.Size <= limits.MaxBufferSize) && IsBufferMemoryUsageValid(desc);
+bool IsValidBufferDescriptor(const BufferDescriptor& desc, uint64_t maxBufferSize) noexcept {
+    return desc.Size && (!maxBufferSize || desc.Size <= maxBufferSize) && IsBufferMemoryUsageValid(desc);
 }
 
 bool IsBufferMemoryUsageValid(const BufferDescriptor& desc) noexcept {
@@ -369,7 +370,8 @@ bool IsBufferMemoryUsageValid(const BufferDescriptor& desc) noexcept {
 }
 
 namespace {
-std::pair<bool, string> ValidateTextureShape(const TextureDescriptor& desc, const DeviceLimits& limits) {
+std::pair<bool, string> ValidateTextureShape(
+    const TextureDescriptor& desc, uint32_t max1D, uint32_t max2D, uint32_t max3D, uint32_t maxArrayLayers) {
     if (desc.Memory != MemoryType::DeviceLocal || !ValidTextureHints(desc) || (desc.Hints & ~(ResourceHint::Dedicated | ResourceHint::Memoryless))) {
         return {false, "Incompatible texture memory, usage or allocation hint"};
     }
@@ -393,11 +395,10 @@ std::pair<bool, string> ValidateTextureShape(const TextureDescriptor& desc, cons
          desc.Usage.HasFlag(TextureUse::UnorderedAccess))) {
         return {false, "MSAA requires 2D/2DArray, MipLevels=1 and no UnorderedAccess usage"};
     }
-    const uint32_t dimensionLimit = is1D ? limits.MaxTexture1DDimension : is3D ? limits.MaxTexture3DDimension
-                                                                               : limits.MaxTexture2DDimension;
+    const uint32_t dimensionLimit = is1D ? max1D : is3D ? max3D : max2D;
     if (desc.Width > dimensionLimit || desc.Height > dimensionLimit ||
-        desc.DepthOrArraySize > (is3D ? limits.MaxTexture3DDimension : limits.MaxTextureArrayLayers)) {
-        return {false, "Extent or array layer count exceeds DeviceLimits"};
+        desc.DepthOrArraySize > (is3D ? max3D : maxArrayLayers)) {
+        return {false, "Extent or array layer count exceeds device limits"};
     }
     const uint32_t maxDimension = std::max({desc.Width, desc.Height, is3D ? desc.DepthOrArraySize : 1u});
     if (desc.MipLevels > static_cast<uint32_t>(std::bit_width(maxDimension))) {
@@ -407,25 +408,12 @@ std::pair<bool, string> ValidateTextureShape(const TextureDescriptor& desc, cons
 }
 }  // namespace
 
-std::pair<bool, string> ValidateTextureAllocation(
-    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
-    auto result = ValidateTextureShape(desc, capabilities.Limits);
-    if (!result.first) return result;
-    return ValidateTextureSupportLimits(desc, support);
-}
-
-std::pair<bool, string> ValidateTextureDescriptor(const TextureDescriptor& desc, const DeviceLimits& limits) {
+std::pair<bool, string> ValidateTextureDescriptor(
+    const TextureDescriptor& desc, uint32_t max1D, uint32_t max2D, uint32_t max3D, uint32_t maxArrayLayers) {
     if (!IsValidTextureSupportQuery({desc.Dim, desc.Format, desc.Usage})) {
         return {false, "Dimension, Format or Usage is invalid or incompatible"};
     }
-    return ValidateTextureShape(desc, limits);
-}
-
-std::pair<bool, string> ValidateTextureDescriptor(
-    const TextureDescriptor& desc, const GpuDeviceCapabilities& capabilities, const TextureSupport& support) {
-    auto result = ValidateTextureDescriptor(desc, capabilities.Limits);
-    if (!result.first) return result;
-    return ValidateTextureSupportLimits(desc, support);
+    return ValidateTextureShape(desc, max1D, max2D, max3D, maxArrayLayers);
 }
 
 std::pair<bool, string> ValidateTextureSupportLimits(const TextureDescriptor& desc, const TextureSupport& support) {
@@ -457,7 +445,12 @@ std::pair<bool, string> ValidateTextureSupportLimits(const TextureDescriptor& de
 }
 
 std::pair<bool, string> ValidateTextureDescriptor(const TextureDescriptor& desc, const Device& device) {
-    auto result = ValidateTextureDescriptor(desc, device.GetCapabilities().Limits);
+    auto result = ValidateTextureDescriptor(
+        desc,
+        device.GetCapability(capabilities::MaxTexture1DDimension),
+        device.GetCapability(capabilities::MaxTexture2DDimension),
+        device.GetCapability(capabilities::MaxTexture3DDimension),
+        device.GetCapability(capabilities::MaxTextureArrayLayers));
     if (!result.first) return result;
     return ValidateTextureSupportLimits(desc, device.QueryTextureSupport({desc.Dim, desc.Format, desc.Usage}));
 }

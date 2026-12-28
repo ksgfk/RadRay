@@ -4,6 +4,7 @@
 #include <span>
 #include <gtest/gtest.h>
 #include <radray/types.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 
 #include <radray/runtime/frame_scheduler.h>
@@ -69,7 +70,7 @@ TEST_P(TransientParameterPoolTest, DynamicUniformSlicesRespectDeviceAlignmentAnd
     auto first = AllocateDynamicUniform(arena, payload);
     auto second = AllocateDynamicUniform(arena, payload);
     ASSERT_TRUE(first && second);
-    EXPECT_EQ(second->Offset % std::max<uint64_t>(1, device.GetCapabilities().Limits.CBufferOffsetAlignment), 0u);
+    EXPECT_EQ(second->Offset % std::max<uint64_t>(1, device.GetCapability(gpu::capabilities::CBufferOffsetAlignment)), 0u);
     EXPECT_GE(second->Offset, first->Offset + first->ReservedSize);
     EXPECT_TRUE(std::equal(payload.begin(), payload.end(), second->Data.Get()));
     const gpu::BindingDescriptor descriptor{.BindingId = 2, .Kind = gpu::BindingKind::CBuffer, .Count = 2, .Stages = gpu::ShaderStage::Compute,

@@ -1,4 +1,5 @@
 #include <radray/gpu_impl/rhi_validation.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/enum_flags.h>
@@ -51,6 +52,82 @@ namespace {
 
 struct ObjectRecord;
 
+struct ValidationDeviceCaps {
+    uint64_t MaxBufferSize{0};
+    uint64_t MaxUniformBufferRange{0};
+    uint64_t MaxStorageBufferRange{0};
+    uint64_t BufferCopyOffsetAlignment{1};
+    uint64_t TextureDataPlacementAlignment{1};
+    uint32_t TextureDataPitchAlignment{1};
+    uint64_t CBufferOffsetAlignment{1};
+    uint64_t StorageBufferOffsetAlignment{1};
+    uint64_t TexelBufferOffsetAlignment{1};
+    uint32_t MaxTexture1DDimension{0};
+    uint32_t MaxTexture2DDimension{0};
+    uint32_t MaxTexture3DDimension{0};
+    uint32_t MaxTextureArrayLayers{0};
+    uint32_t MaxPushConstantBytes{0};
+    bool DescriptorIndexing{false};
+    float MaxSamplerAnisotropy{1.0f};
+    float MinSamplerLodBias{0.0f};
+    float MaxSamplerLodBias{0.0f};
+    bool SamplerAnisotropy{false};
+    bool SamplerAnisotropyPointMip{false};
+    bool SamplerMirrorClampToEdge{false};
+    bool SamplerFilterMinmax{false};
+    bool SamplerUnnormalizedCoordinates{false};
+    bool SamplerIntegerBorderColor{false};
+    uint32_t MaxColorAttachments{0};
+    uint32_t MaxVertexInputBindings{0};
+    bool NarrowQuadrilateralLines{false};
+    uint32_t MaxDrawIndirectCount{0};
+    bool IndirectDraw{false};
+    bool IndirectDrawCount{false};
+    bool IndirectDispatch{false};
+    bool IndependentDepthStencilTransitions{false};
+    bool TimestampQueries{false};
+    bool SupportsNativeTiledPass{false};
+};
+
+ValidationDeviceCaps ReadValidationCaps(const Device& device) noexcept {
+    ValidationDeviceCaps caps{};
+    caps.MaxBufferSize = device.GetCapability(capabilities::MaxBufferSize);
+    caps.MaxUniformBufferRange = device.GetCapability(capabilities::MaxUniformBufferRange);
+    caps.MaxStorageBufferRange = device.GetCapability(capabilities::MaxStorageBufferRange);
+    caps.BufferCopyOffsetAlignment = device.GetCapability(capabilities::BufferCopyOffsetAlignment);
+    caps.TextureDataPlacementAlignment = device.GetCapability(capabilities::TextureDataPlacementAlignment);
+    caps.TextureDataPitchAlignment = device.GetCapability(capabilities::TextureDataPitchAlignment);
+    caps.CBufferOffsetAlignment = device.GetCapability(capabilities::CBufferOffsetAlignment);
+    caps.StorageBufferOffsetAlignment = device.GetCapability(capabilities::StorageBufferOffsetAlignment);
+    caps.TexelBufferOffsetAlignment = device.GetCapability(capabilities::TexelBufferOffsetAlignment);
+    caps.MaxTexture1DDimension = device.GetCapability(capabilities::MaxTexture1DDimension);
+    caps.MaxTexture2DDimension = device.GetCapability(capabilities::MaxTexture2DDimension);
+    caps.MaxTexture3DDimension = device.GetCapability(capabilities::MaxTexture3DDimension);
+    caps.MaxTextureArrayLayers = device.GetCapability(capabilities::MaxTextureArrayLayers);
+    caps.MaxPushConstantBytes = device.GetCapability(capabilities::MaxPushConstantBytes);
+    caps.DescriptorIndexing = device.GetCapability(capabilities::DescriptorIndexing);
+    caps.MaxSamplerAnisotropy = device.GetCapability(capabilities::MaxSamplerAnisotropy);
+    caps.MinSamplerLodBias = device.GetCapability(capabilities::MinSamplerLodBias);
+    caps.MaxSamplerLodBias = device.GetCapability(capabilities::MaxSamplerLodBias);
+    caps.SamplerAnisotropy = device.GetCapability(capabilities::SamplerAnisotropy);
+    caps.SamplerAnisotropyPointMip = device.GetCapability(capabilities::SamplerAnisotropyPointMip);
+    caps.SamplerMirrorClampToEdge = device.GetCapability(capabilities::SamplerMirrorClampToEdge);
+    caps.SamplerFilterMinmax = device.GetCapability(capabilities::SamplerFilterMinmax);
+    caps.SamplerUnnormalizedCoordinates = device.GetCapability(capabilities::SamplerUnnormalizedCoordinates);
+    caps.SamplerIntegerBorderColor = device.GetCapability(capabilities::SamplerIntegerBorderColor);
+    caps.MaxColorAttachments = device.GetCapability(capabilities::MaxColorAttachments);
+    caps.MaxVertexInputBindings = device.GetCapability(capabilities::MaxVertexInputBindings);
+    caps.NarrowQuadrilateralLines = device.GetCapability(capabilities::NarrowQuadrilateralLines);
+    caps.MaxDrawIndirectCount = device.GetCapability(capabilities::MaxDrawIndirectCount);
+    caps.IndirectDraw = device.GetCapability(capabilities::IndirectDraw);
+    caps.IndirectDrawCount = device.GetCapability(capabilities::IndirectDrawCount);
+    caps.IndirectDispatch = device.GetCapability(capabilities::IndirectDispatch);
+    caps.IndependentDepthStencilTransitions = device.GetCapability(capabilities::IndependentDepthStencilTransitions);
+    caps.TimestampQueries = device.GetCapability(capabilities::TimestampQueries);
+    caps.SupportsNativeTiledPass = device.GetCapability(capabilities::SupportsNativeTiledPass);
+    return caps;
+}
+
 struct ValidationContext {
     // Backend-specific checks require the actual implementation. A proxy device may
     // expose the same public backend without owning native command or view objects.
@@ -63,6 +140,7 @@ struct ValidationContext {
     Nullable<vulkan::DeviceVulkan*> VulkanDevice{nullptr};
 #endif
     GpuValidationOptions Options;
+    ValidationDeviceCaps Caps{};
     mutable std::mutex Mutex;
     uint64_t NextObjectId{1};
     unordered_map<const GpuObject*, ObjectRecord*> Objects;
@@ -472,7 +550,7 @@ public:
                                                                                                                                                                                                      : BufferUse::Resource;
             if (!desc.Usage.HasFlag(usage) || !BufferRangeFits(desc.Size, range)) return Context->Reject(operation, "buffer binding usage or range is invalid");
             const auto size = RangeSize(desc, range);
-            const auto& limits = Context->NativeDevice->GetCapabilities().Limits;
+            const auto& limits = Context->Caps;
             if (texel) {
                 if (range.Offset % std::max(uint64_t{1}, limits.TexelBufferOffsetAlignment)) return Context->Reject(operation, "texel buffer offset is not aligned");
             } else if (kind == BindingKind::CBuffer) {
@@ -905,7 +983,7 @@ public:
                 return this->Context->Reject("BindShaderParameterSet", "dynamic buffer is unset");
             }
             const auto desc = buffer->Target->GetDesc();
-            const auto& limits = this->Context->NativeDevice->GetCapabilities().Limits;
+            const auto& limits = this->Context->Caps;
             const auto alignment = expected.Kind == BindingKind::CBuffer ? limits.CBufferOffsetAlignment : limits.StorageBufferOffsetAlignment;
             if (offset->Offset % std::max(uint64_t{1}, alignment) || offset->Offset > desc.Size - buffer->Range.Offset ||
                 RangeSize(desc, buffer->Range) > desc.Size - buffer->Range.Offset - offset->Offset) {
@@ -1082,7 +1160,7 @@ public:
         }
         InlineVector<VertexBufferBinding, 8> nativeBindings;
         uint32_t low = std::numeric_limits<uint32_t>::max(), high = 0;
-        const auto maximum = Context->NativeDevice->GetCapabilities().Limits.MaxVertexInputBindings;
+        const auto maximum = Context->Caps.MaxVertexInputBindings;
         for (const auto& binding : bindings) {
             const auto native = Lookup(*Context, binding.View.Target, "BindVertexBuffers");
             if (!CheckStage(bool(native))) return;
@@ -1164,8 +1242,8 @@ public:
     void DrawIndexedIndirectCount(Buffer* argumentBuffer, uint64_t argumentOffset, Buffer* countBuffer, uint64_t countOffset, uint32_t maxDrawCount) noexcept override {
         constexpr auto operation = "DrawIndexedIndirectCount";
         if (!DrawReady(operation, true)) return;
-        const auto& caps = Context->NativeDevice->GetCapabilities();
-        if (!caps.Features.IndirectDrawCount || maxDrawCount > caps.Limits.MaxDrawIndirectCount) {
+        const auto& caps = Context->Caps;
+        if (!caps.IndirectDrawCount || maxDrawCount > caps.MaxDrawIndirectCount) {
             CheckStage(Context->Reject(operation, "unsupported counted draw or maximum exceeds the device limit"));
             return;
         }
@@ -1180,7 +1258,7 @@ public:
     void RecordIndirect(Buffer* buffer, uint64_t offset, uint32_t count, bool indexed) noexcept {
         const auto operation = indexed ? "DrawIndexedIndirect" : "DrawIndirect";
         if (!DrawReady(operation, indexed)) return;
-        if (!Context->NativeDevice->GetCapabilities().Features.IndirectDraw) {
+        if (!Context->Caps.IndirectDraw) {
             CheckStage(Context->Reject(operation, "indirect draws are unsupported"));
             return;
         }
@@ -1235,7 +1313,7 @@ public:
     }
     void DispatchIndirect(Buffer* buffer, uint64_t offset) noexcept override {
         if (!DispatchReady("DispatchIndirect")) return;
-        if (!Context->NativeDevice->GetCapabilities().Features.IndirectDispatch) {
+        if (!Context->Caps.IndirectDispatch) {
             Context->Reject("DispatchIndirect", "indirect dispatch is unsupported");
             return;
         }
@@ -1287,7 +1365,7 @@ Nullable<unique_ptr<GraphicsCommandEncoder>> CommandBufferValidation::BeginRende
 std::optional<AttachmentSignature> ConvertRenderScope(
     const ValidationContext& context, std::string_view operation, RenderPassBeginDescriptor& scope,
     InlineVector<RenderPassColorAttachment, 8>& colors) noexcept {
-    if (scope.Colors.size() > context.NativeDevice->GetCapabilities().Limits.MaxColorAttachments) {
+    if (scope.Colors.size() > context.Caps.MaxColorAttachments) {
         context.Reject(operation, "too many color attachments");
         return std::nullopt;
     }
@@ -1428,7 +1506,7 @@ void CommandBufferValidation::ResourceBarrier(std::span<const ResourceBarrierDes
             if (!range) return false;
             const auto allAspects = GetTextureFormatAspects(desc.Format);
             if (allAspects.HasFlag(TextureAspect::Stencil) && range->Aspects != allAspects &&
-                !Context->NativeDevice->GetCapabilities().Features.IndependentDepthStencilTransitions) return false;
+                !Context->Caps.IndependentDepthStencilTransitions) return false;
             for (const auto layout : {before.Layout, after.Layout}) {
                 if ((layout == TextureLayout::DepthReadStencilWrite || layout == TextureLayout::DepthWriteStencilRead) &&
                     (!allAspects.HasFlag(TextureAspect::Stencil) || range->Aspects != allAspects)) return false;
@@ -1482,7 +1560,7 @@ void CommandBufferValidation::CopyBufferToBuffer(Buffer* dst, uint64_t dstOffset
     const auto source = Lookup(*Context, src, "CopyBufferToBuffer");
     if (!source) return;
     const auto d = dst->GetDesc(), s = src->GetDesc();
-    const auto alignment = std::max<uint64_t>(1, Context->NativeDevice->GetCapabilities().Limits.BufferCopyOffsetAlignment);
+    const auto alignment = std::max<uint64_t>(1, Context->Caps.BufferCopyOffsetAlignment);
     if (!d.Usage.HasFlag(BufferUse::CopyDestination) || !s.Usage.HasFlag(BufferUse::CopySource) || !RangeFits(d.Size, dstOffset, size) || !RangeFits(s.Size, srcOffset, size) || dstOffset % alignment || srcOffset % alignment || (dst == src && dstOffset < srcOffset + size && srcOffset < dstOffset + size)) {
         Context->Reject("CopyBufferToBuffer", "copy usage, alignment, overlap, or range is invalid");
         return;
@@ -1515,7 +1593,9 @@ bool CommandBufferValidation::CopyTextureToBufferRegion(const TextureToBufferCop
     const auto destination = Lookup(*Context, desc.Destination, "CopyTextureToBufferRegion");
     if (!destination) return false;
     const auto texture = desc.Source->GetDesc();
-    const auto [valid, reason] = ValidateTextureReadbackRegion(texture, desc.Destination->GetDesc(), desc.Region, Context->NativeDevice->GetCapabilities().Limits);
+    const auto [valid, reason] = ValidateTextureReadbackRegion(
+        texture, desc.Destination->GetDesc(), desc.Region,
+        Context->Caps.TextureDataPlacementAlignment, Context->Caps.TextureDataPitchAlignment);
     if (!valid) return Context->Reject("CopyTextureToBufferRegion", reason);
     if (!ValidateTransferQueue(texture, desc.Region.Source, desc.Region.DestinationOffset, "CopyTextureToBufferRegion")) return false;
     if (!Real()->CopyTextureToBufferRegion({source.Get(), destination.Get(), desc.Region})) return false;
@@ -1530,7 +1610,9 @@ bool CommandBufferValidation::CopyBufferToTextureRegion(const BufferToTextureCop
     if (!source) return false;
     const auto destination = Lookup(*Context, desc.Destination, "CopyBufferToTextureRegion");
     if (!destination) return false;
-    const auto [valid, reason] = ValidateBufferTextureCopyRegion(desc.Source->GetDesc(), desc.Destination->GetDesc(), desc.Region, Context->NativeDevice->GetCapabilities().Limits);
+    const auto [valid, reason] = ValidateBufferTextureCopyRegion(
+        desc.Source->GetDesc(), desc.Destination->GetDesc(), desc.Region,
+        Context->Caps.TextureDataPlacementAlignment, Context->Caps.TextureDataPitchAlignment);
     if (!valid) return Context->Reject("CopyBufferToTextureRegion", reason);
     if (!ValidateTransferQueue(desc.Destination->GetDesc(), desc.Region.Destination, desc.Region.SourceOffset, "CopyBufferToTextureRegion")) return false;
     if (!Real()->CopyBufferToTextureRegion({source.Get(), destination.Get(), desc.Region})) return false;
@@ -1566,7 +1648,7 @@ bool CommandBufferValidation::ValidateTextureBufferCopy(Texture* texture, Subres
         return true;
     }
 #endif
-    const auto& limits = Context->NativeDevice->GetCapabilities().Limits;
+    const auto& limits = Context->Caps;
     auto placement = std::max<uint64_t>(1, limits.TextureDataPlacementAlignment);
     auto pitch = std::max<uint64_t>(1, limits.TextureDataPitchAlignment);
     auto block = GetTextureFormatBlockInfo(t.Format);
@@ -1787,7 +1869,7 @@ Nullable<unique_ptr<TextureView>> CreateValidatedTextureView(const shared_ptr<Va
     const auto normalized = NormalizeSubresourceRange(target, range);
     const bool input = desc.Usage == TextureViewUsage::PixelLocal;
     if (!normalized || NativeDimension(desc.Dim) != NativeDimension(target.Dim) ||
-        (input && !context->NativeDevice->GetCapabilities().Features.SupportsNativeTiledPass) ||
+        (input && !context->Caps.SupportsNativeTiledPass) ||
         (!input && desc.PixelLocalLayout != TextureLayout::Undefined)) {
         context->Reject("CreateTextureView", "invalid texture view dimension, format, usage, or range");
         return nullptr;
@@ -2270,7 +2352,7 @@ private:
 
     std::optional<ExternalError> CheckBuffer(std::string_view operation, const BufferDescriptor& desc, ExternalMemoryHandleType type) const noexcept {
         if (!ValidEnum(type) || desc.Memory != MemoryType::DeviceLocal ||
-            !IsValidBufferDescriptor(desc, _context->NativeDevice->GetCapabilities().Limits))
+            !IsValidBufferDescriptor(desc, _context->Caps.MaxBufferSize))
             return Reject(operation, "invalid external buffer descriptor or handle type");
         return std::nullopt;
     }
@@ -2278,7 +2360,9 @@ private:
     std::optional<ExternalError> CheckTexture(std::string_view operation, const TextureDescriptor& desc, ExternalMemoryHandleType type) const noexcept {
         if (!ValidEnum(type) || desc.Hints.HasFlag(ResourceHint::Memoryless))
             return Reject(operation, "invalid handle type or memoryless external texture");
-        const auto [valid, reason] = ValidateTextureDescriptor(desc, _context->NativeDevice->GetCapabilities().Limits);
+        const auto [valid, reason] = ValidateTextureDescriptor(
+            desc, _context->Caps.MaxTexture1DDimension, _context->Caps.MaxTexture2DDimension,
+            _context->Caps.MaxTexture3DDimension, _context->Caps.MaxTextureArrayLayers);
         if (!valid) return Reject(operation, reason);
         return std::nullopt;
     }
@@ -2300,7 +2384,7 @@ private:
             } else if (const auto* texture = std::get_if<ExternalTextureBarrier>(&barrier)) {
                 const auto native = Lookup(*_context, texture->Target, operation);
                 if (!native) return false;
-                const auto range = NormalizeExternalTextureRange(native->GetDesc(), texture->Range, _context->NativeDevice->GetCapabilities().Features);
+                const auto range = NormalizeExternalTextureRange(native->GetDesc(), texture->Range, _context->Caps.IndependentDepthStencilTransitions);
                 if (!range) return _context->Reject(operation, "invalid texture subresource range or aspects");
                 converted.emplace_back(ExternalTextureBarrier{native.Get(), *range});
             } else {
@@ -2419,6 +2503,10 @@ public:
         }
         return _context->NativeDevice->QueryExtension(name);
     }
+    CapabilityValue QueryCapability(std::string_view name) const noexcept override {
+        if (!Ready("QueryCapability")) _context->Fatal("QueryCapability", "cannot query a destroyed device");
+        return _context->NativeDevice->QueryCapability(name);
+    }
     const GpuDeviceCapabilities& GetCapabilities() const noexcept override {
         if (!Ready("GetCapabilities")) _context->Fatal("GetCapabilities", "cannot query a destroyed device");
         return _capabilities;
@@ -2478,7 +2566,7 @@ public:
     }
     Nullable<unique_ptr<QueryPool>> CreateQueryPool(const QueryPoolDescriptor& desc) noexcept override {
         if (!Ready("CreateQueryPool")) return nullptr;
-        if (!desc.Count || desc.Type != QueryType::Timestamp || !GetCapabilities().Features.TimestampQueries) {
+        if (!desc.Count || desc.Type != QueryType::Timestamp || !_context->Caps.TimestampQueries) {
             _context->Reject("CreateQueryPool", "invalid or unsupported query pool descriptor");
             return nullptr;
         }
@@ -2488,7 +2576,7 @@ public:
     }
     Nullable<unique_ptr<Buffer>> CreateBuffer(const BufferDescriptor& desc) noexcept override {
         if (!Ready("CreateBuffer")) return nullptr;
-        if (!IsValidBufferDescriptor(desc, GetCapabilities().Limits)) {
+        if (!IsValidBufferDescriptor(desc, _context->Caps.MaxBufferSize)) {
             _context->Reject("CreateBuffer", "invalid buffer size, memory, usage or hints");
             return nullptr;
         }
@@ -2498,9 +2586,13 @@ public:
     }
     Nullable<unique_ptr<Texture>> CreateTexture(const TextureDescriptor& desc) noexcept override {
         if (!Ready("CreateTexture")) return nullptr;
-        const auto [valid, reason] = ValidateTextureDescriptor(desc, *_context->NativeDevice);
-        if (!valid) {
-            _context->Reject("CreateTexture", reason);
+        const auto [valid, reason] = ValidateTextureDescriptor(
+            desc, _context->Caps.MaxTexture1DDimension, _context->Caps.MaxTexture2DDimension,
+            _context->Caps.MaxTexture3DDimension, _context->Caps.MaxTextureArrayLayers);
+        const auto finalResult = valid ? ValidateTextureSupportLimits(desc, _context->NativeDevice->QueryTextureSupport({desc.Dim, desc.Format, desc.Usage}))
+                                       : std::pair<bool, string>{false, reason};
+        if (!finalResult.first) {
+            _context->Reject("CreateTexture", finalResult.second);
             return nullptr;
         }
         auto result = _context->NativeDevice->CreateTexture(desc);
@@ -2537,7 +2629,7 @@ public:
             }
             const bool partiallyBound = binding.Flags.HasFlag(BindingFlag::PartiallyBound);
             const bool variableCount = binding.Flags.HasFlag(BindingFlag::VariableCount);
-            if ((partiallyBound || variableCount) && !GetCapabilities().Features.DescriptorIndexing) {
+            if ((partiallyBound || variableCount) && !_context->Caps.DescriptorIndexing) {
                 _context->Reject("CreateBindingGroupLayout", "bindless descriptor flags require DescriptorIndexing");
                 return nullptr;
             }
@@ -2610,7 +2702,7 @@ public:
         }
         for (const auto& push : desc.PushConstants) {
             if (!pushIds.insert(push.PushId).second || !IsValidPushConstantRange(push, GetBackend()) ||
-                (!dx && uint64_t{push.Vulkan->Offset} + push.Size > GetCapabilities().Limits.MaxPushConstantBytes)) {
+                (!dx && uint64_t{push.Vulkan->Offset} + push.Size > _context->Caps.MaxPushConstantBytes)) {
                 _context->Reject("CreatePipelineLayout", "invalid push constant ID, mapping, stages or range");
                 return nullptr;
             }
@@ -2705,7 +2797,7 @@ public:
                 _context->Reject("CreateGraphicsPipelineState", "invalid vertex step mode");
                 return nullptr;
             }
-        if (!desc.VS || !ValidateVertexInputState(desc.VertexInput) || !ValidEnum(desc.Primitive.Topology) || !ValidEnum(desc.Primitive.Cull) || !ValidEnum(desc.Primitive.FaceClockwise) || !ValidEnum(desc.Primitive.Poly) || (desc.Primitive.StripIndexFormat && (desc.Primitive.Topology != PrimitiveTopology::TriangleStrip && desc.Primitive.Topology != PrimitiveTopology::LineStrip)) || desc.ColorTargets.size() > GetCapabilities().Limits.MaxColorAttachments || (!std::has_single_bit(desc.MultiSample.Count) || desc.MultiSample.Count > 64)) {
+        if (!desc.VS || !ValidateVertexInputState(desc.VertexInput) || !ValidEnum(desc.Primitive.Topology) || !ValidEnum(desc.Primitive.Cull) || !ValidEnum(desc.Primitive.FaceClockwise) || !ValidEnum(desc.Primitive.Poly) || (desc.Primitive.StripIndexFormat && (desc.Primitive.Topology != PrimitiveTopology::TriangleStrip && desc.Primitive.Topology != PrimitiveTopology::LineStrip)) || desc.ColorTargets.size() > _context->Caps.MaxColorAttachments || (!std::has_single_bit(desc.MultiSample.Count) || desc.MultiSample.Count > 64)) {
             _context->Reject("CreateGraphicsPipelineState", "invalid vertex input, primitive, attachment count, or sample count");
             return nullptr;
         }
@@ -2713,7 +2805,7 @@ public:
             _context->Reject("CreateGraphicsPipelineState", "invalid line rasterization mode");
             return nullptr;
         }
-        if (GetBackend() == GpuBackend::D3D12 && desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !GetCapabilities().Features.NarrowQuadrilateralLines) {
+        if (GetBackend() == GpuBackend::D3D12 && desc.Primitive.LineRasterization == LineRasterizationMode::RectangularNarrow && !_context->Caps.NarrowQuadrilateralLines) {
             _context->Reject("CreateGraphicsPipelineState", "narrow quadrilateral line rasterization is unsupported");
             return nullptr;
         }
@@ -2764,7 +2856,7 @@ public:
         };
         if (!shaderEntry(converted.VS, ShaderStage::Vertex) || !shaderEntry(converted.PS, ShaderStage::Pixel)) return nullptr;
         for (const auto& buffer : desc.VertexInput.Buffers)
-            if (buffer.Binding >= GetCapabilities().Limits.MaxVertexInputBindings) {
+            if (buffer.Binding >= _context->Caps.MaxVertexInputBindings) {
                 _context->Reject("CreateGraphicsPipelineState", "vertex input slot exceeds device limits");
                 return nullptr;
             }
@@ -2823,15 +2915,14 @@ public:
     bool ValidateSampler(const SamplerDescriptor& desc) const noexcept {
         if (!IsValidSamplerDescriptor(desc))
             return _context->Reject("CreateSampler", "invalid sampler modes, LOD range or unnormalized coordinates");
-        const auto& caps = _context->NativeDevice->GetCapabilities();
-        const auto& features = caps.Features;
-        if (desc.MipLodBias < caps.Limits.MinSamplerLodBias || desc.MipLodBias > caps.Limits.MaxSamplerLodBias ||
-            (desc.AnisotropyClamp > 1 && (!features.SamplerAnisotropy || desc.AnisotropyClamp > caps.Limits.MaxSamplerAnisotropy)) ||
-            (desc.AnisotropyClamp > 1 && desc.MipmapFilter == FilterMode::Nearest && !features.SamplerAnisotropyPointMip) ||
-            (desc.Reduction != SamplerReductionMode::WeightedAverage && !features.SamplerFilterMinmax) ||
-            (desc.UnnormalizedCoordinates && !features.SamplerUnnormalizedCoordinates) ||
-            ((static_cast<uint32_t>(desc.BorderColor) & 1u) && !features.SamplerIntegerBorderColor) ||
-            ((desc.AddressS == AddressMode::MirrorClampToEdge || desc.AddressT == AddressMode::MirrorClampToEdge || desc.AddressR == AddressMode::MirrorClampToEdge) && !features.SamplerMirrorClampToEdge))
+        const auto& caps = _context->Caps;
+        if (desc.MipLodBias < caps.MinSamplerLodBias || desc.MipLodBias > caps.MaxSamplerLodBias ||
+            (desc.AnisotropyClamp > 1 && (!caps.SamplerAnisotropy || desc.AnisotropyClamp > caps.MaxSamplerAnisotropy)) ||
+            (desc.AnisotropyClamp > 1 && desc.MipmapFilter == FilterMode::Nearest && !caps.SamplerAnisotropyPointMip) ||
+            (desc.Reduction != SamplerReductionMode::WeightedAverage && !caps.SamplerFilterMinmax) ||
+            (desc.UnnormalizedCoordinates && !caps.SamplerUnnormalizedCoordinates) ||
+            ((static_cast<uint32_t>(desc.BorderColor) & 1u) && !caps.SamplerIntegerBorderColor) ||
+            ((desc.AddressS == AddressMode::MirrorClampToEdge || desc.AddressT == AddressMode::MirrorClampToEdge || desc.AddressR == AddressMode::MirrorClampToEdge) && !caps.SamplerMirrorClampToEdge))
             return _context->Reject("CreateSampler", "sampler exceeds backend device capabilities");
 
         return true;
@@ -2906,6 +2997,9 @@ Nullable<shared_ptr<Device>> CreateValidationDevice(shared_ptr<Device> device, c
     context->VulkanDevice = dynamic_cast<vulkan::DeviceVulkan*>(device.get());
 #endif
     context->NativeDevice = std::move(device);
+    if (context->NativeDevice) {
+        context->Caps = ReadValidationCaps(*context->NativeDevice);
+    }
     context->Options = options;
     return make_shared<DeviceValidation>(std::move(context));
 }

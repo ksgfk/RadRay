@@ -470,7 +470,7 @@ ExternalResult<ExternalDeviceIdentity> ExternalResourceVulkan::GetDeviceIdentity
     return VulkanExternalPlatformOps::Identity(_device);
 }
 ExternalSupport ExternalResourceVulkan::QueryBufferSupport(const BufferDescriptor& desc, const ExternalResourceDescriptor& external) const noexcept {
-    if (desc.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(desc, _device->GetCapabilities().Limits)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
+    if (desc.Memory != MemoryType::DeviceLocal || !IsValidBufferDescriptor(desc, _device->ExtProperties.Vulkan11.maxMemoryAllocationSize)) return {false, false, {"External buffers require valid DeviceLocal usage"}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
     if (!VulkanExternalPlatformOps::MemoryHandleType(external.HandleType) || !_device->ExternalMemory)
@@ -483,7 +483,10 @@ ExternalSupport ExternalResourceVulkan::QueryBufferSupport(const BufferDescripto
 }
 ExternalSupport ExternalResourceVulkan::QueryTextureSupport(const TextureDescriptor& desc, const ExternalTextureDescriptor& external) const noexcept {
     if (desc.Hints.HasFlag(ResourceHint::Memoryless)) return {false, false, {"Memoryless textures cannot be shared"}};
-    auto [valid, reason] = ValidateTextureDescriptor(desc, _device->GetCapabilities().Limits);
+    const auto& limits = _device->Properties.limits;
+    auto [valid, reason] = ValidateTextureDescriptor(
+        desc, limits.maxImageDimension1D, limits.maxImageDimension2D,
+        limits.maxImageDimension3D, limits.maxImageArrayLayers);
     if (!valid) return {false, false, {std::move(reason)}};
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return {false, false, *error};
@@ -527,7 +530,7 @@ ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::CreateExportableBuffe
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("CreateExportableBuffer", *error, params);
     uint64_t size = desc.Size;
     if (desc.Usage.HasFlag(BufferUse::CBuffer)) {
-        const uint64_t alignment = std::max<uint64_t>(256, _device->GetCapabilities().Limits.CBufferOffsetAlignment);
+        const uint64_t alignment = std::max<uint64_t>(256, _device->Properties.limits.minUniformBufferOffsetAlignment);
         if (size > std::numeric_limits<uint64_t>::max() - (alignment - 1)) return Fail("CreateExportableBuffer", {"Aligned buffer size would overflow uint64_t"}, params);
         size = (size + alignment - 1) / alignment * alignment;
     }
@@ -594,8 +597,9 @@ ExternalResult<ExternalFenceExport> ExternalResourceVulkan::ExportFence(Fence* f
 }
 ExternalResult<unique_ptr<Buffer>> ExternalResourceVulkan::ImportBuffer(BorrowedExternalHandle handle, const ExternalBufferInfo& info) noexcept {
     const auto params = radray::format("handleType={} size={} nativeSize={} usage={}", radray::gpu::detail::ExternalHandleName(info.HandleType), info.Descriptor.Size, info.NativeSize, info.Descriptor.Usage);
+    const uint64_t maxBufferSize = _device->ExtProperties.Vulkan11.maxMemoryAllocationSize;
     if (info.NativeSize < info.Descriptor.Size ||
-        (_device->GetCapabilities().Limits.MaxBufferSize && info.NativeSize > _device->GetCapabilities().Limits.MaxBufferSize))
+        (maxBufferSize && info.NativeSize > maxBufferSize))
         return Fail("ImportBuffer", {"Invalid exported native buffer size"}, params);
     const auto identity = GetDeviceIdentity();
     if (const auto* error = std::get_if<ExternalError>(&identity)) return Fail("ImportBuffer", *error, params);

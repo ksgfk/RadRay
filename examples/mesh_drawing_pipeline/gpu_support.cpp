@@ -7,6 +7,7 @@
 #include <radray/basic_math.h>
 #include <radray/file.h>
 #include <radray/image_data.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/logger.h>
 #include <radray/scope_guard.h>
 
@@ -109,7 +110,7 @@ bool GpuFrameResources::Initialize(const GpuResources& shared) {
     Width = shared.Width;
     Height = shared.Height;
     auto& device = shared.Device->GetDevice();
-    RowPitch = Align(uint64_t{Width} * 4, std::max<uint64_t>(1, device.GetCapabilities().Limits.TextureDataPitchAlignment));
+    RowPitch = Align(uint64_t{Width} * 4, std::max<uint64_t>(1, device.GetCapability(gpu::capabilities::TextureDataPitchAlignment)));
     Readback = device.CreateBuffer({.Size = RowPitch * Height, .Memory = gpu::MemoryType::HostReadBack, .Usage = gpu::BufferUse::CopyDestination | gpu::BufferUse::MapRead});
     if (!Readback) return false;
     auto layout = shared.PassGroupLayout;

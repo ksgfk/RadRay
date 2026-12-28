@@ -14,6 +14,7 @@
 #include <radray/viewport.h>
 #include <radray/types.h>
 #include <radray/gpu/external_resource.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/vulkan_extension.h>
@@ -323,6 +324,7 @@ public:
     bool Lost{false};
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::D3D12; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view) noexcept override;
+    gpu::CapabilityValue QueryCapability(std::string_view name) const noexcept override { return CapabilitiesTable.Query(name); }
     const gpu::GpuDeviceCapabilities& GetCapabilities() const noexcept override { return Capabilities; }
     gpu::GpuMemoryBudget Budget{};
     gpu::GpuMemoryBudget QueryMemoryBudget() const noexcept override;
@@ -371,6 +373,7 @@ public:
 
     FakeQueue Queue;
     gpu::GpuDeviceCapabilities Capabilities{};
+    gpu::CapabilityTable CapabilitiesTable;
     FakeTiledPassExtension Tiled{*this};
     std::function<void()> OnAllocatorReset;
     bool FailCommandBuffers{false};

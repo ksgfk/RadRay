@@ -380,6 +380,7 @@ public:
 
     Nullable<DeviceExtension*> QueryExtension(std::string_view name) noexcept override;
 
+    CapabilityValue QueryCapability(std::string_view name) const noexcept override;
     const GpuDeviceCapabilities& GetCapabilities() const noexcept override;
     GpuMemoryBudget QueryMemoryBudget() const noexcept override;
 

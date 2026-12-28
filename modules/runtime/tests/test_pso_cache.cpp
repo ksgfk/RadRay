@@ -2,6 +2,7 @@
 #include <radray/gpu_impl/rhi_validation.h>
 #include <gtest/gtest.h>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/runtime/gpu_pipeline_layout.h>
 #include <radray/runtime/pipeline_layout_registry.h>
 #include <radray/runtime/pso_cache.h>
@@ -140,7 +141,7 @@ TEST(GraphicsPipelineValidation, RejectsUnsupportedAndInvalidLineRasterization) 
     EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
     EXPECT_NE(diagnostic.find("unsupported"), string::npos);
     diagnostic.clear();
-    native->Capabilities.Features.NarrowQuadrilateralLines = true;
+    native->CapabilitiesTable.Set(gpu::capabilities::NarrowQuadrilateralLines, true);
     desc.Primitive.LineRasterization = static_cast<gpu::LineRasterizationMode>(-1);
     EXPECT_FALSE(device->CreateGraphicsPipelineState(desc));
     EXPECT_NE(diagnostic.find("invalid line rasterization"), string::npos);

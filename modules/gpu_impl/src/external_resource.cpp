@@ -8,12 +8,12 @@
 
 namespace radray::gpu::detail {
 std::optional<SubresourceRange> NormalizeExternalTextureRange(
-    const TextureDescriptor& desc, SubresourceRange range, const DeviceFeatures& features) noexcept {
+    const TextureDescriptor& desc, SubresourceRange range, bool independentDepthStencilTransitions) noexcept {
     const auto normalized = NormalizeSubresourceRange(desc, range);
     if (!normalized) return std::nullopt;
     const auto aspects = GetTextureFormatAspects(desc.Format);
     if (aspects.HasFlag(TextureAspect::Stencil) && normalized->Aspects != aspects &&
-        !features.IndependentDepthStencilTransitions) return std::nullopt;
+        !independentDepthStencilTransitions) return std::nullopt;
     return normalized;
 }
 

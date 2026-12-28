@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <radray/logger.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/external_resource.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
@@ -510,7 +511,7 @@ TEST_F(RDGExecutionTest, MergesRasterAttachmentsFoldsActionsAndHoistsLaterConsta
 TEST(RDG, PersistentMappedBufferAcceptsGraphWritesInEitherImportOrder) {
     FakeGpu gpu;
     gpu.Device->EnableHostBuffers = true;
-    gpu.Device->Capabilities.Limits.HostCoherentAtomSize = 64;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::HostCoherentAtomSize, 64);
     size_t maps = 0;
     gpu.Device->OnMap = [&] { ++maps; };
     gpu.Device->FailMaps = true;
@@ -790,8 +791,8 @@ TEST_F(RDGExecutionTest, PartialClearsKeepPreviousMipsAndBindExactAttachmentRang
 
 TEST_F(RDGExecutionTest, SubresourceViewsUseTheirTextureOwnersAndReleaseRawImportsAtWaitIdle) {
     _device->EnableTextures = true;
-    _device->Capabilities.Limits.MaxTexture2DDimension = 32;
-    _device->Capabilities.Limits.MaxTextureArrayLayers = 1;
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 32);
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 1);
     auto desc = ColorDescriptor();
     desc.MipLevels = 2;
     ProbeTexture raw{desc};
@@ -859,7 +860,7 @@ TEST(RDG, RejectsOverlappingDirectUploads) {
 TEST(RDG, ValidatesColorLimitsAndAttachmentCellsAtCompileTime) {
     const auto compile = [](uint32_t limit, SubresourceRange first, SubresourceRange second) {
         FakeGpu gpu;
-        gpu.Device->Capabilities.Limits.MaxColorAttachments = limit;
+        gpu.Device->CapabilitiesTable.Set(gpu::capabilities::MaxColorAttachments, limit);
         auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
         RDGBuilder graph{scheduler->BeginFrame()};
         auto desc = ColorDescriptor();
@@ -1982,7 +1983,7 @@ TEST_F(RDGExecutionTest, PixelLocalCopiesSelectedArraySliceBeforeClearAndPreserv
 }
 
 TEST_F(RDGExecutionTest, ExplicitViewsSelectSnapshotAndCoupledDepthSlice) {
-    _device->Capabilities.Features.IndependentDepthStencilTransitions = false;
+    _device->CapabilitiesTable.Set(gpu::capabilities::IndependentDepthStencilTransitions, false);
     auto desc = ColorDescriptor();
     desc.Dim = TextureDimension::Dim2DArray;
     desc.DepthOrArraySize = 3;
@@ -2525,7 +2526,7 @@ TEST(RenderGraphFramePipeline, DeviceLossEndsOnlyStartedRecordingAndSkipsFrameTi
         SCOPED_TRACE(::testing::Message() << "lose on Begin=" << scenario.LoseOnBegin << ", pass result=" << scenario.PassResult);
         auto device = make_shared<LossTestDevice>();
         device->LoseOnBegin = scenario.LoseOnBegin;
-        device->Capabilities.Features.TimestampQueries = true;
+        device->CapabilitiesTable.Set(gpu::capabilities::TimestampQueries, true);
         device->Queue.TimestampBits = 64;
         device->EnableHostBuffers = true;
         DeviceContext context{device, &device->Queue};
@@ -2585,7 +2586,7 @@ TEST(RenderGraphFramePipeline, RequiredTextureAllocationSeparatesDeviceLossFromH
 TEST(RenderGraphFramePipeline, OptionalTimingAllocationFailureOnHealthyDeviceStillSubmits) {
     auto device = make_shared<FakeDevice>();
     device->Queue.TimestampBits = 64;
-    device->Capabilities.Features.TimestampQueries = true;
+    device->CapabilitiesTable.Set(gpu::capabilities::TimestampQueries, true);
     DeviceContext context{device, &device->Queue};
     auto pipeline = make_unique<LossTestPipeline>(context);
     auto* runner = pipeline.get();
@@ -2642,6 +2643,7 @@ TEST(RenderGraphFramePipeline, FailedSubmissionDropsPendingProfilingBeforeReusin
 TEST(RenderGraphFramePipeline, EachSubmittedSlotRetiresOnceIncludingLoss) {
     auto device = make_shared<LossTestDevice>();
     DeviceContext context{device, &device->Queue};
+    device->CapabilitiesTable.Set(gpu::capabilities::TimestampQueries, true);
     auto pipeline = make_unique<LossTestPipeline>(context);
     auto* runner = pipeline.get();
     runner->Setup = [](RDGBuilder&) {};
@@ -2654,7 +2656,6 @@ TEST(RenderGraphFramePipeline, EachSubmittedSlotRetiresOnceIncludingLoss) {
     scheduler->WaitIdle();
     ASSERT_TRUE(submit(RDGGpuProfilingMode::FrameOnly, 4));
     scheduler->WaitIdle();
-    device->Capabilities.Features.TimestampQueries = true;
     device->Queue.TimestampBits = 64;
     ASSERT_TRUE(submit(RDGGpuProfilingMode::FrameOnly, 5));
     scheduler->WaitIdle();
@@ -2712,8 +2713,8 @@ TEST(RDG, ValidatedQueueRejectsUnrecordedCommandsAndPropagatesNativeLoss) {
 TEST(RenderGraphFramePipeline, RejectedNativeSubmissionDoesNotPublishPersistentState) {
     auto device = make_shared<FakeDevice>();
     device->EnableTextures = true;
-    device->Capabilities.Limits.MaxTexture2DDimension = 4;
-    device->Capabilities.Limits.MaxTextureArrayLayers = 1;
+    device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 4);
+    device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 1);
     DeviceContext context{device, &device->Queue};
     auto texture = GpuTexture::Create(*device, {.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4,
         .ArrayLayers = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::CopyDestination}).Unwrap();
@@ -3140,7 +3141,7 @@ TEST_F(RDGExecutionTest, ExternalOwnershipRespectsIndependentAndCoupledDepthSten
     ProbeTexture texture{desc};
     for (bool separate : {false, true}) {
         SCOPED_TRACE(separate);
-        _device->Capabilities.Features.IndependentDepthStencilTransitions = separate;
+        _device->CapabilitiesTable.Set(gpu::capabilities::IndependentDepthStencilTransitions, separate);
         _trace = {};
         _setup = [&](RDGBuilder& graph) {
             const auto t = graph.ImportTexture({.Target = &texture, .InitialState = TextureSyncState::Common(), .FinalState = TextureSyncState::Common(), .Ownership = {true, true}});
@@ -3537,7 +3538,7 @@ TEST(RDG, InvalidAcquiredFrameFailsCompilation) {
 
 TEST(RDG, LoweredTiledInputsRequireSampledImportsAndDefinedContents) {
     FakeGpu gpu;
-    gpu.Device->Capabilities.Limits.MaxColorAttachments = 8;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::MaxColorAttachments, 8);
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     auto& slot = scheduler->BeginFrame();
     auto source = ColorDescriptor();
@@ -3566,7 +3567,7 @@ TEST(RDG, LoweredTiledInputsRequireSampledImportsAndDefinedContents) {
 }
 
 TEST_F(RDGExecutionTest, TiledLoweringPreservesIntermediateAttachmentsAndRemapsInputSlots) {
-    _device->Capabilities.Limits.MaxColorAttachments = 8;
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxColorAttachments, 8);
     auto desc = ColorDescriptor();
     desc.Usage = TextureUse::RenderTarget | TextureUse::PixelLocal;
     desc.Hints = ResourceHint::Memoryless;
@@ -3736,7 +3737,7 @@ TEST_F(RDGExecutionTest, DeadBorrowAndGeneratorNeverPrepareOrAllocate) {
 }
 
 TEST_F(RDGExecutionTest, ActualDynamicSizeReservesPaddingAndSharesPhysicalReadState) {
-    _device->Capabilities.Limits.CBufferOffsetAlignment = 256;
+    _device->CapabilitiesTable.Set(gpu::capabilities::CBufferOffsetAlignment, 256);
     RDGBufferSlice constants, vertices;
     uint32_t layouts = 0, writes = 0;
     struct Generator {
@@ -3779,7 +3780,7 @@ TEST_F(RDGExecutionTest, ActualDynamicSizeReservesPaddingAndSharesPhysicalReadSt
 
 TEST_F(RDGExecutionTest, UploadCommandsAndCopyOnlySlicesShareStagingPage) {
     auto& slot = _scheduler->BeginFrame();
-    _device->Capabilities.Limits.BufferCopyOffsetAlignment = 4;
+    _device->CapabilitiesTable.Set(gpu::capabilities::BufferCopyOffsetAlignment, 4);
     _device->Capabilities.Memory.HostVisibleDeviceLocalBytes = 4096;
     auto constraints = _context.GetRDGConstraints();
     constraints.BufferCopyAlignment = 6;
@@ -3997,8 +3998,8 @@ TEST_F(RDGExecutionTest, FailedTextureUploadClosesBatchAndSkipsRemainingWork) {
 
 TEST_F(RDGExecutionTest, OwnedImportRetainsTargetImmediatelyAndOnlySubmissionPublishesState) {
     _device->EnableTextures = true;
-    _device->Capabilities.Limits.MaxTexture2DDimension = 4096;
-    _device->Capabilities.Limits.MaxTextureArrayLayers = 2048;
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 4096);
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 2048);
     auto owner = GpuTexture::Create(*_device, {.Width = 2, .Height = 2, .Format = TextureFormat::RGBA8_UNORM}).Unwrap();
     auto* resource = owner.Get();
     _setup = [&](RDGBuilder& graph) {
@@ -4061,8 +4062,8 @@ TEST_F(RDGExecutionTest, GeneratorSizeFailurePreventsRecordAndStatePublication) 
 
 TEST_F(RDGExecutionTest, FailedRecordingDoesNotPublishPersistentTextureState) {
     _device->EnableTextures = true;
-    _device->Capabilities.Limits.MaxTexture2DDimension = 4096;
-    _device->Capabilities.Limits.MaxTextureArrayLayers = 2048;
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 4096);
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 2048);
     auto texture = GpuTexture::Create(*_device, {.Width = 2, .Height = 2, .Format = TextureFormat::RGBA8_UNORM}).Unwrap();
     _setup = [&](RDGBuilder& graph) {
         const auto image = graph.ImportPersistentOwned(texture);
@@ -4080,8 +4081,8 @@ TEST(RDGPersistentState, AbandonedRecordingKeepsCreationStateUntilLaterSubmissio
     Probe trace;
     auto device = make_shared<ProbeDevice>(trace);
     device->EnableTextures = true;
-    device->Capabilities.Limits.MaxTexture2DDimension = 4096;
-    device->Capabilities.Limits.MaxTextureArrayLayers = 2048;
+    device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 4096);
+    device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 2048);
     DeviceContext context{device, &device->Queue};
     RDGTransientResourcePool pool{*device};
     StagingBufferPool staging{*device, 64};
@@ -4368,7 +4369,7 @@ TEST_F(RDGExecutionTest, AttachmentSliceOverloadsConfigureSingleMipColorDepthAnd
 
 TEST(RDG, DefaultBuilderInheritsDeviceMaxBufferSizeConstraint) {
     FakeGpu gpu;
-    gpu.Device->Capabilities.Limits.MaxBufferSize = 1024;
+    gpu.Device->CapabilitiesTable.Set(gpu::capabilities::MaxBufferSize, 1024);
     auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<CallbackPipeline>(), 1).Unwrap();
     const auto compileWithSize = [&](bool explicitConstraints, uint64_t size) {
         auto& slot = scheduler->BeginFrame();
@@ -4396,7 +4397,7 @@ TEST(RDG, DefaultBuilderInheritsDeviceMaxBufferSizeConstraint) {
 }
 
 TEST_F(RDGExecutionTest, DynamicIndirectBufferAlignsToFourBytesAfterOneByteVertexSlice) {
-    _device->Capabilities.Limits.BufferCopyOffsetAlignment = 1;
+    _device->CapabilitiesTable.Set(gpu::capabilities::BufferCopyOffsetAlignment, 1);
     const array<byte, 1> vertexByte{byte{0x11}};
     const array<byte, sizeof(DrawIndexedIndirectArguments)> indirectBytes{};
     RDGBufferSlice vertexSlice{}, indirectSlice{};
@@ -4669,8 +4670,8 @@ TEST_F(RDGExecutionTest, GeneratedSourceSupportsSboFallbackAndDestroysExactlyOnc
 
 TEST_F(RDGExecutionTest, DefaultShaderReadViewMatchesMultiMipDefaultViewWhileUavAndAttachmentsStaySingleMip) {
     _device->EnableTextures = true;
-    _device->Capabilities.Limits.MaxTexture2DDimension = 4096;
-    _device->Capabilities.Limits.MaxTextureArrayLayers = 2048;
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTexture2DDimension, 4096);
+    _device->CapabilitiesTable.Set(gpu::capabilities::MaxTextureArrayLayers, 2048);
     auto persistentColor = GpuTexture::Create(*_device, {.Dim = TextureDimension::Dim2D,
                                                         .Width = 16,
                                                         .Height = 16,
@@ -4779,7 +4780,7 @@ TEST(RDGTransientPool, EvictsUnusedResourcesAndViewsAfterEightFramesAndBucketsBu
 
     RDGTransientResourcePool pool{device};
     // 1. Default FakeDevice has MaxBufferSize == 0 (unlimited): 200 B and 240 B reuse the same 256 B bucket.
-    ASSERT_EQ(device.GetCapabilities().Limits.MaxBufferSize, 0u);
+    ASSERT_EQ(device.GetCapability(gpu::capabilities::MaxBufferSize), 0u);
     pool.BeginFrame();
     const auto buf200 = pool.AcquireBuffer({.Size = 200, .Memory = MemoryType::DeviceLocal, .Usage = BufferUse::CopyDestination | BufferUse::Resource});
     ASSERT_TRUE(buf200.Buffer);
@@ -4862,8 +4863,8 @@ TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMa
             }
         }
         void SetupGraph(RDGBuilder& graph, FrameSlot& slot) noexcept override {
-            const auto& caps = slot.GetDevice().GetCapabilities();
-            const bool deviceCanDrawIndirect = caps.Features.IndirectDraw && caps.Limits.MaxDrawIndirectCount >= 1;
+            const bool deviceCanDrawIndirect = slot.GetDevice().GetCapability(gpu::capabilities::IndirectDraw) &&
+                                               slot.GetDevice().GetCapability(gpu::capabilities::MaxDrawIndirectCount) >= 1;
             const auto color = graph.CreateTexture(ColorDescriptor());
             if (!deviceCanDrawIndirect) {
                 struct PassData {
@@ -4903,9 +4904,9 @@ TEST(RDG, DeviceLevelIndirectFallbackSkipsIndirectBuffersWhenUnsupportedOrZeroMa
     for (const auto [indirectFeature, maxIndirectCount] : array{std::pair{false, 16u}, std::pair{true, 0u}}) {
         Probe trace;
         auto device = make_shared<ProbeDevice>(trace);
-        device->Capabilities.Features.IndirectDraw = indirectFeature;
-        device->Capabilities.Limits.MaxDrawIndirectCount = maxIndirectCount;
-        device->Capabilities.Limits.MaxBufferSize = 64;
+        device->CapabilitiesTable.Set(gpu::capabilities::IndirectDraw, indirectFeature);
+        device->CapabilitiesTable.Set(gpu::capabilities::MaxDrawIndirectCount, maxIndirectCount);
+        device->CapabilitiesTable.Set(gpu::capabilities::MaxBufferSize, 64);
         DeviceContext context{device, &device->Queue};
         auto pipeOwner = make_unique<FallbackPipeline>(context, cmd);
         auto* pipe = pipeOwner.get();

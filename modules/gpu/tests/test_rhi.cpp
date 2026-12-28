@@ -1,5 +1,6 @@
 #include <concepts>
 
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 
@@ -118,6 +119,52 @@ TEST(GpuContract, SwapChainEnumerationsPreserveWireValuesAndFormatting) {
     const auto flags = SwapChainFlag::Vsync | SwapChainFlag::Waitable;
     EXPECT_FALSE(flags.HasFlag(SwapChainFlag::AllowTearing));
     EXPECT_EQ((flags & SwapChainFlag::Waitable).value(), static_cast<uint32_t>(SwapChainFlag::Waitable));
+}
+
+TEST(GpuContract, CapabilityValueAndTableRoundTripAndRejectMismatches) {
+    static_assert(sizeof(CapabilityValue) == 16);
+    static_assert(std::is_standard_layout_v<CapabilityValue>);
+    static_assert(std::is_trivially_copyable_v<CapabilityValue>);
+
+    EXPECT_FALSE(CapabilityValue{});
+    EXPECT_FALSE(CapabilityValue{}.TryAs<bool>().has_value());
+    EXPECT_EQ(CapabilityValue{}.ValueOr<uint32_t>(7), 7u);
+
+    const auto b = CapabilityValue::From(true);
+    EXPECT_TRUE(b);
+    EXPECT_EQ(b.TryAs<bool>(), std::optional<bool>{true});
+    EXPECT_FALSE(b.TryAs<uint64_t>().has_value());
+
+    const auto u = CapabilityValue::From<uint64_t>(uint64_t{std::numeric_limits<uint32_t>::max()} + 1);
+    EXPECT_EQ(u.TryAs<uint64_t>(), std::optional<uint64_t>{uint64_t{std::numeric_limits<uint32_t>::max()} + 1});
+    EXPECT_FALSE(u.TryAs<uint32_t>().has_value());
+    EXPECT_FALSE(u.TryAs<int64_t>().has_value());
+
+    const auto s = CapabilityValue::From<int32_t>(-42);
+    EXPECT_EQ(s.TryAs<int32_t>(), std::optional<int32_t>{-42});
+    EXPECT_FALSE(s.TryAs<uint32_t>().has_value());
+    EXPECT_FALSE(CapabilityValue::From<int64_t>(-200).TryAs<int8_t>().has_value());
+
+    const auto f = CapabilityValue::From<float>(2.5f);
+    EXPECT_EQ(f.TryAs<float>(), std::optional<float>{2.5f});
+    EXPECT_EQ(f.TryAs<double>(), std::optional<double>{2.5});
+    EXPECT_FALSE(f.TryAs<uint32_t>().has_value());
+
+    const ResolveModes modes = ResolveMode::Average | ResolveMode::Min;
+    const auto mask = CapabilityValue::From(modes);
+    EXPECT_EQ(mask.TryAs<ResolveModes>(), std::optional<ResolveModes>{modes});
+    EXPECT_FALSE(mask.TryAs<bool>().has_value());
+
+    CapabilityTable table;
+    EXPECT_EQ(table.Get(capabilities::BufferCopyOffsetAlignment), 1u);
+    table.Set(capabilities::MaxBufferSize, 1024);  // Checks literal int -> uint64_t deduction.
+    table.Set(capabilities::DepthResolveModes, modes);
+    EXPECT_EQ(table.Get(capabilities::MaxBufferSize), 1024u);
+    EXPECT_EQ(table.Get(capabilities::DepthResolveModes), modes);
+    EXPECT_EQ(table.Query(string{"radray.gpu.cap.max_buffer_size"}).TryAs<uint64_t>(), std::optional<uint64_t>{1024});
+    table.Set(capabilities::MaxBufferSize, 4096);
+    EXPECT_EQ(table.Get(capabilities::MaxBufferSize), 4096u);
+    EXPECT_FALSE(table.Query("radray.gpu.cap.nonexistent"));
 }
 
 }  // namespace radray::gpu
