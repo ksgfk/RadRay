@@ -1287,11 +1287,17 @@ Nullable<unique_ptr<Buffer>> DeviceD3D12::CreateBuffer(const BufferDescriptor& d
         return nullptr;
     }
     auto result = make_unique<BufferD3D12>(this, std::move(buffer), std::move(allocRes));
-    result->HeapType = allocDesc.HeapType;
-    const bool visible = allocDesc.HeapType != D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_HEAP_TYPE actualHeapType = allocDesc.HeapType;
+    D3D12_HEAP_PROPERTIES heapProps{};
+    if (SUCCEEDED(result->Buf->GetHeapProperties(&heapProps, nullptr)) &&
+        heapProps.Type != D3D12_HEAP_TYPE_CUSTOM) {
+        actualHeapType = heapProps.Type;
+    }
+    result->HeapType = actualHeapType;
+    const bool visible = actualHeapType != D3D12_HEAP_TYPE_DEFAULT;
     result->Properties = {
-        !visible || allocDesc.HeapType == D3D12_HEAP_TYPE_GPU_UPLOAD || Features.UMA(),
-        visible, visible, visible && (allocDesc.HeapType == D3D12_HEAP_TYPE_READBACK || Features.CacheCoherentUMA())};
+        !visible || actualHeapType == D3D12_HEAP_TYPE_GPU_UPLOAD || Features.UMA(),
+        visible, visible, visible && (actualHeapType == D3D12_HEAP_TYPE_READBACK || Features.CacheCoherentUMA())};
     result->Memory = desc.Memory;
     result->Usage = desc.Usage;
     result->Hints = desc.Hints;
