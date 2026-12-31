@@ -221,6 +221,10 @@ public:
     gpu::SwapChainResultCode Sleep(gpu::SwapChain*, std::optional<uint64_t>) noexcept override;
     void SetMarker(gpu::SwapChain*, uint64_t, gpu::LatencyMarker) noexcept override;
     size_t GetTimings(gpu::SwapChain*, std::span<gpu::LatencyTimingSample>) noexcept override;
+    bool SetSleepMode(gpu::NativeLatencySwapChain, const gpu::LatencySleepMode&) noexcept override;
+    gpu::SwapChainResultCode Sleep(gpu::NativeLatencySwapChain, std::optional<uint64_t>) noexcept override;
+    void SetMarker(gpu::NativeLatencySwapChain, uint64_t, gpu::LatencyMarker) noexcept override;
+    size_t GetTimings(gpu::NativeLatencySwapChain, std::span<gpu::LatencyTimingSample>) noexcept override;
 
 private:
     TestSurface& _surface;
@@ -237,6 +241,10 @@ gpu::SwapChainResultCode TestLatency::Sleep(gpu::SwapChain*, std::optional<uint6
 }
 void TestLatency::SetMarker(gpu::SwapChain*, uint64_t, gpu::LatencyMarker) noexcept {}
 size_t TestLatency::GetTimings(gpu::SwapChain*, std::span<gpu::LatencyTimingSample>) noexcept { return 0; }
+bool TestLatency::SetSleepMode(gpu::NativeLatencySwapChain, const gpu::LatencySleepMode&) noexcept { return false; }
+gpu::SwapChainResultCode TestLatency::Sleep(gpu::NativeLatencySwapChain, std::optional<uint64_t>) noexcept { return gpu::SwapChainResultCode::Unsupported; }
+void TestLatency::SetMarker(gpu::NativeLatencySwapChain, uint64_t, gpu::LatencyMarker) noexcept {}
+size_t TestLatency::GetTimings(gpu::NativeLatencySwapChain, std::span<gpu::LatencyTimingSample>) noexcept { return 0; }
 
 class SurfaceDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
 public:

@@ -2411,9 +2411,14 @@ public:
     SwapChainResultCode Sleep(SwapChain* chain, std::optional<uint64_t> timeoutNs) noexcept override;
     void SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarker marker) noexcept override;
     size_t GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept override;
+    bool SetSleepMode(NativeLatencySwapChain chain, const LatencySleepMode& mode) noexcept override;
+    SwapChainResultCode Sleep(NativeLatencySwapChain chain, std::optional<uint64_t> timeoutNs) noexcept override;
+    void SetMarker(NativeLatencySwapChain chain, uint64_t frameId, LatencyMarker marker) noexcept override;
+    size_t GetTimings(NativeLatencySwapChain chain, std::span<LatencyTimingSample> out) noexcept override;
 
 private:
     Nullable<SwapChain*> Chain(SwapChain* chain) const noexcept;
+    bool Ready(NativeLatencySwapChain chain) const noexcept;
     shared_ptr<ValidationContext> _context;
     LowLatencyExtension* _native;
 };
@@ -2445,6 +2450,29 @@ void LowLatencyExtensionValidation::SetMarker(SwapChain* chain, uint64_t frameId
 size_t LowLatencyExtensionValidation::GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept {
     auto native = Chain(chain);
     return native && !out.empty() ? _native->GetTimings(native.Get(), out) : 0;
+}
+
+bool LowLatencyExtensionValidation::Ready(NativeLatencySwapChain chain) const noexcept {
+    if (!_context->NativeDevice->IsValid() || _context->NativeDevice->IsDeviceLost()) return false;
+    return chain.Handle || _context->NativeDevice->GetBackend() == GpuBackend::D3D12 || _context->Reject("LowLatency", "missing native swap chain");
+}
+bool LowLatencyExtensionValidation::SetSleepMode(NativeLatencySwapChain chain, const LatencySleepMode& mode) noexcept {
+    return Ready(chain) && _native->SetSleepMode(chain, mode);
+}
+SwapChainResultCode LowLatencyExtensionValidation::Sleep(NativeLatencySwapChain chain, std::optional<uint64_t> timeoutNs) noexcept {
+    if (_context->NativeDevice->IsDeviceLost()) return SwapChainResultCode::DeviceLost;
+    return Ready(chain) ? _native->Sleep(chain, timeoutNs) : SwapChainResultCode::InvalidArgument;
+}
+void LowLatencyExtensionValidation::SetMarker(NativeLatencySwapChain chain, uint64_t frameId, LatencyMarker marker) noexcept {
+    if (!Ready(chain)) return;
+    if (!frameId || !EnumContains(marker)) {
+        _context->Reject("SetMarker", "invalid latency frame ID or marker");
+        return;
+    }
+    _native->SetMarker(chain, frameId, marker);
+}
+size_t LowLatencyExtensionValidation::GetTimings(NativeLatencySwapChain chain, std::span<LatencyTimingSample> out) noexcept {
+    return Ready(chain) && !out.empty() ? _native->GetTimings(chain, out) : 0;
 }
 
 class DeviceValidation final : public Device {

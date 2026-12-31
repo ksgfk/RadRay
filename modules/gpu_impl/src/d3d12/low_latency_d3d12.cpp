@@ -22,6 +22,10 @@ public:
     SwapChainResultCode Sleep(SwapChain* chain, std::optional<uint64_t> timeoutNs) noexcept override;
     void SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarker marker) noexcept override;
     size_t GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept override;
+    bool SetSleepMode(NativeLatencySwapChain, const LatencySleepMode& mode) noexcept override;
+    SwapChainResultCode Sleep(NativeLatencySwapChain, std::optional<uint64_t> timeoutNs) noexcept override;
+    void SetMarker(NativeLatencySwapChain, uint64_t frameId, LatencyMarker marker) noexcept override;
+    size_t GetTimings(NativeLatencySwapChain, std::span<LatencyTimingSample> out) noexcept override;
 
 private:
     DeviceD3D12* _device;
@@ -32,7 +36,12 @@ private:
 LowLatencyD3D12::LowLatencyD3D12(DeviceD3D12* device, unique_ptr<nvapi::NvapiLoader> loader, ReflexFunctions functions) noexcept
     : _device(device), _loader(std::move(loader)), _functions(functions) {}
 
-bool LowLatencyD3D12::SetSleepMode(SwapChain*, const LatencySleepMode& mode) noexcept {
+bool LowLatencyD3D12::SetSleepMode(SwapChain*, const LatencySleepMode& mode) noexcept { return SetSleepMode(NativeLatencySwapChain{}, mode); }
+SwapChainResultCode LowLatencyD3D12::Sleep(SwapChain*, std::optional<uint64_t> timeoutNs) noexcept { return Sleep(NativeLatencySwapChain{}, timeoutNs); }
+void LowLatencyD3D12::SetMarker(SwapChain*, uint64_t id, LatencyMarker marker) noexcept { SetMarker(NativeLatencySwapChain{}, id, marker); }
+size_t LowLatencyD3D12::GetTimings(SwapChain*, std::span<LatencyTimingSample> out) noexcept { return GetTimings(NativeLatencySwapChain{}, out); }
+
+bool LowLatencyD3D12::SetSleepMode(NativeLatencySwapChain, const LatencySleepMode& mode) noexcept {
     if (_device->IsDeviceLost()) return false;
     NV_SET_SLEEP_MODE_PARAMS params{};
     params.version = NV_SET_SLEEP_MODE_PARAMS_VER;
@@ -42,12 +51,12 @@ bool LowLatencyD3D12::SetSleepMode(SwapChain*, const LatencySleepMode& mode) noe
     return _functions.SetMode(_device->Device.Get(), &params) == NVAPI_OK;
 }
 
-SwapChainResultCode LowLatencyD3D12::Sleep(SwapChain*, std::optional<uint64_t>) noexcept {
+SwapChainResultCode LowLatencyD3D12::Sleep(NativeLatencySwapChain, std::optional<uint64_t>) noexcept {
     if (_device->IsDeviceLost()) return SwapChainResultCode::DeviceLost;
     return _functions.Sleep(_device->Device.Get()) == NVAPI_OK ? SwapChainResultCode::Ok : SwapChainResultCode::Error;
 }
 
-void LowLatencyD3D12::SetMarker(SwapChain*, uint64_t frameId, LatencyMarker marker) noexcept {
+void LowLatencyD3D12::SetMarker(NativeLatencySwapChain, uint64_t frameId, LatencyMarker marker) noexcept {
     if (_device->IsDeviceLost()) return;
     NV_LATENCY_MARKER_PARAMS params{};
     params.version = NV_LATENCY_MARKER_PARAMS_VER;
@@ -56,7 +65,7 @@ void LowLatencyD3D12::SetMarker(SwapChain*, uint64_t frameId, LatencyMarker mark
     _functions.Mark(_device->Device.Get(), &params);
 }
 
-size_t LowLatencyD3D12::GetTimings(SwapChain*, std::span<LatencyTimingSample> out) noexcept {
+size_t LowLatencyD3D12::GetTimings(NativeLatencySwapChain, std::span<LatencyTimingSample> out) noexcept {
     if (_device->IsDeviceLost() || out.empty()) return 0;
     NV_LATENCY_RESULT_PARAMS params{};
     params.version = NV_LATENCY_RESULT_PARAMS_VER;

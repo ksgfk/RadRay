@@ -16,6 +16,7 @@
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #include "../src/vk/vulkan_wsi.h"
+#include "../src/vk/low_latency_vulkan.h"
 #if defined(RADRAY_PLATFORM_WINDOWS)
 #include <radray/gpu_impl/rhi_validation.h>
 #include <radray/win32_headers.h>
@@ -42,6 +43,48 @@ TEST(VulkanSwapChainFormat, SemanticFormatsRequireTheMatchingChannelOrderAndColo
     EXPECT_EQ(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G10_16BIT, supported), TextureFormat::RGBA16_FLOAT);
     const VkSurfaceFormatKHR reversed[]{{VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     EXPECT_FALSE(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_10BIT, reversed));
+}
+
+TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
+    struct Probe {
+        VkResult Wait{VK_TIMEOUT};
+        uint64_t Signals{}, Destroys{};
+    } probe;
+    vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+    vulkan::DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&probe)};
+    device.OwnsNative = false;
+    device.EnabledFeatures.Vulkan12.timelineSemaphore = VK_TRUE;
+    device.Ftb.vkSetLatencySleepModeNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV*) { return VK_SUCCESS; };
+    device.Ftb.vkCreateSemaphore = +[](VkDevice d, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* out) {
+        *out = reinterpret_cast<VkSemaphore>(d);
+        return VK_SUCCESS;
+    };
+    device.Ftb.vkLatencySleepNV = +[](VkDevice d, VkSwapchainKHR, const VkLatencySleepInfoNV* info) {
+        EXPECT_EQ(info->value, ++reinterpret_cast<Probe*>(d)->Signals);
+        return VK_SUCCESS;
+    };
+    device.Ftb.vkWaitSemaphores = +[](VkDevice d, const VkSemaphoreWaitInfo*, uint64_t) { return reinterpret_cast<Probe*>(d)->Wait; };
+    device.Ftb.vkDestroySemaphore = +[](VkDevice d, VkSemaphore, const VkAllocationCallbacks*) { ++reinterpret_cast<Probe*>(d)->Destroys; };
+    device.Ftb.vkDeviceWaitIdle = +[](VkDevice) { return VK_ERROR_DEVICE_LOST; };
+    {
+        vulkan::LowLatencyVulkan latency{&device};
+        const NativeLatencySwapChain a{1}, b{2};
+        EXPECT_FALSE(latency.SetSleepMode(NativeLatencySwapChain{}, {}));
+        ASSERT_TRUE(latency.SetSleepMode(a, {.Enabled = true}));
+        EXPECT_EQ(latency.Sleep(a, 1), SwapChainResultCode::NotReady);
+        EXPECT_EQ(latency.Sleep(a, 1), SwapChainResultCode::NotReady);
+        EXPECT_EQ(probe.Signals, 1u);
+        EXPECT_FALSE(latency.SetSleepMode(a, {}));
+        EXPECT_FALSE(latency.SetSleepMode(b, {.Enabled = true}));
+        probe.Wait = VK_SUCCESS;
+        ASSERT_TRUE(latency.SetSleepMode(a, {}));
+        ASSERT_TRUE(latency.SetSleepMode(b, {.Enabled = true}));
+        EXPECT_EQ(latency.Sleep(b, 1), SwapChainResultCode::Ok);
+        probe.Wait = VK_ERROR_DEVICE_LOST;
+        EXPECT_EQ(latency.Sleep(b, 1), SwapChainResultCode::DeviceLost);
+        EXPECT_EQ(probe.Signals, 3u);
+    }
+    EXPECT_EQ(probe.Destroys, 1u);
 }
 
 TEST(VulkanDeviceLoss, FrozenTimelineAndSingleIdleBeforeNativeDestruction) {
