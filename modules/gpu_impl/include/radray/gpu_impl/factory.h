@@ -12,6 +12,7 @@ namespace radray::gpu {
 
 Nullable<shared_ptr<Device>> CreateDevice(const DeviceDescriptor& desc, const GpuValidationOptions& validation = {});
 Nullable<InstanceVulkan*> InitVulkanEnv(const VulkanInstanceDescriptor& desc);
+Nullable<InstanceVulkan*> BorrowVulkanEnv(const VulkanBorrowedInstanceDescriptor& desc);
 void ShutdownVulkanEnv() noexcept;
 bool IsVulkanSurfaceSupported(const InstanceVulkan& instance, uint32_t physicalDeviceIndex,
                               uint32_t queueFamilyIndex, const NativeSurfaceHandle& surface) noexcept;

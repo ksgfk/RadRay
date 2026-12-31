@@ -546,7 +546,7 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
     auto& queue = *CastVkObject(Desc.PresentQueue);
     VkResult vr;
     {
-        std::lock_guard lock{queue.Mutex};
+        std::lock_guard lock{*queue.Mutex};
         vr = Device->Ftb.vkQueuePresentKHR(queue.Queue, &present);
     }
     Device->MarkDeviceLost(vr, "vkQueuePresentKHR");

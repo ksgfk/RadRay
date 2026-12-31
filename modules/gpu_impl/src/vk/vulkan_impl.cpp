@@ -365,7 +365,7 @@ std::optional<uint32_t> InstanceVulkanImpl::SelectHighPerformancePhysicalDevice(
 }
 
 bool InstanceVulkanImpl::IsValidationEnabled() const noexcept {
-    return DebugMessenger != VK_NULL_HANDLE && std::find(Layers.begin(), Layers.end(), "VK_LAYER_KHRONOS_validation") != Layers.end();
+    return (!OwnsNative || DebugMessenger != VK_NULL_HANDLE) && std::find(Layers.begin(), Layers.end(), "VK_LAYER_KHRONOS_validation") != Layers.end();
 }
 
 const VkAllocationCallbacks* InstanceVulkanImpl::GetAllocationCallbacks() const noexcept {
@@ -383,7 +383,7 @@ void InstanceVulkanImpl::DestroyImpl() noexcept {
     LogUserData = nullptr;
     if (Instance != nullptr) {
         const VkAllocationCallbacks* allocCbPtr = this->GetAllocationCallbacks();
-        vkDestroyInstance(Instance, allocCbPtr);
+        if (OwnsNative) vkDestroyInstance(Instance, allocCbPtr);
         Instance = nullptr;
     }
 }
@@ -2467,11 +2467,35 @@ void DeviceVulkan::DestroyImpl() noexcept {
         i.clear();
     }
     if (Device != VK_NULL_HANDLE) {
-        Ftb.vkDestroyDevice(Device, this->GetAllocationCallbacks());
+        if (OwnsNative)
+            Ftb.vkDestroyDevice(Device, this->GetAllocationCallbacks());
+        else
+            Instance->BorrowedDeviceActive = false;
         Device = VK_NULL_HANDLE;
     }
     PhysicalDevice = VK_NULL_HANDLE;
     Instance = nullptr;
+}
+
+Nullable<InstanceVulkanImpl*> BorrowVulkanEnvImpl(const VulkanBorrowedInstanceDescriptor& desc) {
+    if (g_vkInstance || !desc.Instance || !desc.GetInstanceProcAddr) return nullptr;
+    vector<string> extensions;
+    for (auto name : desc.EnabledExtensions) extensions.emplace_back(name);
+    vector<string> layers;
+    if (desc.ValidationEnabled) layers.emplace_back("VK_LAYER_KHRONOS_validation");
+    auto instance = static_cast<VkInstance>(desc.Instance);
+    auto result = make_unique<InstanceVulkanImpl>(instance, std::nullopt, std::move(extensions), std::move(layers));
+    result->OwnsNative = false;
+    result->LogCallback = desc.LogCallback;
+    result->LogUserData = desc.LogUserData;
+    volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(desc.GetInstanceProcAddr));
+    volkLoadInstanceOnly(instance);
+    if (!vkGetDeviceProcAddr || !vkGetPhysicalDeviceProperties2 || !vkGetPhysicalDeviceFeatures2 || !vkEnumeratePhysicalDevices) {
+        volkFinalize();
+        return nullptr;
+    }
+    g_vkInstance = std::move(result);
+    return g_vkInstance.Get();
 }
 
 Nullable<InstanceVulkanImpl*> InitVulkanEnvImpl(const VulkanInstanceDescriptor& desc) {
@@ -2713,6 +2737,10 @@ Nullable<InstanceVulkanImpl*> InitVulkanEnvImpl(const VulkanInstanceDescriptor& 
 }
 
 void ShutdownVulkanEnvImpl() noexcept {
+    if (g_vkInstance && g_vkInstance->BorrowedDeviceActive) {
+        RADRAY_ERR_LOG("Release the borrowed device before Vulkan shutdown");
+        return;
+    }
     g_vkInstance = nullptr;
     volkFinalize();
 }
@@ -2777,10 +2805,16 @@ VkResult EnableCalibratedTimestamps(VkPhysicalDevice physical, std::span<VkExten
     return error;
 }
 
+Nullable<shared_ptr<DeviceVulkan>> InitializeDeviceVulkan(
+    shared_ptr<DeviceVulkan> deviceR, const PhysicalDeviceInfoVulkan& selectPhyDevice,
+    std::span<const VulkanBorrowedQueueDescriptor> queuesToWrap, std::span<const VkQueueFamilyProperties> queueFamilyProps,
+    const unordered_set<string>& needExts, std::span<const VkExtensionProperties> available,
+    const DeviceFeaturesVulkan& supportedFeatures, const FeatureSelectionVulkan& selection,
+    const PresentationFeaturesVulkan& presentation, const ExtPropertiesVulkan& extProperties, VkResult timestampDomainResult);
 }  // namespace
 
 Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescriptor& desc, const FeatureRequestsVulkan& requestedFeatures) {
-    if (!g_vkInstance.HasValue()) {
+    if (!g_vkInstance.HasValue() || !g_vkInstance->OwnsNative) {
         RADRAY_ERR_LOG("vk env not init");
         return nullptr;
     }
@@ -2965,6 +2999,10 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     deviceInfo.ppEnabledExtensionNames = deviceExts.data();
     enabledChain.ApplyTo(deviceInfo);
 
+    vector<VulkanBorrowedQueueDescriptor> queuesToWrap;
+    for (const auto& request : queueRequests)
+        for (auto index : request.QueueIndices)
+            queuesToWrap.push_back({request.RawType, nullptr, index.Family, index.IndexInFamily});
     VkDevice device = VK_NULL_HANDLE;
     VkResult deviceCreateResult = VK_ERROR_UNKNOWN;
     uint32_t exceptionCode = 0;
@@ -2986,6 +3024,83 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         g_vkInstance.Get(),
         selectPhyDevice.Device,
         device);
+    return InitializeDeviceVulkan(std::move(deviceR), selectPhyDevice, queuesToWrap, queueFamilyProps, needExts, deviceExtsAvailable,
+                                  supportedFeatures, selection, presentation, *extProperties, timestampDomainResult);
+}
+
+Nullable<shared_ptr<DeviceVulkan>> BorrowDeviceVulkan(const VulkanBorrowedDeviceDescriptor& desc) {
+    if (!g_vkInstance || g_vkInstance->OwnsNative || g_vkInstance->BorrowedDeviceActive || !desc.Device || !desc.PhysicalDevice ||
+        desc.Queues.empty() || !desc.Features.TimelineSemaphore) return nullptr;
+    const auto physical = static_cast<VkPhysicalDevice>(desc.PhysicalDevice);
+    const auto devices = _EnumeratePhysicalDeviceInfos(g_vkInstance->Instance, false);
+    if (!devices) return nullptr;
+    const auto it = std::ranges::find(*devices, physical, &PhysicalDeviceInfoVulkan::Device);
+    if (it == devices->end() || it->Properties.apiVersion < VK_API_VERSION_1_2) return nullptr;
+    vector<VkQueueFamilyProperties> families;
+    EnumerateVectorFromVkFunc(families, vkGetPhysicalDeviceQueueFamilyProperties, physical);
+    for (const auto& q : desc.Queues) {
+        if (!q.Queue || q.Type >= QueueType::MAX_COUNT || q.FamilyIndex >= families.size()) return nullptr;
+        const auto& family = families[q.FamilyIndex];
+        auto flags = family.queueFlags;
+        if (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) flags |= VK_QUEUE_TRANSFER_BIT;
+        if (q.QueueIndex >= family.queueCount || (flags & MapType(q.Type)) != MapType(q.Type)) return nullptr;
+        for (const auto& other : desc.Queues) {
+            const bool same = q.FamilyIndex == other.FamilyIndex && q.QueueIndex == other.QueueIndex;
+            if (same != (q.Queue == other.Queue) || (same && &q != &other && q.Type == other.Type)) return nullptr;
+        }
+    }
+    unordered_set<string> enabled;
+    for (auto name : desc.EnabledExtensions) enabled.emplace(name);
+    vector<VkExtensionProperties> available;
+    if (EnumerateVectorFromVkFunc(available, vkEnumerateDeviceExtensionProperties, physical, nullptr) != VK_SUCCESS) return nullptr;
+    std::erase_if(available, [&](const auto& ext) { return !enabled.contains(ext.extensionName); });
+    const auto& f = desc.Features;
+    if ((f.PresentId && !enabled.contains(VK_KHR_PRESENT_ID_EXTENSION_NAME)) ||
+        (f.PresentId2 && !enabled.contains(VK_KHR_PRESENT_ID_2_EXTENSION_NAME))) return nullptr;
+    PresentationFeaturesVulkan presentation;
+    presentation.Id.presentId = f.PresentId;
+    presentation.Id2.presentId2 = f.PresentId2;
+    ExtPropertiesVulkan props{};
+    VkPhysicalDeviceProperties2 query{};
+    query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.Vulkan11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    props.Vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+    AddToHeadVulkanStruct(query, props.Vulkan11);
+    AddToHeadVulkanStruct(query, props.Vulkan12);
+    vkGetPhysicalDeviceProperties2(physical, &query);
+    props.Vulkan11.pNext = props.Vulkan12.pNext = nullptr;
+    FeatureChainVulkan supported;
+    vkGetPhysicalDeviceFeatures2(physical, &supported.Core);
+    const auto features = supported.Snapshot();
+    FeatureRequestsVulkan requests{};
+    requests.TimelineSemaphore = FeatureRequirementVulkan::Required;
+    if (f.MultiDrawIndirect) requests.MultiDrawIndirect = FeatureRequirementVulkan::Required;
+    if (f.DrawIndirectFirstInstance) requests.DrawIndirectFirstInstance = FeatureRequirementVulkan::Required;
+    if (f.SamplerAnisotropy) requests.SamplerAnisotropy = FeatureRequirementVulkan::Required;
+    if (f.FillModeNonSolid) requests.FillModeNonSolid = FeatureRequirementVulkan::Required;
+    auto selection = SelectDeviceFeaturesVulkan(features, requests);
+    if (!selection.MissingRequired.empty() || (f.ShaderDrawParameters && !features.Vulkan11.shaderDrawParameters) ||
+        (f.HostQueryReset && !features.Vulkan12.hostQueryReset)) return nullptr;
+    selection.Enabled.Vulkan11.shaderDrawParameters = f.ShaderDrawParameters;
+    selection.Enabled.Vulkan12.hostQueryReset = f.HostQueryReset;
+    unordered_set<string> calibrated;
+    const auto domain = EnableCalibratedTimestamps(physical, available, calibrated);
+    for (const char* name : {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME})
+        if (!calibrated.contains(name)) enabled.erase(name);
+    auto device = make_shared<DeviceVulkan>(g_vkInstance.Get(), physical, static_cast<VkDevice>(desc.Device));
+    device->OwnsNative = false;
+    device->HostFeatures = f;
+    g_vkInstance->BorrowedDeviceActive = true;
+    return InitializeDeviceVulkan(std::move(device), *it, desc.Queues, families, enabled, available, features, selection, presentation, props, domain);
+}
+
+namespace {
+Nullable<shared_ptr<DeviceVulkan>> InitializeDeviceVulkan(
+    shared_ptr<DeviceVulkan> deviceR, const PhysicalDeviceInfoVulkan& selectPhyDevice,
+    std::span<const VulkanBorrowedQueueDescriptor> queuesToWrap, std::span<const VkQueueFamilyProperties> queueFamilyProps,
+    const unordered_set<string>& needExts, std::span<const VkExtensionProperties> available,
+    const DeviceFeaturesVulkan& supportedFeatures, const FeatureSelectionVulkan& selection,
+    const PresentationFeaturesVulkan& presentation, const ExtPropertiesVulkan& extProperties, VkResult timestampDomainResult) {
     volkLoadDeviceTable(&deviceR->Ftb, deviceR->Device);
     deviceR->TimestampDomainResult = timestampDomainResult;
     if (needExts.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
@@ -2996,21 +3111,27 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         deviceR->Ftb.vkReleaseSwapchainImagesEXT = deviceR->Ftb.vkReleaseSwapchainImagesKHR;
     deviceR->HasSwapChain = needExts.contains(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     deviceR->SwapChainMaintenance = presentation.Maintenance.swapchainMaintenance1 == VK_TRUE;
-    deviceR->LowLatency = needExts.contains(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && selection.Enabled.Vulkan12.timelineSemaphore &&
+    for (const auto& ext : available)
+        if (std::string_view{ext.extensionName} == VK_NV_LOW_LATENCY_2_EXTENSION_NAME) deviceR->LowLatencyRevision = ext.specVersion;
+    deviceR->LowLatency = deviceR->HasSwapChain && deviceR->LowLatencyRevision >= 2 &&
+                          (presentation.Id.presentId || (presentation.Id2.presentId2 && deviceR->LowLatencyRevision >= 3)) &&
+                          needExts.contains(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && selection.Enabled.Vulkan12.timelineSemaphore &&
                           deviceR->Ftb.vkSetLatencySleepModeNV && deviceR->Ftb.vkLatencySleepNV && deviceR->Ftb.vkSetLatencyMarkerNV && deviceR->Ftb.vkGetLatencyTimingsNV;
     deviceR->PresentId = presentation.Id.presentId;
     deviceR->PresentId2 = presentation.Id2.presentId2;
     deviceR->PresentWait = presentation.Wait.presentWait && presentation.Id.presentId;
     deviceR->PresentWait2 = presentation.Wait2.presentWait2 && presentation.Id2.presentId2;
     deviceR->HdrMetadata = needExts.contains(VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    InitializeVulkanExternalFunctions(deviceR.get(), externalExtensions);
+    vector<const char*> enabledNames;
+    for (const auto& name : needExts) enabledNames.emplace_back(name.c_str());
+    InitializeVulkanExternalFunctions(deviceR.get(), enabledNames);
     if (const auto missing = GetMissingDeviceFunctionVulkan(deviceR->Ftb); !missing.empty()) {
         RADRAY_ERR_LOG("Vulkan required core device entry point is missing: {}", missing);
         return nullptr;
     }
     VmaVulkanFunctions vmaFunctions{};
     VmaAllocatorCreateInfo vmaCreateInfo{};
-    vmaCreateInfo.flags = memoryBudget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0;
+    vmaCreateInfo.flags = needExts.contains(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0;
     vmaCreateInfo.physicalDevice = deviceR->PhysicalDevice;
     vmaCreateInfo.device = deviceR->Device;
     vmaCreateInfo.preferredLargeHeapBlockSize = 0;
@@ -3068,28 +3189,24 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     } else {
         deviceR->LocalHeapBits &= ~deviceR->UploadHeapBits;
     }
-    for (const auto& i : queueRequests) {
-        for (const auto& j : i.QueueIndices) {
-            VkQueue queuePtr = VK_NULL_HANDLE;
-            deviceR->Ftb.vkGetDeviceQueue(deviceR->Device, j.Family, j.IndexInFamily, &queuePtr);
-            auto queue = make_unique<QueueVulkan>(
-                deviceR.get(),
-                queuePtr,
-                j,
-                i.RawType,
-                queueFamilyProps[j.Family].queueFlags,
-                queueFamilyProps[j.Family].minImageTransferGranularity,
-                queueFamilyProps[j.Family].timestampValidBits);
-            if (deviceR->IsDeviceLost()) return nullptr;
-            deviceR->Queues[(size_t)i.RawType].emplace_back(std::move(queue));
-        }
+    for (const auto& q : queuesToWrap) {
+        const auto& family = queueFamilyProps[q.FamilyIndex];
+        auto handle = static_cast<VkQueue>(q.Queue);
+        if (deviceR->OwnsNative) deviceR->Ftb.vkGetDeviceQueue(deviceR->Device, q.FamilyIndex, q.QueueIndex, &handle);
+        auto queue = make_unique<QueueVulkan>(deviceR.get(), handle, QueueIndexInFamily{q.FamilyIndex, q.QueueIndex}, q.Type,
+                                              family.queueFlags, family.minImageTransferGranularity, family.timestampValidBits);
+        if (deviceR->IsDeviceLost()) return nullptr;
+        for (const auto& group : deviceR->Queues)
+            for (const auto& other : group)
+                if (other->Queue == handle) queue->Mutex = other->Mutex;
+        deviceR->Queues[static_cast<size_t>(q.Type)].emplace_back(std::move(queue));
     }
     deviceR->SupportedFeatures = supportedFeatures;
-    deviceR->EnabledFeatures = enabledChain.Snapshot();
+    deviceR->EnabledFeatures = selection.Enabled;
     deviceR->RenderPassCache = make_unique<VulkanRenderPassCache>(deviceR.get(),
                                                                   deviceR->EnabledFeatures.Vulkan12.imagelessFramebuffer ? FramebufferModeVulkan::Imageless : FramebufferModeVulkan::Traditional);
-    deviceR->Properties = deviceProperties2.properties;
-    deviceR->ExtProperties = *extProperties;
+    deviceR->Properties = selectPhyDevice.Properties;
+    deviceR->ExtProperties = extProperties;
     {
         auto& caps = deviceR->Capabilities;
         for (size_t index = 0; index < deviceR->Queues.size(); ++index) {
@@ -3122,7 +3239,7 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
         RADRAY_INFO_LOG("Vulkan API Version: {}.{}.{}", VK_API_VERSION_MAJOR(apiVersion), VK_API_VERSION_MINOR(apiVersion), VK_API_VERSION_PATCH(apiVersion));
     }
     {
-        const auto& driver = extProperties->Vulkan12;
+        const auto& driver = extProperties.Vulkan12;
         const auto& conformance = driver.conformanceVersion;
         RADRAY_INFO_LOG("Driver: id={}, name={}, info={}", static_cast<uint32_t>(driver.driverID), driver.driverName, driver.driverInfo);
         RADRAY_INFO_LOG("Driver Version (raw): {}", deviceR->Properties.driverVersion);
@@ -3144,6 +3261,8 @@ Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescript
     RADRAY_INFO_LOG("=============================");
     return deviceR;
 }
+
+}  // namespace
 
 // == Queue / CommandPool / CommandBuffer 与 barrier ==
 
@@ -3172,7 +3291,7 @@ QueueVulkan::QueueVulkan(
 #ifdef RADRAY_ENABLE_PROFILER
     // Context creation records a calibration command buffer several times (implicit resets) and waits for
     // the queue; a transient, resettable pool is enough.
-    if (Type == QueueType::Copy || timestampValidBits == 0 || (QueueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0) return;
+    if (!device->OwnsNative || Type == QueueType::Copy || timestampValidBits == 0 || (QueueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0) return;
     VkCommandPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -3280,7 +3399,7 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.pNext = useTimelineSubmit ? &timelineInfo : nullptr;
     VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, desc.LatencyFrameId.value_or(0)};
-    if (latency.presentID && Device->LowLatency) submitInfo.pNext = &latency;
+    if (latency.presentID && Device->LowLatency && Device->LowLatencyRevision >= 3) submitInfo.pNext = &latency;
     submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
     submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();
     submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
@@ -3289,7 +3408,7 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
     submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size());
     submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
-    std::lock_guard lock{Mutex};
+    std::lock_guard lock{*Mutex};
     if (Device->IsDeviceLost()) return false;
     if (auto vr = Device->Ftb.vkQueueSubmit(Queue, 1, &submitInfo, submitFence);
         vr != VK_SUCCESS) {
@@ -3300,7 +3419,7 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
 }
 
 void QueueVulkan::Wait() noexcept {
-    std::lock_guard lock{Mutex};
+    std::lock_guard lock{*Mutex};
     if (Device->IsDeviceLost()) return;
     if (auto vr = Device->Ftb.vkQueueWaitIdle(Queue);
         vr != VK_SUCCESS) {
@@ -4974,7 +5093,9 @@ bool DeviceVulkan::MarkDeviceLost(VkResult result, std::string_view operation) n
 VkResult DeviceVulkan::WaitDeviceIdleSerialized() noexcept {
     vector<std::unique_lock<std::mutex>> locks;
     for (const auto& type : Queues)
-        for (const auto& queue : type) locks.emplace_back(queue->Mutex);
+        for (const auto& queue : type)
+            if (std::ranges::none_of(locks, [&](const auto& lock) { return lock.mutex() == queue->Mutex.get(); }))
+                locks.emplace_back(*queue->Mutex);
     return Ftb.vkDeviceWaitIdle(Device);
 }
 
@@ -5035,7 +5156,7 @@ void DeviceVulkan::EnsureLostDeviceDrained() noexcept {
 
 VkResult DeviceVulkan::WaitPresentationIdle(QueueVulkan& queue) noexcept {
     // Other queues may still need to submit timeline signals that unblock presentation.
-    std::lock_guard lock{queue.Mutex};
+    std::lock_guard lock{*queue.Mutex};
     if (IsDeviceLost()) return VK_ERROR_DEVICE_LOST;
     return Ftb.vkQueueWaitIdle(queue.Queue);
 }

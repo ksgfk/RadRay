@@ -91,6 +91,8 @@ public:
     void DestroyImpl() noexcept;
 
     VkInstance Instance;
+    bool OwnsNative{true};
+    bool BorrowedDeviceActive{};
     std::optional<VkAllocationCallbacks> AllocCb;
     vector<string> Exts;
     vector<string> Layers;
@@ -450,6 +452,9 @@ public:
     VkPhysicalDevice PhysicalDevice;
     VkDevice Device;
     std::unique_ptr<VMA> Vma;
+    bool OwnsNative{true};
+    VulkanBorrowedDeviceFeatures HostFeatures{};
+    uint32_t LowLatencyRevision{};
     uint32_t HostOnlyMemoryTypeBits{0};
     uint32_t UploadHeapBits{0};
     uint32_t LocalHeapBits{0};
@@ -520,7 +525,7 @@ public:
     void DestroyImpl() noexcept;
 
     DeviceVulkan* Device;
-    std::mutex Mutex;
+    shared_ptr<std::mutex> Mutex{make_shared<std::mutex>()};
     VkQueue Queue;
     QueueIndexInFamily Family;
     QueueType Type;
@@ -1221,6 +1226,8 @@ public:
 Nullable<shared_ptr<DeviceVulkan>> CreateDeviceVulkan(const VulkanDeviceDescriptor& desc, const FeatureRequestsVulkan& requestedFeatures = GetRhiFeatureRequestsVulkan());
 
 Nullable<InstanceVulkanImpl*> InitVulkanEnvImpl(const VulkanInstanceDescriptor& desc);
+Nullable<InstanceVulkanImpl*> BorrowVulkanEnvImpl(const VulkanBorrowedInstanceDescriptor& desc);
+Nullable<shared_ptr<DeviceVulkan>> BorrowDeviceVulkan(const VulkanBorrowedDeviceDescriptor& desc);
 
 void ShutdownVulkanEnvImpl() noexcept;
 

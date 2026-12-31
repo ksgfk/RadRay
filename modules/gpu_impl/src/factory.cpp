@@ -28,6 +28,12 @@ Nullable<shared_ptr<Device>> CreateDevice(const DeviceDescriptor& desc, const Gp
                 RADRAY_ERR_LOG("D3D12 disable");
                 return nullptr;
 #endif
+            } else if constexpr (std::is_same_v<T, VulkanBorrowedDeviceDescriptor>) {
+#ifdef RADRAY_ENABLE_VULKAN
+                return vulkan::BorrowDeviceVulkan(arg);
+#else
+                return nullptr;
+#endif
             } else if constexpr (std::is_same_v<T, VulkanDeviceDescriptor>) {
 #ifdef RADRAY_ENABLE_VULKAN
                 return vulkan::CreateDeviceVulkan(arg);
@@ -40,6 +46,14 @@ Nullable<shared_ptr<Device>> CreateDevice(const DeviceDescriptor& desc, const Gp
         desc);
     if (!device || !validation.IsEnabled) return device;
     return detail::CreateValidationDevice(device.Release(), validation);
+}
+
+Nullable<InstanceVulkan*> BorrowVulkanEnv([[maybe_unused]] const VulkanBorrowedInstanceDescriptor& desc) {
+#ifdef RADRAY_ENABLE_VULKAN
+    return vulkan::BorrowVulkanEnvImpl(desc);
+#else
+    return nullptr;
+#endif
 }
 
 Nullable<InstanceVulkan*> InitVulkanEnv(const VulkanInstanceDescriptor& desc) {

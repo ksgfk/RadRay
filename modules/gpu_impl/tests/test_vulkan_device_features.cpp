@@ -5,6 +5,9 @@
 #include <optional>
 
 #include "gpu_test_fixture.h"
+#include <radray/dynamic_library.h>
+#include <radray/gpu_impl/factory.h>
+#include <radray/scope_guard.h>
 #include <radray/platform.h>
 #include <radray/types.h>
 #include <radray/gpu/types.h>
@@ -17,6 +20,83 @@ namespace radray::gpu::vulkan {
 namespace {
 
 class VulkanTimestampClock : public test::GpuTest {};
+
+TEST(VulkanBorrow, ResourcesQueuesAndShutdownLeaveHostAlive) {
+#ifdef RADRAY_PLATFORM_WINDOWS
+    DynamicLibrary loader{"vulkan-1.dll"};
+#elif defined(RADRAY_PLATFORM_LINUX)
+    DynamicLibrary loader{"libvulkan.so.1"};
+#else
+    DynamicLibrary loader{"libvulkan.dylib"};
+#endif
+    if (!loader.IsValid()) GTEST_SKIP();
+    const auto addr = loader.GetFunction<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+    ASSERT_NE(addr, nullptr);
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(addr(nullptr, "vkCreateInstance"));
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.pApplicationInfo = &app;
+    VkInstance instance{};
+    if (create(&info, nullptr, &instance) != VK_SUCCESS) GTEST_SKIP();
+    auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(addr(instance, "vkDestroyInstance"));
+    auto release = MakeScopeGuard([&] { destroy(instance, nullptr); });
+    VulkanBorrowedInstanceDescriptor env{instance, reinterpret_cast<void*>(addr)};
+    ASSERT_TRUE(BorrowVulkanEnv(env));
+    auto shutdown = MakeScopeGuard([] { ShutdownVulkanEnv(); });
+    EXPECT_FALSE(BorrowVulkanEnv(env));
+    vector<VkPhysicalDevice> physical;
+    ASSERT_EQ(EnumerateVectorFromVkFunc(physical, vkEnumeratePhysicalDevices, instance), VK_SUCCESS);
+    for (auto gpu : physical) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(gpu, &props);
+        if (props.apiVersion < VK_API_VERSION_1_2) continue;
+        vector<VkQueueFamilyProperties> families;
+        EnumerateVectorFromVkFunc(families, vkGetPhysicalDeviceQueueFamilyProperties, gpu);
+        auto family = std::ranges::find_if(families, [](const auto& f) { return (f.queueFlags & 3u) == 3u; });
+        if (family == families.end()) continue;
+        float priority = 1;
+        const uint32_t index = static_cast<uint32_t>(family - families.begin());
+        VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, index, 1, &priority};
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, nullptr, VK_TRUE};
+        VkDeviceCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        ci.pNext = &timeline;
+        ci.queueCreateInfoCount = 1;
+        ci.pQueueCreateInfos = &queueInfo;
+        VkDevice host{};
+        if (vkCreateDevice(gpu, &ci, nullptr, &host) != VK_SUCCESS) continue;
+        VolkDeviceTable ft{};
+        volkLoadDeviceTable(&ft, host);
+        auto close = MakeScopeGuard([&] { ft.vkDestroyDevice(host, nullptr); });
+        VkQueue queue{};
+        ft.vkGetDeviceQueue(host, index, 0, &queue);
+        const VulkanBorrowedQueueDescriptor queues[]{{QueueType::Direct, queue, index, 0}, {QueueType::Copy, queue, index, 0}};
+        VulkanBorrowedDeviceDescriptor desc{gpu, host, queues};
+        EXPECT_FALSE(CreateDevice(desc));
+        desc.Features.TimelineSemaphore = true;
+        for (bool validate : {true, false}) {
+            auto device = CreateDevice(desc, {.IsEnabled = validate});
+            ASSERT_TRUE(device);
+            ASSERT_TRUE(device->IsValid());
+            EXPECT_FALSE(CreateDevice(desc));
+            const auto& native = *static_cast<DeviceVulkan*>(detail::UnwrapValidationObject(device.Get()).Get());
+            EXPECT_FALSE(native.EnabledFeatures.Core.samplerAnisotropy);
+            EXPECT_EQ(native.Queues[0][0]->Mutex, native.Queues[2][0]->Mutex);
+            EXPECT_TRUE(device->CreateBuffer({.Size = 256, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CopySource}));
+            EXPECT_TRUE(device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1,
+                                               .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource}));
+            EXPECT_TRUE(device->CreateFence());
+        }
+        ShutdownVulkanEnv();
+        shutdown.Dismiss();
+        EXPECT_EQ(ft.vkDeviceWaitIdle(host), VK_SUCCESS);
+        return;
+    }
+    GTEST_SKIP() << "Requires a Vulkan 1.2 device with timeline semaphore support";
+}
 
 TEST_F(VulkanTimestampClock, UsesAdvertisedClockPairThroughValidation) {
     const auto device = OpenDevice(GpuBackend::Vulkan);

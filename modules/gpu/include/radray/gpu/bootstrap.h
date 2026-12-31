@@ -90,7 +90,40 @@ public:
     std::span<const VulkanCommandQueueDescriptor> Queues{};
 };
 
-using DeviceDescriptor = std::variant<D3D12DeviceDescriptor, VulkanDeviceDescriptor>;
+/// The host keeps the Vulkan 1.2+ loader, instance and device alive through
+/// ShutdownVulkanEnv and serializes all access to shared queues with RadRay.
+struct VulkanBorrowedInstanceDescriptor {
+    void* Instance{};
+    void* GetInstanceProcAddr{};
+    std::span<const std::string_view> EnabledExtensions{};
+    bool ValidationEnabled{};
+    GpuLogCallback LogCallback{};
+    void* LogUserData{};
+};
+
+struct VulkanBorrowedQueueDescriptor {
+    QueueType Type{};
+    void* Queue{};
+    uint32_t FamilyIndex{}, QueueIndex{};
+};
+
+/// Only attest features actually enabled at vkCreateDevice. Unlisted optional
+/// features stay disabled even when the physical device advertises them.
+struct VulkanBorrowedDeviceFeatures {
+    bool TimelineSemaphore{}, PresentId{}, PresentId2{};
+    bool MultiDrawIndirect{}, DrawIndirectFirstInstance{}, SamplerAnisotropy{}, FillModeNonSolid{};
+    bool ShaderDrawParameters{}, HostQueryReset{}, Synchronization2{}, VertexAttributeInstanceRateDivisor{}, MultiDraw{};
+};
+
+struct VulkanBorrowedDeviceDescriptor {
+    void* PhysicalDevice{};
+    void* Device{};
+    std::span<const VulkanBorrowedQueueDescriptor> Queues{};
+    std::span<const std::string_view> EnabledExtensions{};
+    VulkanBorrowedDeviceFeatures Features{};
+};
+
+using DeviceDescriptor = std::variant<D3D12DeviceDescriptor, VulkanDeviceDescriptor, VulkanBorrowedDeviceDescriptor>;
 
 class InstanceVulkan : public GpuObject {
 public:
