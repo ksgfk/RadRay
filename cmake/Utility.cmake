@@ -78,7 +78,11 @@ function(radray_default_compile_flags target)
     endif()
     if (MSVC)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
-        target_compile_options(${target} PRIVATE /utf-8 /Zc:preprocessor /W4 /wd4324)
+        target_compile_options(${target} PRIVATE /utf-8 /W4 /wd4324)
+        if (CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+            # clang-cl 默认使用标准预处理器，传 /Zc:preprocessor 会产生 unused argument 警告。
+            target_compile_options(${target} PRIVATE /Zc:preprocessor)
+        endif()
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:/permissive->
             $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>

@@ -35,7 +35,8 @@ set(CMAKE_C_EXTENSIONS OFF)
 # 而 ClangCL 工具链不认识 MSBuild 传入的 /scanDependencies, 导致 .obj 根本不生成,
 # 随后 llvm-lib 以 MSB6006 失败. 增量构建会因残留的 .lib 掩盖该错误, 只有干净构建才暴露.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
-if (MSVC)
+if (MSVC AND CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # /MP 为 MSVC cl.exe 专属选项，避免 clang-cl 产生 unused argument 警告。
     add_compile_options(/MP)
 endif()
 

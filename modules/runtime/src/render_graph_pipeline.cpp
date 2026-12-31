@@ -13,9 +13,9 @@ namespace radray {
 class RenderGraphFramePipeline::SlotState {
 public:
     SlotState(gpu::Device& device, uint64_t pageSize) noexcept
-        : Staging(device, pageSize),
-          Dynamic(device, std::min<uint64_t>(pageSize, 2u << 20)),
-          SupportsTimestampQueries(device.GetCapability(gpu::capabilities::TimestampQueries)) {}
+        : SupportsTimestampQueries(device.GetCapability(gpu::capabilities::TimestampQueries)),
+          Staging(device, pageSize),
+          Dynamic(device, std::min<uint64_t>(pageSize, 2u << 20)) {}
     bool SupportsTimestampQueries{false};
     std::optional<uint64_t> InFlight;
     StagingBufferPool Staging;
