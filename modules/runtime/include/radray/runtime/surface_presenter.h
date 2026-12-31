@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <optional>
 #include <radray/gpu/swap_chain.h>
-#include <radray/gpu/low_latency.h>
 #include <radray/gpu/types.h>
 #include <radray/nullable.h>
+#include <radray/runtime/low_latency_session.h>
 #include <radray/runtime/rdg.h>
 #include <radray/types.h>
 
@@ -30,11 +30,9 @@ enum class SurfacePacingStatus {
 };
 
 enum class SurfaceLatencyPacing {
-    Auto,
+    Auto,  // 跟随 Vsync。
     Enabled,
-    Disabled,
-    Reflex,
-    ReflexBoost
+    Disabled
 };
 
 enum class SurfacePresentStatus {
@@ -47,10 +45,7 @@ struct SurfacePacingRequest {
     uint32_t MaxFrameLatency{2};
     uint64_t WaitTimeoutMs{100};
     bool Vsync{true};
-    bool AllowTearing{};
     SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
-    uint32_t MinimumIntervalUs{};
-    uint64_t LatencyFrameId{};
 };
 
 class SurfacePacer final {
@@ -63,10 +58,6 @@ public:
     SurfacePacer& operator=(SurfacePacer&&) noexcept;
     explicit operator bool() const noexcept;
     SurfacePacingStatus Wait(const SurfacePacingRequest& request) const noexcept;
-    SurfacePacingStatus Wait(const SurfacePacingRequest& request, bool& reflexSlept) const noexcept;
-    bool IsLowLatencyActive() const noexcept;
-    void SetMarker(uint64_t frameId, gpu::LatencyMarker marker) const noexcept;
-    std::optional<gpu::LatencyTimingSample> QueryTiming(uint64_t frameId) const noexcept;
 
 private:
     friend class SurfacePresenter;
@@ -90,8 +81,6 @@ struct SurfaceFrameRequest {
     // 显示器迁移或系统色彩空间变更时，重新验证相同尺寸与格式的交换链。
     bool ForceRecreate{};
     SurfaceLatencyPacing LatencyPacing{SurfaceLatencyPacing::Auto};
-    uint32_t MinimumIntervalUs{};
-    uint64_t LatencyFrameId{};
     std::optional<gpu::HdrMetadataDescriptor> HdrMetadata{};
 };
 
@@ -132,6 +121,9 @@ public:
     SurfacePresenter& operator=(const SurfacePresenter&) = delete;
     // 在宿主线程取得副本。副本可在其他线程等待，并可安全地跨越 Shutdown。
     SurfacePacer GetPacer() const noexcept;
+    // 宿主保证单窗口、每台设备仅一个低延迟控制方。首次在帧间创建，后续返回同一会话。
+    // 无硬件扩展时仍可降级等待。返回值借用至 Presenter 析构，Shutdown 后停止工作。
+    Nullable<LowLatencySession*> GetOrCreateLowLatencySession() noexcept;
     // 可选：在每帧采样输入前提前等待呈现准入，不锁定交换链图像。
     // 同帧随后调用 AcquireFrame 时复用本次准入，不重复等待。
     SurfacePacingStatus WaitForPacing(const SurfaceFrameRequest& request) noexcept;
@@ -145,8 +137,14 @@ public:
 
 private:
     friend class SurfaceFrame;
+    friend class LowLatencySession;
+    bool CanConfigureLatency() const noexcept;
+    void RejectLatencyMode(const gpu::LatencySleepMode& mode) noexcept;
+    LowLatencyWaitStatus WaitForAdmission(uint64_t timeoutMs) noexcept;
     class State;
     explicit SurfacePresenter(unique_ptr<State> state) noexcept;
+    // Shutdown 释放交换链状态后，其他线程仍可通过已借用的会话安全地查询。
+    LowLatencySession _session;
     unique_ptr<State> _state;
 };
 

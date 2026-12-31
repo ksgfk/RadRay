@@ -208,7 +208,9 @@ SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainD
     shared_ptr<SurfaceVulkan> surface;
     VkResult vr = VK_SUCCESS;
     if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
-        auto* old = static_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
+        auto* old = dynamic_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
+        if (!old || old->Device != _device || !old->IsValid() || old->IsRetired() || old->Desc.Surface != desc.Surface ||
+            _device->IsLatencyTarget(old->Chain)) return {.Status = SwapChainResultCode::InvalidArgument};
         surface = old->_surface;
     } else {
         vr = MakeSurface(*_device, desc.Surface, surface);
@@ -402,9 +404,6 @@ VkResult SwapChainVulkan::Initialize() noexcept {
                                                static_cast<uint32_t>(Modes.size()), Modes.data()};
     if (Modes.size() > 1) info.pNext = &modes;
     if (Config.LowLatency) {
-        auto semaphore = Device->CreateTimelineSemaphore(0);
-        if (!semaphore) return VK_ERROR_INITIALIZATION_FAILED;
-        SleepSemaphore = semaphore.Release();
         latency.pNext = info.pNext;
         info.pNext = &latency;
     }
@@ -559,12 +558,6 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
 void SwapChainVulkan::Destroy() noexcept {
     _acquired.reset();
     _images.clear();
-    if (SleepSemaphore && SleepValue && !Device->IsDeviceLost()) {
-        // A bounded host wait can return before the driver's last signal.
-        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &SleepSemaphore->Semaphore, &SleepValue};
-        Device->MarkDeviceLost(Device->Ftb.vkWaitSemaphores(Device->Device, &wait, std::numeric_limits<uint64_t>::max()), "Retire latency semaphore");
-    }
-    SleepSemaphore.reset();
     if (Chain) Device->DestroyNative(std::exchange(Chain, VK_NULL_HANDLE), Device->Ftb.vkDestroySwapchainKHR);
     _surface.reset();
 }

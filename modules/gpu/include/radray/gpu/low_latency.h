@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -33,29 +34,68 @@ struct LatencyTimingSample {
     uint64_t GpuRenderStartTimeUs{}, GpuRenderEndTimeUs{};
 };
 
-/// A live VkSwapchainKHR on this device, created with latencyModeEnable.
-/// D3D12 uses device-wide NVAPI and ignores Handle. The host serializes
-/// destruction with all calls and disables/drains before replacing the chain.
+/// The host certifies that Handle is a live VkSwapchainKHR created on Owner
+/// with latencyModeEnable. D3D12 uses device-wide NVAPI and ignores Handle.
 struct NativeLatencySwapChain {
+    Device* Owner;
     uint64_t Handle{};
 };
 
-/// The swap chain must be live and belong to this device. Use nonzero frame IDs and valid
-/// markers. The caller provides writable timing storage for the duration of GetTimings.
-/// An empty output span returns zero without querying the driver.
+struct LatencySleepResult {
+    SwapChainResultCode Status{SwapChainResultCode::Error};
+    // A timeout may have exhausted the budget on an older signal, before
+    // submitting the requested frame. Zero means there is no pending signal.
+    uint64_t PendingFrameId{};
+};
+
+/// Low latency (including telemetry only) is for single-window rendering. The
+/// host must use just one presentation surface on this device, including any
+/// native swap chains. Resizing or replacing the chain on that surface is fine.
+/// The host assigns one controller per device, either a runtime session or a
+/// direct user of this extension. Keep the target live until Unbind succeeds.
+/// A disabled sleep mode retains the binding for telemetry.
 class LowLatencyExtension : public DeviceExtension {
 public:
     static constexpr std::string_view ExtensionName() noexcept { return "radray.gpu.low_latency"; }
     ~LowLatencyExtension() noexcept override;
-    virtual bool SetSleepMode(SwapChain* chain, const LatencySleepMode& mode) noexcept = 0;
-    // NVAPI Sleep is synchronous. Vulkan bounds the host semaphore wait by timeoutNs.
-    virtual SwapChainResultCode Sleep(SwapChain* chain, std::optional<uint64_t> timeoutNs = std::nullopt) noexcept = 0;
-    virtual void SetMarker(SwapChain* chain, uint64_t frameId, LatencyMarker marker) noexcept = 0;
-    virtual size_t GetTimings(SwapChain* chain, std::span<LatencyTimingSample> out) noexcept = 0;
-    virtual bool SetSleepMode(NativeLatencySwapChain chain, const LatencySleepMode& mode) noexcept = 0;
-    virtual SwapChainResultCode Sleep(NativeLatencySwapChain chain, std::optional<uint64_t> timeoutNs = std::nullopt) noexcept = 0;
-    virtual void SetMarker(NativeLatencySwapChain chain, uint64_t frameId, LatencyMarker marker) noexcept = 0;
-    virtual size_t GetTimings(NativeLatencySwapChain chain, std::span<LatencyTimingSample> out) noexcept = 0;
+    virtual bool Bind(SwapChain* chain) noexcept = 0;
+    virtual bool Bind(NativeLatencySwapChain chain) noexcept = 0;
+    virtual bool IsBound() const noexcept = 0;
+    virtual bool SetSleepMode(const LatencySleepMode& mode) noexcept = 0;
+    // Retry with the same nonzero frame ID after NotReady. NVAPI is synchronous.
+    virtual LatencySleepResult Sleep(uint64_t frameId, std::optional<uint64_t> timeoutNs = std::nullopt) noexcept = 0;
+    virtual void SetMarker(uint64_t frameId, LatencyMarker marker) noexcept = 0;
+    virtual size_t GetTimings(std::span<LatencyTimingSample> out) noexcept = 0;
+    virtual bool Unbind() noexcept = 0;
+};
+
+// Both native backends serialize binding changes and calls on the active target.
+class LowLatencyDriver : public LowLatencyExtension {
+public:
+    bool Targets(uint64_t handle) const noexcept;
+    bool Bind(SwapChain* chain) noexcept final;
+    bool Bind(NativeLatencySwapChain chain) noexcept final;
+    bool IsBound() const noexcept final;
+    bool SetSleepMode(const LatencySleepMode& mode) noexcept final;
+    LatencySleepResult Sleep(uint64_t frameId, std::optional<uint64_t> timeoutNs = std::nullopt) noexcept final;
+    void SetMarker(uint64_t frameId, LatencyMarker marker) noexcept final;
+    size_t GetTimings(std::span<LatencyTimingSample> out) noexcept final;
+    bool Unbind() noexcept final;
+
+protected:
+    explicit LowLatencyDriver(Device& device) noexcept;
+    virtual std::optional<uint64_t> Resolve(SwapChain* chain) const noexcept = 0;
+    virtual bool ApplyMode(uint64_t handle, const LatencySleepMode& mode) noexcept = 0;
+    virtual LatencySleepResult SleepNative(uint64_t handle, uint64_t frameId, std::optional<uint64_t> timeoutNs) noexcept = 0;
+    virtual void MarkNative(uint64_t handle, uint64_t frameId, LatencyMarker marker) noexcept = 0;
+    virtual size_t ReadTimings(uint64_t handle, std::span<LatencyTimingSample> out) noexcept = 0;
+    virtual bool Drain() noexcept;
+
+private:
+    Device& _owner;
+    mutable std::mutex _mutex;
+    std::optional<uint64_t> _target;
+    std::optional<LatencySleepMode> _mode;
 };
 
 }  // namespace radray::gpu

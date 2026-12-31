@@ -208,16 +208,28 @@ TEST_P(SwapChainBackBufferTest, ValidatesBufferCountAndLatencyArguments) {
     EXPECT_EQ(ext->CreateSwapChain(request).Status, SwapChainResultCode::InvalidArgument);
     EXPECT_EQ(TakeRhiValidationErrors(), 1u);
     if (const auto latency = GetDevice().GetExtension<LowLatencyExtension>()) {
-        ASSERT_NO_FATAL_FAILURE(_resources->Create(_request));
-        auto* chain = _resources->Chain.get();
+        request = _request;
+        if (GetParam() == GpuBackend::Vulkan) request.Vulkan = VulkanSwapChainDescriptor{.EnableLowLatency = true};
+        auto created = ext->CreateSwapChain(request);
+        if (created.Status == SwapChainResultCode::Unsupported) GTEST_SKIP() << "Surface lacks latency support";
+        ASSERT_TRUE(created.Value);
+        auto* chain = created.Value.Get();
         auto* raw = static_cast<SwapChain*>(detail::UnwrapValidationObject(chain).Get());
-        EXPECT_FALSE(latency->SetSleepMode(raw, {}));
-        EXPECT_EQ(latency->Sleep(raw), SwapChainResultCode::InvalidArgument);
-        latency->SetMarker(chain, 0, LatencyMarker::SimulationStart);
-        latency->SetMarker(chain, 1, static_cast<LatencyMarker>(255));
-        EXPECT_EQ(latency->GetTimings(raw, {}), 0u);
-        EXPECT_EQ(latency->GetTimings(chain, {}), 0u);
-        EXPECT_EQ(TakeRhiValidationErrors(), 5u);
+        auto& device = GetDevice();
+        auto* native = static_cast<Device*>(detail::UnwrapValidationObject(&device).Get());
+        ASSERT_NE(native, &device);
+        EXPECT_FALSE(latency->Bind(raw));
+        EXPECT_EQ(latency->Sleep(1).Status, SwapChainResultCode::InvalidArgument);
+        EXPECT_FALSE(latency->Bind(NativeLatencySwapChain{native}));
+        ASSERT_TRUE(latency->Bind(chain));
+        EXPECT_TRUE(latency->IsBound());
+        EXPECT_EQ(latency->Sleep(0).Status, SwapChainResultCode::InvalidArgument);
+        latency->SetMarker(0, LatencyMarker::SimulationStart);
+        latency->SetMarker(1, static_cast<LatencyMarker>(255));
+        EXPECT_EQ(latency->GetTimings({}), 0u);
+        EXPECT_EQ(TakeRhiValidationErrors(), 6u);
+        EXPECT_TRUE(latency->Unbind());
+        EXPECT_FALSE(latency->IsBound());
     }
 }
 

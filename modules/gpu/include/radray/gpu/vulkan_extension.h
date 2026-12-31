@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -33,6 +35,8 @@ struct VulkanBinarySemaphoreWaitDescriptor {
 struct VulkanSubmitDescriptor {
     std::span<const VulkanBinarySemaphoreWaitDescriptor> WaitSemaphores{};
     std::span<VulkanBinarySemaphore* const> SignalSemaphores{};
+    // Single-window VK_NV_low_latency2: the nonzero ID of the corresponding present.
+    std::optional<uint64_t> LatencyFrameId{};
 };
 
 class VulkanExtension : public DeviceExtension {

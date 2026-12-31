@@ -447,6 +447,7 @@ public:
     }
 
     void DestroyImpl() noexcept;
+    bool IsLatencyTarget(VkSwapchainKHR chain) noexcept;
 
     InstanceVulkanImpl* Instance;
     VkPhysicalDevice PhysicalDevice;

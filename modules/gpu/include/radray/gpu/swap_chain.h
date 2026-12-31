@@ -147,6 +147,7 @@ struct VulkanSwapChainDescriptor {
     SwapChainGravity GravityY{SwapChainGravity::Centered};
     Nullable<SwapChain*> OldSwapChain{nullptr};
     bool AllowTearing{};
+    // The host must present to only this window for the lifetime of the device.
     bool EnableLowLatency{};
 };
 

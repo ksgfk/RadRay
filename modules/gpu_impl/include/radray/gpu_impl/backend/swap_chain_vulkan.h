@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <mutex>
 #include <span>
 #include <string_view>
 
@@ -95,9 +94,6 @@ public:
     bool ReleaseAcquiredImage() noexcept;
     DeviceVulkan* Device;
     SwapChainDescriptor Desc;
-    unique_ptr<TimelineSemaphoreVulkan> SleepSemaphore;
-    uint64_t SleepValue{};
-    std::mutex SleepMutex;
     VkSwapchainKHR Chain{VK_NULL_HANDLE};
     SwapChainConfigVulkan Config{};
     uint32_t MinImageCount{};

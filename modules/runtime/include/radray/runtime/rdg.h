@@ -634,6 +634,8 @@ public:
     Nullable<gpu::VulkanBinarySemaphore*> VulkanAcquireSemaphore{nullptr};
     Nullable<gpu::VulkanBinarySemaphore*> VulkanReleaseSemaphore{nullptr};
     std::optional<uint64_t> AcquiredFrameId{};
+    // Single-window rendering only. Captured at acquire, independent of the scheduler slot.
+    std::optional<uint64_t> LatencyFrameId{};
     using ViewResolver = Nullable<gpu::TextureView*> (*)(Nullable<void*>, const gpu::TextureViewDescriptor&) noexcept;
     using SubmissionCallback = void (*)(Nullable<void*>, uint64_t slotIndex) noexcept;
     Nullable<void*> ViewCacheContext{nullptr};
@@ -652,7 +654,6 @@ public:
     RDGSubmitPlan(RDGSubmitPlan&&) noexcept = default;
     void AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages = gpu::PipelineStage::AllCommands);
     void AddSignalFence(gpu::Fence* fence, uint64_t value);
-    void SetLatencyFrameId(uint64_t frameId) noexcept;
     void PrependCommandBuffer(gpu::CommandBuffer& command);
     gpu::CommandQueueSubmitDescriptor Build() const noexcept;
     gpu::VulkanSubmitDescriptor BuildVulkan() const noexcept;
@@ -666,7 +667,6 @@ private:
     RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared,
                   const gpu::VulkanSubmitDescriptor& vulkan, std::span<const RDGBackBufferImportDescriptor> imports);
     FrameSlot& _slot;
-    std::optional<uint64_t> _latencyFrameId;
     std::pmr::vector<gpu::CommandBuffer*> _commands;
     std::pmr::vector<gpu::FenceWaitDescriptor> _waits;
     std::pmr::vector<gpu::FenceSignalDescriptor> _signals;

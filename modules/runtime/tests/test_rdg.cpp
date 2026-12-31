@@ -228,12 +228,14 @@ public:
 
     bool Submit(CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept override {
         ++Submits;
+        LatencyFrameId = vulkan.LatencyFrameId;
         Waits.assign(vulkan.WaitSemaphores.begin(), vulkan.WaitSemaphores.end());
         Signals.assign(vulkan.SignalSemaphores.begin(), vulkan.SignalSemaphores.end());
         return queue->Submit(desc);
     }
 
     uint32_t Submits{};
+    std::optional<uint64_t> LatencyFrameId;
     vector<VulkanBinarySemaphoreWaitDescriptor> Waits;
     vector<VulkanBinarySemaphore*> Signals;
 
@@ -3237,6 +3239,60 @@ public:
 
 }  // namespace
 
+TEST_F(RDGExecutionTest, VulkanLatencyIdUsesTheExtensionEvenWithoutBinarySemaphores) {
+    _device->Backend = GpuBackend::Vulkan;
+    auto& extension = _device->Vulkan.emplace(*_device);
+    ProbeTexture a{ColorDescriptor()};
+    _setup = [&](RDGBuilder& graph) {
+        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 91});
+    };
+    _inspectPlan = [](RDGSubmitPlan& plan) {
+        EXPECT_FALSE(plan.HasVulkanSemaphores());
+        EXPECT_EQ(plan.BuildVulkan().LatencyFrameId, 91u);
+    };
+    RunGraph();
+    EXPECT_EQ(extension.Submits, 1u);
+    EXPECT_EQ(extension.LatencyFrameId, 91u);
+
+    _setup = [](RDGBuilder& graph) {
+        auto color = graph.CreateTexture(ColorDescriptor());
+        graph.AddClearColor(color, {});
+        graph.MarkOutput(color);
+    };
+    _inspectPlan = [](RDGSubmitPlan& plan) {
+        EXPECT_TRUE(plan.GetBackBufferImports().empty());
+        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
+    };
+    RunGraph();
+    ASSERT_TRUE(_recorded);
+    EXPECT_EQ(extension.Submits, 1u);
+}
+
+TEST_F(RDGExecutionTest, D3D12LatencyIdDoesNotRequireTheVulkanExtension) {
+    ProbeTexture a{ColorDescriptor()};
+    _setup = [&](RDGBuilder& graph) {
+        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 91});
+    };
+    _inspectPlan = [](RDGSubmitPlan& plan) {
+        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
+    };
+    RunGraph();
+    EXPECT_EQ(_device->VulkanQueries, 0u);
+}
+
+TEST_F(RDGExecutionTest, ZeroLatencyImportIsRejected) {
+    ProbeTexture a{ColorDescriptor()};
+    _setup = [&](RDGBuilder& graph) {
+        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 0});
+    };
+    EXPECT_DEATH({
+        SetLogCallback([](LogLevel, std::string_view message, void*) {
+            std::fwrite(message.data(), 1, message.size(), stderr);
+            std::fflush(stderr);
+        }, nullptr);
+        RunGraph(); }, "invalid latency frame ID");
+}
+
 TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent) {
     FrameSync acquire[3], present[3];
     auto desc = ColorDescriptor();
@@ -3263,6 +3319,7 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         EXPECT_EQ(plan.GetBackBufferImports().back(), implicitFrame);
         EXPECT_TRUE(plan.HasVulkanSemaphores());
         const auto vulkan = plan.BuildVulkan();
+        EXPECT_FALSE(vulkan.LatencyFrameId);
         ASSERT_EQ(vulkan.WaitSemaphores.size(), 3u);
         ASSERT_EQ(vulkan.SignalSemaphores.size(), 3u);
         const PipelineStage expected[]{PipelineStage::ColorAttachment, PipelineStage::Copy, PipelineStage::AllCommands};
@@ -3280,12 +3337,10 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         // A missing extension must fail without silently dropping the waits.
         EXPECT_FALSE(plan.Submit());
         _device->Vulkan.emplace(*_device);
-        plan.SetLatencyFrameId(42);
     };
     uint32_t submissions = 0;
     _device->Queue.InspectSubmit = [&](const CommandQueueSubmitDescriptor& desc) {
         ++submissions;
-        EXPECT_EQ(desc.LatencyFrameId, 42u);
         ASSERT_EQ(desc.CmdBuffers.size(), 1u);
         EXPECT_EQ(desc.CmdBuffers.front(), _preparedCommand.Get());
     };

@@ -130,6 +130,10 @@ Nullable<unique_ptr<DeviceContext>> DeviceContext::Create(
     return runtime;
 }
 
+bool DeviceContext::IsValid() const noexcept {
+    return _device && _device->IsValid() && _directQueue->IsValid();
+}
+
 gpu::Device& DeviceContext::GetDevice() noexcept {
     return *_device;
 }

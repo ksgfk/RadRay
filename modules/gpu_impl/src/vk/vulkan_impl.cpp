@@ -1126,6 +1126,11 @@ bool DeviceVulkan::IsValid() const noexcept {
     return Device != VK_NULL_HANDLE && Vma != nullptr;
 }
 
+bool DeviceVulkan::IsLatencyTarget(VkSwapchainKHR chain) noexcept {
+    std::lock_guard lock(_extensionMutex);
+    return _lowLatency && _lowLatency->Targets(std::bit_cast<uint64_t>(chain));
+}
+
 void DeviceVulkan::Destroy() noexcept {
     this->DestroyImpl();
 }
@@ -3398,7 +3403,7 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.pNext = useTimelineSubmit ? &timelineInfo : nullptr;
-    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, desc.LatencyFrameId.value_or(0)};
+    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, vulkan.LatencyFrameId.value_or(0)};
     if (latency.presentID && Device->LowLatency && Device->LowLatencyRevision >= 3) submitInfo.pNext = &latency;
     submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
     submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();

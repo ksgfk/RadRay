@@ -4013,11 +4013,16 @@ bool CompiledRDG::Record(gpu::CommandBuffer& command, Nullable<gpu::QueryPool*> 
 RDGSubmitPlan::RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescriptor& prepared,
                              const gpu::VulkanSubmitDescriptor& vulkan, std::span<const RDGBackBufferImportDescriptor> imports)
     : _slot(slot),
-      _latencyFrameId(prepared.LatencyFrameId),
       _commands(prepared.CmdBuffers.begin(), prepared.CmdBuffers.end(), &slot.GetMemoryResource()),
       _waits(prepared.WaitFences.begin(), prepared.WaitFences.end(), &slot.GetMemoryResource()),
       _signals(prepared.SignalFences.begin(), prepared.SignalFences.end(), &slot.GetMemoryResource()),
-      _vulkan(vulkan), _imports(imports) {}
+      _vulkan(vulkan), _imports(imports) {
+    if (imports.size() == 1 && imports.front().LatencyFrameId) {
+        const auto id = *imports.front().LatencyFrameId;
+        if (!id) RADRAY_ABORT("RDG: invalid latency frame ID");
+        if (slot.GetDevice().GetBackend() == gpu::GpuBackend::Vulkan) _vulkan.LatencyFrameId = id;
+    }
+}
 
 void RDGSubmitPlan::AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages) {
     if (!fence || !gpu::AreWaitStagesSupported(_slot.GetQueue().GetQueueType(), dstStages)) RADRAY_ABORT("RDG: invalid submit-time wait");
@@ -4030,16 +4035,12 @@ void RDGSubmitPlan::AddSignalFence(gpu::Fence* fence, uint64_t value) {
 
 std::span<const RDGBackBufferImportDescriptor> RDGSubmitPlan::GetBackBufferImports() const noexcept { return _imports; }
 
-void RDGSubmitPlan::SetLatencyFrameId(uint64_t frameId) noexcept {
-    _latencyFrameId = frameId ? std::optional{frameId} : std::nullopt;
-}
-
 void RDGSubmitPlan::PrependCommandBuffer(gpu::CommandBuffer& command) {
     _commands.insert(_commands.begin(), &command);
 }
 
 gpu::CommandQueueSubmitDescriptor RDGSubmitPlan::Build() const noexcept {
-    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals, .LatencyFrameId = _latencyFrameId};
+    return {.CmdBuffers = _commands, .WaitFences = _waits, .SignalFences = _signals};
 }
 
 gpu::VulkanSubmitDescriptor RDGSubmitPlan::BuildVulkan() const noexcept { return _vulkan; }
@@ -4049,7 +4050,7 @@ bool RDGSubmitPlan::HasVulkanSemaphores() const noexcept {
 }
 
 bool RDGSubmitPlan::Submit(gpu::CommandQueue& queue) const noexcept {
-    if (!HasVulkanSemaphores()) return queue.Submit(Build());
+    if (!HasVulkanSemaphores() && !_vulkan.LatencyFrameId) return queue.Submit(Build());
     const auto extension = _slot.GetDevice().GetExtension<gpu::VulkanExtension>();
     return extension && extension->Submit(&queue, Build(), BuildVulkan());
 }

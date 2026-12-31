@@ -1,7 +1,11 @@
 #include "gpu_test_fixture.h"
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
+#include <thread>
 #include <type_traits>
+#include <utility>
 #include <gtest/gtest.h>
 #include <radray/logger.h>
 
@@ -15,10 +19,10 @@
 #if defined(RADRAY_ENABLE_VULKAN)
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
+#include <radray/gpu_impl/rhi_validation.h>
 #include "../src/vk/vulkan_wsi.h"
 #include "../src/vk/low_latency_vulkan.h"
 #if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/gpu_impl/rhi_validation.h>
 #include <radray/win32_headers.h>
 #endif
 
@@ -45,14 +49,53 @@ TEST(VulkanSwapChainFormat, SemanticFormatsRequireTheMatchingChannelOrderAndColo
     EXPECT_FALSE(vulkan::SelectSwapChainFormat(SwapChainFormat::BT709_G22_10BIT, reversed));
 }
 
+TEST(VulkanNativeLatency, SubmissionTagsSurviveValidationAndRequireRevisionThree) {
+    uint64_t submitted{};
+    vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+    auto device = make_shared<vulkan::DeviceVulkan>(&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&submitted));
+    device->OwnsNative = false;
+    device->Vma = make_unique<vulkan::VMA>(VK_NULL_HANDLE);
+    device->LowLatency = true;
+    device->LowLatencyRevision = 3;
+    device->Ftb.vkQueueSubmit = +[](VkQueue q, uint32_t count, const VkSubmitInfo* submits, VkFence) {
+        EXPECT_EQ(count, 1u);
+        auto& id = *reinterpret_cast<uint64_t*>(q);
+        id = 0;
+        for (auto* item = static_cast<const VkBaseInStructure*>(submits->pNext); item; item = item->pNext) {
+            if (item->sType == VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV)
+                id = reinterpret_cast<const VkLatencySubmissionPresentIdNV*>(item)->presentID;
+        }
+        return VK_SUCCESS;
+    };
+    device->Queues[static_cast<size_t>(QueueType::Direct)].push_back(make_unique<vulkan::QueueVulkan>(
+        device.get(), reinterpret_cast<VkQueue>(&submitted), vulkan::QueueIndexInFamily{}, QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, VkExtent3D{1, 1, 1}, 0));
+    auto validated = detail::CreateValidationDevice(device, {}).Unwrap();
+    auto queue = validated->GetCommandQueue(QueueType::Direct).Unwrap();
+    auto extension = validated->GetExtension<VulkanExtension>().Unwrap();
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 73}));
+    EXPECT_EQ(submitted, 73u);
+    ASSERT_TRUE(queue->Submit({}));
+    EXPECT_EQ(submitted, 0u);
+    device->LowLatencyRevision = 2;
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 74}));
+    EXPECT_EQ(submitted, 0u);
+    device->LowLatencyRevision = 3;
+    device->LowLatency = false;
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 75}));
+    EXPECT_EQ(submitted, 0u);
+}
+
 TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
     struct Probe {
         VkResult Wait{VK_TIMEOUT};
         uint64_t Signals{}, Destroys{};
+        bool DelayOnce{};
+        vector<uint64_t> Budgets;
     } probe;
     vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
     vulkan::DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&probe)};
     device.OwnsNative = false;
+    device.Vma = make_unique<vulkan::VMA>(VK_NULL_HANDLE);
     device.EnabledFeatures.Vulkan12.timelineSemaphore = VK_TRUE;
     device.Ftb.vkSetLatencySleepModeNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV*) { return VK_SUCCESS; };
     device.Ftb.vkCreateSemaphore = +[](VkDevice d, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* out) {
@@ -63,26 +106,56 @@ TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
         EXPECT_EQ(info->value, ++reinterpret_cast<Probe*>(d)->Signals);
         return VK_SUCCESS;
     };
-    device.Ftb.vkWaitSemaphores = +[](VkDevice d, const VkSemaphoreWaitInfo*, uint64_t) { return reinterpret_cast<Probe*>(d)->Wait; };
+    device.Ftb.vkWaitSemaphores = +[](VkDevice d, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
+        auto& state = *reinterpret_cast<Probe*>(d);
+        EXPECT_EQ(*info->pValues, state.Signals);
+        state.Budgets.push_back(timeout);
+        if (std::exchange(state.DelayOnce, false)) std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        return state.Wait;
+    };
     device.Ftb.vkDestroySemaphore = +[](VkDevice d, VkSemaphore, const VkAllocationCallbacks*) { ++reinterpret_cast<Probe*>(d)->Destroys; };
     device.Ftb.vkDeviceWaitIdle = +[](VkDevice) { return VK_ERROR_DEVICE_LOST; };
     {
         vulkan::LowLatencyVulkan latency{&device};
-        const NativeLatencySwapChain a{1}, b{2};
-        EXPECT_FALSE(latency.SetSleepMode(NativeLatencySwapChain{}, {}));
-        ASSERT_TRUE(latency.SetSleepMode(a, {.Enabled = true}));
-        EXPECT_EQ(latency.Sleep(a, 1), SwapChainResultCode::NotReady);
-        EXPECT_EQ(latency.Sleep(a, 1), SwapChainResultCode::NotReady);
+        const NativeLatencySwapChain a{&device, 1}, b{&device, 2};
+        EXPECT_FALSE(latency.Bind(NativeLatencySwapChain{&device}));
+        ASSERT_TRUE(latency.Bind(a));
+        ASSERT_TRUE(latency.SetSleepMode({.Enabled = true}));
+        EXPECT_EQ(latency.Sleep(10, 0).Status, SwapChainResultCode::NotReady);
+        EXPECT_EQ(latency.Sleep(10, 1).Status, SwapChainResultCode::NotReady);
         EXPECT_EQ(probe.Signals, 1u);
-        EXPECT_FALSE(latency.SetSleepMode(a, {}));
-        EXPECT_FALSE(latency.SetSleepMode(b, {.Enabled = true}));
+        EXPECT_FALSE(latency.Unbind());
+        EXPECT_TRUE(latency.Targets(a.Handle));
+        EXPECT_EQ(probe.Destroys, 0u);
         probe.Wait = VK_SUCCESS;
-        ASSERT_TRUE(latency.SetSleepMode(a, {}));
-        ASSERT_TRUE(latency.SetSleepMode(b, {.Enabled = true}));
-        EXPECT_EQ(latency.Sleep(b, 1), SwapChainResultCode::Ok);
-        probe.Wait = VK_ERROR_DEVICE_LOST;
-        EXPECT_EQ(latency.Sleep(b, 1), SwapChainResultCode::DeviceLost);
+        EXPECT_EQ(latency.Sleep(10).Status, SwapChainResultCode::Ok);
+        EXPECT_EQ(probe.Signals, 1u);
+        probe.Wait = VK_TIMEOUT;
+        EXPECT_EQ(latency.Sleep(11, 0).Status, SwapChainResultCode::NotReady);
+        const auto blocked = latency.Sleep(12, 0);
+        EXPECT_EQ(blocked.Status, SwapChainResultCode::NotReady);
+        EXPECT_EQ(blocked.PendingFrameId, 11u);
+        EXPECT_EQ(probe.Budgets.back(), 0u);
+        EXPECT_EQ(probe.Signals, 2u);
+        probe.Wait = VK_SUCCESS;
+        probe.DelayOnce = true;
+        probe.Budgets.clear();
+        const auto completed = latency.Sleep(12, 1000000000);
+        EXPECT_EQ(completed.Status, SwapChainResultCode::Ok);
+        EXPECT_EQ(completed.PendingFrameId, 0u);
+        ASSERT_EQ(probe.Budgets.size(), 2u);
+        EXPECT_LT(probe.Budgets[1], probe.Budgets[0]);
         EXPECT_EQ(probe.Signals, 3u);
+        ASSERT_TRUE(latency.SetSleepMode({}));
+        EXPECT_TRUE(latency.IsBound());
+        ASSERT_TRUE(latency.Unbind());
+        ASSERT_TRUE(latency.Bind(b));
+        ASSERT_TRUE(latency.SetSleepMode({.Enabled = true}));
+        probe.Wait = VK_ERROR_DEVICE_LOST;
+        EXPECT_EQ(latency.Sleep(1).Status, SwapChainResultCode::DeviceLost);
+        EXPECT_EQ(probe.Signals, 4u);
+        EXPECT_TRUE(latency.Unbind());
+        EXPECT_FALSE(latency.IsBound());
     }
     EXPECT_EQ(probe.Destroys, 1u);
 }
@@ -230,6 +303,32 @@ protected:
     vector<unique_ptr<VulkanBinarySemaphore>> _releases;
     unique_ptr<SwapChain> _chain;
 };
+
+TEST_F(VulkanSwapChainWindowTest, LatencyTargetMustBeUnboundBeforeSwapChainRetirement) {
+    auto latency = _deviceRef->GetExtension<LowLatencyExtension>();
+    if (!latency) GTEST_SKIP() << "VK_NV_low_latency2 unavailable";
+    _desc.Vulkan = VulkanSwapChainDescriptor{.EnableLowLatency = true};
+    auto created = _extension->CreateSwapChain(_desc);
+    if (created.Status == SwapChainResultCode::Unsupported) GTEST_SKIP() << "Surface does not support latency mode";
+    ASSERT_TRUE(created.Value);
+    _chain = created.Value.Release();
+    auto cleanup = MakeScopeGuard([&] {
+        if (latency->IsBound()) EXPECT_TRUE(latency->Unbind());
+    });
+    const auto handle = std::bit_cast<uint64_t>(static_cast<vulkan::SwapChainVulkan*>(_chain.get())->Chain);
+    const NativeLatencySwapChain external{_deviceRef, handle};
+    ASSERT_TRUE(latency->Bind(_chain.get()));
+    ASSERT_TRUE(latency->SetSleepMode({}));
+    _desc.Vulkan->OldSwapChain = _chain.get();
+    EXPECT_EQ(_extension->CreateSwapChain(_desc).Status, SwapChainResultCode::InvalidArgument);
+    ASSERT_TRUE(latency->Unbind());
+    ASSERT_TRUE(latency->Bind(external));
+    ASSERT_TRUE(latency->SetSleepMode({}));
+    EXPECT_EQ(_extension->CreateSwapChain(_desc).Status, SwapChainResultCode::InvalidArgument);
+    ASSERT_TRUE(latency->Unbind());
+    EXPECT_EQ(_extension->CreateSwapChain(_desc).Status, SwapChainResultCode::Ok);
+    EXPECT_FALSE(latency->Bind(_chain.get()));
+}
 
 TEST_F(VulkanSwapChainWindowTest, FailedCreationLatchesOnlyDeviceLoss) {
     auto validated = detail::CreateValidationDevice(_deviceRef->shared_from_this(), {});

@@ -27,6 +27,7 @@ public:
     [[nodiscard]] static Nullable<unique_ptr<DeviceContext>> Create(
         Environment& environment, const gpu::NativeSurfaceHandle& compatibleSurface = {}) noexcept;
 
+    bool IsValid() const noexcept;
     gpu::Device& GetDevice() noexcept;
     gpu::CommandQueue& GetQueue() noexcept;
     Nullable<gpu::PipelineCache*> GetPipelineCache() const noexcept;

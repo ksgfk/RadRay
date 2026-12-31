@@ -799,7 +799,6 @@ struct CommandQueueSubmitDescriptor {
     std::span<CommandBuffer* const> CmdBuffers{};
     std::span<const FenceWaitDescriptor> WaitFences{};
     std::span<const FenceSignalDescriptor> SignalFences{};
-    std::optional<uint64_t> LatencyFrameId{};
 };
 
 struct BufferRange {
