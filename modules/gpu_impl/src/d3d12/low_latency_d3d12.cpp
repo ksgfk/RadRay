@@ -2,13 +2,33 @@
 
 #ifdef RADRAY_ENABLE_NVAPI
 #include <algorithm>
+#include <cstddef>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <utility>
+#include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu_impl/backend/d3d12_impl.h>
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
+#include <radray/logger.h>
+#include <radray/nullable.h>
+#include <radray/types.h>
 #include <nvapi.h>
+#include <nvapi_lite_common.h>
 #include "../nvapi/nvapi_loader.h"
 
 namespace radray::gpu::d3d12 {
 namespace {
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::SimulationStart) == SIMULATION_START);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::SimulationEnd) == SIMULATION_END);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::RenderSubmitStart) == RENDERSUBMIT_START);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::RenderSubmitEnd) == RENDERSUBMIT_END);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::PresentStart) == PRESENT_START);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::PresentEnd) == PRESENT_END);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::InputSample) == INPUT_SAMPLE);
+static_assert(static_cast<NV_LATENCY_MARKER_TYPE>(LatencyMarker::TriggerFlash) == TRIGGER_FLASH);
+
 struct ReflexFunctions {
     decltype(&NvAPI_D3D_SetSleepMode) SetMode;
     decltype(&NvAPI_D3D_Sleep) Sleep;
@@ -29,6 +49,7 @@ private:
     DeviceD3D12* _device;
     unique_ptr<nvapi::NvapiLoader> _loader;
     ReflexFunctions _functions;
+    bool _markerFailureLogged{};
 };
 
 LowLatencyD3D12::LowLatencyD3D12(DeviceD3D12* device, unique_ptr<nvapi::NvapiLoader> loader, ReflexFunctions functions) noexcept
@@ -64,7 +85,12 @@ void LowLatencyD3D12::MarkNative(uint64_t, uint64_t frameId, LatencyMarker marke
     params.version = NV_LATENCY_MARKER_PARAMS_VER;
     params.frameID = frameId;
     params.markerType = static_cast<NV_LATENCY_MARKER_TYPE>(marker);
-    _functions.Mark(_device->Device.Get(), &params);
+    const auto status = _functions.Mark(_device->Device.Get(), &params);
+    if (status == NVAPI_OK || _device->MarkDeviceLost(_device->Device->GetDeviceRemovedReason(), "NvAPI_D3D_SetLatencyMarker")) return;
+    if (!_markerFailureLogged) {
+        _markerFailureLogged = true;
+        RADRAY_WARN_LOG("NvAPI_D3D_SetLatencyMarker failed: frame={} marker={} status={}", frameId, static_cast<int>(marker), static_cast<int>(status));
+    }
 }
 
 size_t LowLatencyD3D12::ReadTimings(uint64_t, std::span<LatencyTimingSample> out) noexcept {

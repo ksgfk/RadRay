@@ -312,8 +312,11 @@ VkResult SwapChainVulkan::Resolve(const SwapChainDescriptor& desc, SwapChainConf
     }
     if (vr != VK_SUCCESS) return vr;
     const auto& limits = caps.surfaceCapabilities;
-    config.Id2 = queryId2 && id.presentId2Supported;
-    config.Wait2 = config.Id2 && Device->PresentWait2 && wait.presentWait2Supported;
+    // Revision 2 requires v1 IDs, as does the pacer's vkWaitForPresentKHR fallback.
+    const bool wait2Supported = Device->PresentWait2 && wait.presentWait2Supported;
+    config.Id2 = queryId2 && id.presentId2Supported && (!config.LowLatency || Device->LowLatencyRevision >= 3) &&
+                 (wait2Supported || !Device->PresentWait);
+    config.Wait2 = config.Id2 && wait2Supported;
     if (config.LowLatency) {
         optimized.resize(latencyModes.presentModeCount);
         if ((!Device->PresentId && !config.Id2) || std::ranges::find(optimized, presentMode) == optimized.end())
@@ -535,9 +538,8 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
     present.pImageIndices = &*_acquired;
     VkPresentIdKHR id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &presentId};
     VkPresentId2KHR id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, nullptr, 1, &presentId};
-    if (presentId && !Config.Id2 && !Device->PresentId && !Device->PresentWait && !Config.Wait2) return {.Status = SwapChainResultCode::Unsupported};
-    if (presentId)
-        present.pNext = (Config.Wait2 || (!Device->PresentWait && Config.Id2)) ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
+    if (presentId && !Config.Id2 && !Device->PresentId) return {.Status = SwapChainResultCode::Unsupported};
+    if (presentId) present.pNext = Config.Id2 ? static_cast<const void*>(&id2) : static_cast<const void*>(&id);
     VkSwapchainPresentModeInfoEXT mode{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, present.pNext, 1, &Mode};
     if (Modes.size() > 1) present.pNext = &mode;
     VkSwapchainPresentFenceInfoEXT proof{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, present.pNext, 1, &fence};
@@ -545,7 +547,7 @@ SwapChainPresentResult SwapChainVulkan::PresentNative(Nullable<VulkanBinarySemap
     auto& queue = *CastVkObject(Desc.PresentQueue);
     VkResult vr;
     {
-        std::lock_guard lock{*queue.Mutex};
+        std::lock_guard lock{queue.Shared->Mutex};
         vr = Device->Ftb.vkQueuePresentKHR(queue.Queue, &present);
     }
     Device->MarkDeviceLost(vr, "vkQueuePresentKHR");

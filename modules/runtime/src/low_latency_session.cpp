@@ -2,17 +2,25 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstddef>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <utility>
 #include <radray/enum_flags.h>
+#include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/types.h>
 #include <radray/logger.h>
 #include <radray/nullable.h>
 #include <radray/runtime/surface_presenter.h>
+#include <radray/types.h>
 
 namespace radray {
 
 gpu::LatencySleepMode LowLatencyConfig::GetSleepMode() const noexcept {
+    if (Mode == LowLatencyMode::ReflexOff) return {false, false, MinimumIntervalUs};
     if (Mode != LowLatencyMode::Reflex && Mode != LowLatencyMode::ReflexBoost) return {};
     return {true, Mode == LowLatencyMode::ReflexBoost, MinimumIntervalUs};
 }
@@ -25,12 +33,13 @@ public:
 
     template <class Fn>
     void WithTelemetry(Fn&& fn) noexcept {
-        std::unique_lock lock(Mutex);
-        if (Lost() || Status != LowLatencySessionState::Active) return;
-        ++TelemetryCalls;
-        lock.unlock();
+        {
+            std::lock_guard lock(Mutex);
+            if (Lost() || Status != LowLatencySessionState::Active) return;
+            ++TelemetryCalls;
+        }
         fn(*Extension);
-        lock.lock();
+        std::lock_guard lock(Mutex);
         if (!--TelemetryCalls) Changed.notify_all();
     }
 
@@ -175,15 +184,20 @@ LowLatencyWaitStatus LowLatencySession::Wait(uint64_t frameId, uint64_t timeoutM
     using Result = LowLatencyWaitStatus;
     using Status = LowLatencySessionState;
     auto& s = *_state;
-    std::unique_lock lock(s.Mutex);
-    if (s.Lost()) return Result::DeviceLost;
-    if (!frameId || frameId != s.FrameId || s.Waiting) return Result::Unsupported;
-    if ((s.Status != Status::Active && s.Status != Status::Fallback) || !s.Requested.GetSleepMode().Enabled) return Result::Skipped;
-    const auto status = s.Status;
-    if (status == Status::Active && s.CompletedSleepId == frameId) return Result::Ready;
-    if (status == Status::Active && s.FailedSleepId == frameId) return Result::Unsupported;
-    s.Waiting = true;
-    lock.unlock();
+    Status status;
+    {
+        std::lock_guard lock(s.Mutex);
+        if (s.Lost()) return Result::DeviceLost;
+        if (!frameId || frameId != s.FrameId || s.Waiting) return Result::Unsupported;
+        status = s.Status;
+        if (status == Status::Active) {
+            if (s.CompletedSleepId == frameId) return Result::Ready;
+            if (s.FailedSleepId == frameId) return Result::Unsupported;
+        } else if (status != Status::Fallback || !s.Requested.GetSleepMode().Enabled) {
+            return Result::Skipped;
+        }
+        s.Waiting = true;
+    }
     Result result;
     uint64_t pending{};
     if (status == Status::Fallback) {
@@ -199,7 +213,7 @@ LowLatencyWaitStatus LowLatencySession::Wait(uint64_t frameId, uint64_t timeoutM
                  : sleep.Status == Code::DeviceLost ? Result::DeviceLost
                                                     : Result::Unsupported;
     }
-    lock.lock();
+    std::lock_guard lock(s.Mutex);
     s.Waiting = false;
     s.Changed.notify_all();
     if (result == Result::DeviceLost) s.Status = Status::DeviceLost;

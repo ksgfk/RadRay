@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -10,21 +15,32 @@
 #include <radray/logger.h>
 
 #include <radray/platform.h>
+#include <radray/gpu/bootstrap.h>
+#include <radray/gpu/low_latency.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/tiled_pass.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu_impl/factory.h>
+#include <radray/nullable.h>
 #include <radray/scope_guard.h>
+#include <radray/types.h>
 
 #if defined(RADRAY_ENABLE_VULKAN)
+#if defined(RADRAY_PLATFORM_WINDOWS)
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <libloaderapi.h>
+#include <windef.h>
+#include <winuser.h>
+#endif
+#include <radray/gpu_impl/backend/vulkan_helper.h>
 #include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
 #include <radray/gpu_impl/rhi_validation.h>
+#include <volk.h>
+#include <vulkan/vulkan_core.h>
 #include "../src/vk/vulkan_wsi.h"
 #include "../src/vk/low_latency_vulkan.h"
-#if defined(RADRAY_PLATFORM_WINDOWS)
-#include <radray/win32_headers.h>
-#endif
 
 namespace radray::gpu {
 namespace {
@@ -50,7 +66,7 @@ TEST(VulkanSwapChainFormat, SemanticFormatsRequireTheMatchingChannelOrderAndColo
 }
 
 TEST(VulkanNativeLatency, SubmissionTagsSurviveValidationAndRequireRevisionThree) {
-    uint64_t submitted{};
+    std::optional<uint64_t> submitted;
     vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
     auto device = make_shared<vulkan::DeviceVulkan>(&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&submitted));
     device->OwnsNative = false;
@@ -59,8 +75,8 @@ TEST(VulkanNativeLatency, SubmissionTagsSurviveValidationAndRequireRevisionThree
     device->LowLatencyRevision = 3;
     device->Ftb.vkQueueSubmit = +[](VkQueue q, uint32_t count, const VkSubmitInfo* submits, VkFence) {
         EXPECT_EQ(count, 1u);
-        auto& id = *reinterpret_cast<uint64_t*>(q);
-        id = 0;
+        auto& id = *reinterpret_cast<std::optional<uint64_t>*>(q);
+        id.reset();
         for (auto* item = static_cast<const VkBaseInStructure*>(submits->pNext); item; item = item->pNext) {
             if (item->sType == VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV)
                 id = reinterpret_cast<const VkLatencySubmissionPresentIdNV*>(item)->presentID;
@@ -69,20 +85,86 @@ TEST(VulkanNativeLatency, SubmissionTagsSurviveValidationAndRequireRevisionThree
     };
     device->Queues[static_cast<size_t>(QueueType::Direct)].push_back(make_unique<vulkan::QueueVulkan>(
         device.get(), reinterpret_cast<VkQueue>(&submitted), vulkan::QueueIndexInFamily{}, QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, VkExtent3D{1, 1, 1}, 0));
-    auto validated = detail::CreateValidationDevice(device, {}).Unwrap();
+    uint32_t errors{};
+    auto validated = detail::CreateValidationDevice(device, {.IsEnabled = true,
+                                                             .LogCallback = [](LogLevel, std::string_view, void* count) { ++*static_cast<uint32_t*>(count); },
+                                                             .LogUserData = &errors})
+                         .Unwrap();
     auto queue = validated->GetCommandQueue(QueueType::Direct).Unwrap();
     auto extension = validated->GetExtension<VulkanExtension>().Unwrap();
+    ASSERT_TRUE(queue->Submit({}));
+    EXPECT_FALSE(submitted);
     ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 73}));
     EXPECT_EQ(submitted, 73u);
+    EXPECT_FALSE(extension->Submit(queue, {}, {.LatencyFrameId = 0}));
+    EXPECT_EQ(errors, 1u);
+    EXPECT_EQ(submitted, 73u);
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 74}));
+    EXPECT_EQ(submitted, 74u);
     ASSERT_TRUE(queue->Submit({}));
     EXPECT_EQ(submitted, 0u);
+    ASSERT_TRUE(extension->Submit(queue, {}));
+    EXPECT_FALSE(submitted);
     device->LowLatencyRevision = 2;
-    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 74}));
-    EXPECT_EQ(submitted, 0u);
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 75}));
+    EXPECT_FALSE(submitted);
     device->LowLatencyRevision = 3;
     device->LowLatency = false;
-    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 75}));
-    EXPECT_EQ(submitted, 0u);
+    ASSERT_TRUE(extension->Submit(queue, {}, {.LatencyFrameId = 76}));
+    EXPECT_FALSE(submitted);
+}
+
+TEST(VulkanNativeLatency, TimingsQueryReadsTheNewestReportsFromTheReturnedCount) {
+    struct Probe {
+        uint32_t Available{}, Written{}, Queries{}, Reads{};
+    } probe;
+    vulkan::InstanceVulkanImpl instance{VK_NULL_HANDLE, std::nullopt, {}, {}};
+    vulkan::DeviceVulkan device{&instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&probe)};
+    device.OwnsNative = false;
+    device.Vma = make_unique<vulkan::VMA>(VK_NULL_HANDLE);
+    device.Ftb.vkSetLatencySleepModeNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV*) { return VK_SUCCESS; };
+    device.Ftb.vkGetLatencyTimingsNV = +[](VkDevice d, VkSwapchainKHR chain, VkGetLatencyMarkerInfoNV* info) {
+        auto& state = *reinterpret_cast<Probe*>(d);
+        EXPECT_EQ(std::bit_cast<uint64_t>(chain), 1u);
+        EXPECT_EQ(info->sType, VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV);
+        if (!info->pTimings) {
+            ++state.Queries;
+            info->timingCount = state.Available;
+            return;
+        }
+        ++state.Reads;
+        ASSERT_EQ(info->timingCount, state.Available);
+        for (uint32_t i = 0; i < state.Written; ++i) {
+            auto& report = info->pTimings[i];
+            EXPECT_EQ(report.sType, VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV);
+            EXPECT_EQ(report.pNext, nullptr);
+            report.presentID = i + 1;
+            report.gpuRenderEndTimeUs = 1000 + i;
+        }
+        info->timingCount = state.Written;
+    };
+    vulkan::LowLatencyVulkan latency{&device};
+    ASSERT_TRUE(latency.Bind({&device, 1}));
+    ASSERT_TRUE(latency.SetSleepMode({}));
+    array<LatencyTimingSample, 3> out{};
+    EXPECT_EQ(latency.GetTimings(out), 0u);
+    EXPECT_EQ(probe.Queries, 1u);
+    EXPECT_EQ(probe.Reads, 0u);
+    probe.Available = 64;
+    probe.Written = 2;
+    ASSERT_EQ(latency.GetTimings(out), 2u);
+    EXPECT_EQ(out[0].FrameId, 1u);
+    EXPECT_EQ(out[1].FrameId, 2u);
+    probe.Available = 130;
+    probe.Written = 129;
+    ASSERT_EQ(latency.GetTimings(out), 3u);
+    EXPECT_EQ(out[0].FrameId, 127u);
+    EXPECT_EQ(out[1].FrameId, 128u);
+    EXPECT_EQ(out[2].FrameId, 129u);
+    EXPECT_EQ(out[2].GpuRenderEndTimeUs, 1128u);
+    EXPECT_EQ(probe.Queries, 3u);
+    EXPECT_EQ(probe.Reads, 2u);
+    EXPECT_TRUE(latency.Unbind());
 }
 
 TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
@@ -120,6 +202,7 @@ TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
         const NativeLatencySwapChain a{&device, 1}, b{&device, 2};
         EXPECT_FALSE(latency.Bind(NativeLatencySwapChain{&device}));
         ASSERT_TRUE(latency.Bind(a));
+        EXPECT_EQ(latency.Sleep(10).Status, SwapChainResultCode::InvalidArgument);
         ASSERT_TRUE(latency.SetSleepMode({.Enabled = true}));
         EXPECT_EQ(latency.Sleep(10, 0).Status, SwapChainResultCode::NotReady);
         EXPECT_EQ(latency.Sleep(10, 1).Status, SwapChainResultCode::NotReady);
@@ -148,12 +231,14 @@ TEST(VulkanNativeLatency, TimeoutDrainSwitchAndLoss) {
         EXPECT_EQ(probe.Signals, 3u);
         ASSERT_TRUE(latency.SetSleepMode({}));
         EXPECT_TRUE(latency.IsBound());
+        EXPECT_EQ(latency.Sleep(13).Status, SwapChainResultCode::Ok);
+        EXPECT_EQ(probe.Signals, 4u);
         ASSERT_TRUE(latency.Unbind());
         ASSERT_TRUE(latency.Bind(b));
         ASSERT_TRUE(latency.SetSleepMode({.Enabled = true}));
         probe.Wait = VK_ERROR_DEVICE_LOST;
         EXPECT_EQ(latency.Sleep(1).Status, SwapChainResultCode::DeviceLost);
-        EXPECT_EQ(probe.Signals, 4u);
+        EXPECT_EQ(probe.Signals, 5u);
         EXPECT_TRUE(latency.Unbind());
         EXPECT_FALSE(latency.IsBound());
     }
@@ -303,6 +388,61 @@ protected:
     vector<unique_ptr<VulkanBinarySemaphore>> _releases;
     unique_ptr<SwapChain> _chain;
 };
+
+TEST_F(VulkanSwapChainWindowTest, PresentIdVersionRespectsLatencyRevisionAndWaitFallback) {
+    ASSERT_NO_FATAL_FAILURE(Create());
+    if (!vkGetPhysicalDeviceSurfaceCapabilities2KHR) GTEST_SKIP() << "Surface capabilities2 unavailable";
+    const auto original = vkGetPhysicalDeviceSurfaceCapabilities2KHR;
+    auto restore = MakeScopeGuard([&] { vkGetPhysicalDeviceSurfaceCapabilities2KHR = original; });
+    vkGetPhysicalDeviceSurfaceCapabilities2KHR = +[](VkPhysicalDevice physical, const VkPhysicalDeviceSurfaceInfo2KHR* surface, VkSurfaceCapabilities2KHR* caps) {
+        for (auto* p = static_cast<VkBaseOutStructure*>(caps->pNext); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR)
+                reinterpret_cast<VkSurfaceCapabilitiesPresentId2KHR*>(p)->presentId2Supported = VK_TRUE;
+            if (p->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR)
+                reinterpret_cast<VkSurfaceCapabilitiesPresentWait2KHR*>(p)->presentWait2Supported = VK_TRUE;
+            if (p->sType == VK_STRUCTURE_TYPE_LATENCY_SURFACE_CAPABILITIES_NV) {
+                auto& latency = *reinterpret_cast<VkLatencySurfaceCapabilitiesNV*>(p);
+                latency.presentModeCount = 1;
+                latency.pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
+            }
+        }
+        return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface->surface, &caps->surfaceCapabilities);
+    };
+    auto& device = *_deviceRef;
+    device.LowLatency = device.PresentId = device.PresentId2 = true;
+    device.PresentWait = device.PresentWait2 = true;
+    device.LowLatencyRevision = 2;
+    _desc.Vsync = true;
+    _desc.Vulkan = VulkanSwapChainDescriptor{.EnableLowLatency = true};
+    vulkan::SwapChainConfigVulkan config{};
+    const auto resolve = [&] {
+        vulkan::SwapChainImageCountRangeVulkan counts{};
+        VkPresentModeKHR mode{};
+        return static_cast<vulkan::SwapChainVulkan&>(*_chain).Resolve(_desc, config, mode, counts, nullptr);
+    };
+    ASSERT_EQ(resolve(), VK_SUCCESS);
+    EXPECT_FALSE(config.Id2);
+    EXPECT_FALSE(config.Wait2);
+    _desc.Vulkan->EnableLowLatency = false;
+    ASSERT_EQ(resolve(), VK_SUCCESS);
+    EXPECT_TRUE(config.Id2);
+    EXPECT_TRUE(config.Wait2);
+    _desc.Vulkan->EnableLowLatency = true;
+    device.LowLatencyRevision = 3;
+    ASSERT_EQ(resolve(), VK_SUCCESS);
+    EXPECT_TRUE(config.Id2);
+    EXPECT_TRUE(config.Wait2);
+    device.PresentWait2 = false;
+    ASSERT_EQ(resolve(), VK_SUCCESS);
+    EXPECT_FALSE(config.Id2);
+    EXPECT_FALSE(config.Wait2);
+    device.PresentWait = device.PresentId = false;
+    ASSERT_EQ(resolve(), VK_SUCCESS);
+    EXPECT_TRUE(config.Id2);
+    EXPECT_FALSE(config.Wait2);
+    device.LowLatencyRevision = 2;
+    EXPECT_EQ(resolve(), VK_ERROR_FEATURE_NOT_PRESENT);
+}
 
 TEST_F(VulkanSwapChainWindowTest, LatencyTargetMustBeUnboundBeforeSwapChainRetirement) {
     auto latency = _deviceRef->GetExtension<LowLatencyExtension>();

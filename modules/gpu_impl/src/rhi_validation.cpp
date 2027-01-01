@@ -1957,6 +1957,7 @@ private:
     bool SubmitValidated(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan,
                          Nullable<VulkanExtension*> extension) noexcept {
         if (!Ready("Submit") || Context->NativeDevice->IsDeviceLost()) return false;
+        if (vulkan.LatencyFrameId == 0) return Context->Reject("Submit", "invalid latency frame ID");
         const auto validWait = [&](PipelineStages stages) {
             if (!AreWaitStagesSupported(GetQueueType(), stages))
                 return Context->Reject("Submit", "wait stages must be nonempty and supported by the queue");

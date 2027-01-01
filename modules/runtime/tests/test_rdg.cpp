@@ -3239,7 +3239,7 @@ public:
 
 }  // namespace
 
-TEST_F(RDGExecutionTest, VulkanLatencyIdUsesTheExtensionEvenWithoutBinarySemaphores) {
+TEST_F(RDGExecutionTest, VulkanBackBufferLatencyIdDoesNotEnableExplicitSubmissionAttribution) {
     _device->Backend = GpuBackend::Vulkan;
     auto& extension = _device->Vulkan.emplace(*_device);
     ProbeTexture a{ColorDescriptor()};
@@ -3248,11 +3248,24 @@ TEST_F(RDGExecutionTest, VulkanLatencyIdUsesTheExtensionEvenWithoutBinarySemapho
     };
     _inspectPlan = [](RDGSubmitPlan& plan) {
         EXPECT_FALSE(plan.HasVulkanSemaphores());
-        EXPECT_EQ(plan.BuildVulkan().LatencyFrameId, 91u);
+        ASSERT_EQ(plan.GetBackBufferImports().size(), 1u);
+        EXPECT_EQ(plan.GetBackBufferImports().front().LatencyFrameId, 91u);
+        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
+    };
+    RunGraph();
+    EXPECT_EQ(extension.Submits, 0u);
+
+    FrameSync acquire, release;
+    _setup = [&](RDGBuilder& graph) {
+        graph.ImportBackBuffer({.Target = &a, .VulkanAcquireSemaphore = &acquire, .VulkanReleaseSemaphore = &release, .LatencyFrameId = 92});
+    };
+    _inspectPlan = [](RDGSubmitPlan& plan) {
+        EXPECT_TRUE(plan.HasVulkanSemaphores());
+        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
     };
     RunGraph();
     EXPECT_EQ(extension.Submits, 1u);
-    EXPECT_EQ(extension.LatencyFrameId, 91u);
+    EXPECT_FALSE(extension.LatencyFrameId);
 
     _setup = [](RDGBuilder& graph) {
         auto color = graph.CreateTexture(ColorDescriptor());

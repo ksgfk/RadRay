@@ -1993,6 +1993,7 @@ const FrameSlot& RDGBuilder::GetFrameSlot() const noexcept { return _slot; }
 
 RDGTextureHandle RDGBuilder::ImportBackBuffer(const RDGBackBufferImportDescriptor& desc) {
     RequireOpen(_data);
+    if (desc.LatencyFrameId == 0) RADRAY_ABORT("RDG: invalid latency frame ID");
     if (!desc.Target || static_cast<bool>(desc.VulkanAcquireSemaphore) != static_cast<bool>(desc.VulkanReleaseSemaphore) ||
         (desc.AcquiredFrameId && *desc.AcquiredFrameId != _slot.GetFrameId())) {
         Fail(_data, "incomplete back buffer import");
@@ -4016,13 +4017,7 @@ RDGSubmitPlan::RDGSubmitPlan(FrameSlot& slot, const gpu::CommandQueueSubmitDescr
       _commands(prepared.CmdBuffers.begin(), prepared.CmdBuffers.end(), &slot.GetMemoryResource()),
       _waits(prepared.WaitFences.begin(), prepared.WaitFences.end(), &slot.GetMemoryResource()),
       _signals(prepared.SignalFences.begin(), prepared.SignalFences.end(), &slot.GetMemoryResource()),
-      _vulkan(vulkan), _imports(imports) {
-    if (imports.size() == 1 && imports.front().LatencyFrameId) {
-        const auto id = *imports.front().LatencyFrameId;
-        if (!id) RADRAY_ABORT("RDG: invalid latency frame ID");
-        if (slot.GetDevice().GetBackend() == gpu::GpuBackend::Vulkan) _vulkan.LatencyFrameId = id;
-    }
-}
+      _vulkan(vulkan), _imports(imports) {}
 
 void RDGSubmitPlan::AddWaitFence(gpu::Fence* fence, uint64_t value, gpu::PipelineStages dstStages) {
     if (!fence || !gpu::AreWaitStagesSupported(_slot.GetQueue().GetQueueType(), dstStages)) RADRAY_ABORT("RDG: invalid submit-time wait");
@@ -4050,7 +4045,7 @@ bool RDGSubmitPlan::HasVulkanSemaphores() const noexcept {
 }
 
 bool RDGSubmitPlan::Submit(gpu::CommandQueue& queue) const noexcept {
-    if (!HasVulkanSemaphores() && !_vulkan.LatencyFrameId) return queue.Submit(Build());
+    if (!HasVulkanSemaphores()) return queue.Submit(Build());
     const auto extension = _slot.GetDevice().GetExtension<gpu::VulkanExtension>();
     return extension && extension->Submit(&queue, Build(), BuildVulkan());
 }

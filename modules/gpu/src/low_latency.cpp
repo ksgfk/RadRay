@@ -1,6 +1,12 @@
 #include <radray/gpu/low_latency.h>
 
+#include <cstddef>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/types.h>
+#include <radray/types.h>
 
 namespace radray::gpu {
 LowLatencyExtension::~LowLatencyExtension() noexcept = default;
@@ -44,14 +50,27 @@ bool LowLatencyDriver::SetSleepMode(const LatencySleepMode& mode) noexcept {
 LatencySleepResult LowLatencyDriver::Sleep(uint64_t frameId, std::optional<uint64_t> timeoutNs) noexcept {
     std::lock_guard lock(_mutex);
     if (_owner.IsDeviceLost()) return {SwapChainResultCode::DeviceLost};
-    if (!_target || !frameId || !_mode || !_mode->Enabled) return {SwapChainResultCode::InvalidArgument};
+    if (!_target || !frameId || !_mode) return {SwapChainResultCode::InvalidArgument};
     return SleepNative(*_target, frameId, timeoutNs);
 }
 
 void LowLatencyDriver::SetMarker(uint64_t frameId, LatencyMarker marker) noexcept {
     std::lock_guard lock(_mutex);
-    if (_target && _mode && frameId && marker <= LatencyMarker::TriggerFlash && !_owner.IsDeviceLost())
-        MarkNative(*_target, frameId, marker);
+    if (!_target || !_mode || !frameId || marker > LatencyMarker::TriggerFlash || _owner.IsDeviceLost()) return;
+    // Keep the gate and native call under the same lock, including input-thread markers.
+    if (marker == LatencyMarker::SimulationStart) {
+        if (frameId <= _markers.FrameId) return;
+        _markers = {.FrameId = frameId};
+    } else if (frameId != _markers.FrameId) {
+        return;
+    } else if (marker == LatencyMarker::PresentStart) {
+        if (_markers.PresentStarted) return;
+        _markers.PresentStarted = true;
+    } else if (marker == LatencyMarker::PresentEnd) {
+        if (!_markers.PresentStarted || _markers.PresentEnded) return;
+        _markers.PresentEnded = true;
+    }
+    MarkNative(*_target, frameId, marker);
 }
 
 size_t LowLatencyDriver::GetTimings(std::span<LatencyTimingSample> out) noexcept {
@@ -72,6 +91,7 @@ bool LowLatencyDriver::Unbind() noexcept {
     }
     _target.reset();
     _mode.reset();
+    _markers = {};
     return true;
 }
 }  // namespace radray::gpu

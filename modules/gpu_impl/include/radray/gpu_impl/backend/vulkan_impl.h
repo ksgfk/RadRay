@@ -525,8 +525,13 @@ public:
 public:
     void DestroyImpl() noexcept;
 
+    // Borrowed queues of different types may refer to the same VkQueue.
+    struct SharedState {
+        std::mutex Mutex;
+        bool HasExplicitLatencyId{};
+    };
     DeviceVulkan* Device;
-    shared_ptr<std::mutex> Mutex{make_shared<std::mutex>()};
+    shared_ptr<SharedState> Shared{make_shared<SharedState>()};
     VkQueue Queue;
     QueueIndexInFamily Family;
     QueueType Type;

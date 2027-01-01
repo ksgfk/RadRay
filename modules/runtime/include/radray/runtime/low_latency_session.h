@@ -1,10 +1,11 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <span>
 #include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu/types.h>
 #include <radray/types.h>
 
 namespace radray {
@@ -13,7 +14,7 @@ class SurfacePresenter;
 
 enum class LowLatencyMode {
     Disabled,
-    ReflexOff,  // 保留遥测，关闭 Sleep 和 Boost。
+    ReflexOff,  // 关闭低延迟模式和 Boost，保留每帧 Sleep 和遥测。
     Reflex,
     ReflexBoost
 };
@@ -37,6 +38,7 @@ enum class LowLatencyWaitStatus {
 
 struct LowLatencyConfig {
     LowLatencyMode Mode{LowLatencyMode::Disabled};
+    // 三档 Reflex 均透传此间隔。宿主自行限帧时填 0。
     uint32_t MinimumIntervalUs{};
     gpu::LatencySleepMode GetSleepMode() const noexcept;
 };
@@ -65,10 +67,12 @@ public:
     // 每次独立渲染（含拖拽重绘）先推进一次，与 FrameScheduler 帧槽无关。Shutdown 后返回 0。
     uint64_t BeginFrame() noexcept;
     uint64_t GetCurrentFrameId() const noexcept;
-    // 输入采样前调用。Skipped 允许继续建链；超时后可用同一帧号继续等待。
+    // 输入采样前调用。Ready 仅表示本帧等待完成，限帧取决于生效配置。
+    // Skipped 允许继续建链；超时后可用同一帧号继续等待。
     // Vulkan 排空旧信号与本帧等待共用超时预算。降级准入也支持超时；零为轮询。
     // NVAPI Sleep 为同步调用，无严格超时上限；零预算不会启动同步 Sleep。
     LowLatencyWaitStatus Wait(uint64_t frameId, uint64_t timeoutMs = 100) noexcept;
+    // 先发 SimulationStart。SurfacePresenter 自动发送 PresentStart 和 PresentEnd。
     void SetMarker(uint64_t frameId, gpu::LatencyMarker marker) const noexcept;
     // 从旧到新写入最近的记录；预热期间可含帧号 0 的占位记录。
     size_t QueryTimings(std::span<gpu::LatencyTimingSample> out) const noexcept;

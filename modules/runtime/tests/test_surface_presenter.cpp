@@ -12,6 +12,7 @@
 #include <semaphore>
 #include <span>
 #include <string>
+#include <radray/gpu/low_latency.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 #include <radray/logger.h>
@@ -27,6 +28,7 @@
 #include <radray/runtime/render_graph_pipeline.h>
 #include "test_fakes.h"
 #include <radray/scope_guard.h>
+#include <radray/types.h>
 #include <radray/platform.h>
 #if defined(RADRAY_PLATFORM_WINDOWS)
 #include <radray/win32_headers.h>
@@ -197,6 +199,7 @@ public:
         if (reflex && Probe.RejectLowLatencyChain) return {.Status = gpu::SwapChainResultCode::Unsupported};
         auto desc = requested;
         desc.PresentQueue = &Queue;
+        Native.PresentId = true;
         Native.PresentWait = Probe.SupportsPresentWait;
         Native.SwapChainMaintenance = !Probe.NeedsProof;
         auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
@@ -269,10 +272,10 @@ gpu::LatencySleepResult TestLatency::SleepNative(uint64_t, uint64_t frameId, std
     return {_surface.SleepStatus, _surface.PendingSleepId};
 }
 void TestLatency::MarkNative(uint64_t, uint64_t frameId, gpu::LatencyMarker marker) noexcept {
-    if (_surface.OnMarker) _surface.OnMarker();
     ++_surface.MarkerCalls;
     _surface.LastMarkerFrameId = frameId;
     _surface.LastMarker = marker;
+    if (_surface.OnMarker) _surface.OnMarker();
 }
 size_t TestLatency::ReadTimings(uint64_t, std::span<gpu::LatencyTimingSample> out) noexcept {
     ++_surface.TimingCalls;
@@ -853,13 +856,13 @@ TEST_F(SurfacePresenterTest, LatencyIdIsCapturedAtAcquireIndependentlyOfTheSched
     ASSERT_TRUE(_frame.HasImage());
     EXPECT_EQ(session->BeginFrame(), 7u);
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    EXPECT_EQ(_pipe->SubmittedLatencyId, 6u);
+    EXPECT_FALSE(_pipe->SubmittedLatencyId);
     EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
     EXPECT_EQ(_first.LastPresentId, 6u);
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    EXPECT_EQ(_pipe->SubmittedLatencyId, 7u);
+    EXPECT_FALSE(_pipe->SubmittedLatencyId);
     EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
     EXPECT_EQ(_first.LastPresentId, 7u);
 }
@@ -943,7 +946,7 @@ TEST_F(SurfacePresenterTest, ReflexUsesFrameIdAndUpdatesModeWithoutReplacingChai
         EXPECT_EQ(_first.Sleeps, static_cast<uint32_t>(i));
         ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
         ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-        EXPECT_EQ(_pipe->SubmittedLatencyId, current);
+        EXPECT_FALSE(_pipe->SubmittedLatencyId);
         EXPECT_EQ(_first.LastPresentId, current);
         EXPECT_EQ(_first.Creates, 1u);
         const auto next = session->BeginFrame();
@@ -1042,7 +1045,7 @@ TEST_F(SurfacePresenterTest, RejectedBoostDoesNotDisableReflexOffOrOtherInterval
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, true, 4167}));
 }
 
-TEST_F(SurfacePresenterTest, RejectedReflexOffIgnoresIntervalUntilForcedRecreation) {
+TEST_F(SurfacePresenterTest, RejectedReflexOffRetriesOnlyWhenTheIntervalChanges) {
     _first.Reflex = true;
     _first.RejectedSleepMode = gpu::LatencySleepMode{};
     auto presenter = Attach();
@@ -1052,16 +1055,15 @@ TEST_F(SurfacePresenterTest, RejectedReflexOffIgnoresIntervalUntilForcedRecreati
     EXPECT_EQ(_first.SleepModeCalls, 1u);
 
     _first.RejectedSleepMode.reset();
-    EXPECT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 8334}));
     ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
     EXPECT_FALSE(session->IsActive());
     EXPECT_EQ(_first.SleepModeCalls, 1u);
 
-    _request.ForceRecreate = true;
+    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 8334}));
     ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
     EXPECT_TRUE(session->IsActive());
     EXPECT_EQ(_first.SleepModeCalls, 2u);
-    EXPECT_EQ(_first.SleepMode, gpu::LatencySleepMode{});
+    EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
 }
 
 TEST_F(SurfacePresenterTest, ReflexOffSwitchesWithoutRebuildingAndKeepsTelemetryActive) {
@@ -1081,30 +1083,28 @@ TEST_F(SurfacePresenterTest, ReflexOffSwitchesWithoutRebuildingAndKeepsTelemetry
         // Capture belongs to acquire, even when the host has already advanced.
         session->BeginFrame();
         EXPECT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-        EXPECT_EQ(_pipe->SubmittedLatencyId, frameId);
+        EXPECT_FALSE(_pipe->SubmittedLatencyId);
         EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
         EXPECT_EQ(_first.LastPresentId, frameId);
     };
 
-    // ReflexOff initial frame: chain created once, sleep disabled and zero interval.
+    // The first frame activates the chain after the input wait.
+    EXPECT_EQ(session->Wait(10), LowLatencyWaitStatus::Skipped);
     drawAndPresent(10);
     EXPECT_EQ(_first.Creates, 1u);
     EXPECT_TRUE(session->IsActive());
     EXPECT_EQ(session->GetEffectiveMode(), LowLatencyMode::ReflexOff);
-    EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 0}));
+    EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
     EXPECT_EQ(_first.SleepModeCalls, 1u);
     EXPECT_EQ(_first.Sleeps, 0u);
     EXPECT_EQ(_first.PacingWaits, 0u);
-    session->SetMarker(10, gpu::LatencyMarker::SimulationStart);
-    EXPECT_EQ(_first.MarkerCalls, 1u);
-    EXPECT_EQ(_first.LastMarkerFrameId, 10u);
-    EXPECT_EQ(_first.LastMarker, gpu::LatencyMarker::SimulationStart);
+    EXPECT_EQ(_first.MarkerCalls, 0u);
     array<gpu::LatencyTimingSample, 4> samples{};
     EXPECT_EQ(session->QueryTimings(samples), 3u);
     EXPECT_EQ(samples[0].FrameId, 10u);
     EXPECT_EQ(samples[2].GpuRenderEndTimeUs, 600u);
 
-    // ReflexOff -> Reflex: same chain, sleeps enabled.
+    // ReflexOff -> Reflex: same chain, low latency enabled.
     ASSERT_TRUE(session->Configure({LowLatencyMode::Reflex}));
     EXPECT_EQ(session->Wait(11), LowLatencyWaitStatus::Ready);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, false, 0}));
@@ -1121,26 +1121,32 @@ TEST_F(SurfacePresenterTest, ReflexOffSwitchesWithoutRebuildingAndKeepsTelemetry
     EXPECT_EQ(_first.Creates, 1u);
 
     ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 8334}));
-    EXPECT_EQ(session->Wait(13), LowLatencyWaitStatus::Skipped);
-    EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 0}));
-    EXPECT_EQ(_first.Sleeps, 2u);
+    EXPECT_EQ(session->Wait(13), LowLatencyWaitStatus::Ready);
+    EXPECT_EQ(session->Wait(13), LowLatencyWaitStatus::Ready);
+    EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
+    EXPECT_EQ(_first.Sleeps, 3u);
     EXPECT_EQ(_first.PacingWaits, 0u);
+    session->SetMarker(13, gpu::LatencyMarker::SimulationStart);
+    session->SetMarker(13, gpu::LatencyMarker::InputSample);
     drawAndPresent(13);
     EXPECT_EQ(_first.Creates, 1u);
     EXPECT_TRUE(session->IsActive());
-    session->SetMarker(13, gpu::LatencyMarker::InputSample);
-    EXPECT_EQ(_first.MarkerCalls, 2u);
+    EXPECT_EQ(_first.MarkerCalls, 4u);
+    EXPECT_EQ(_first.LastMarkerFrameId, 13u);
+    EXPECT_EQ(_first.LastMarker, gpu::LatencyMarker::PresentEnd);
     EXPECT_EQ(session->QueryTimings(samples), 3u);
 
-    // ReflexBoost -> ReflexOff directly via AcquireFrame also syncs {false, false, 0} without rebuilding.
+    // A zero interval still calls Sleep, allowing driver overrides.
     ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 4167}));
+    EXPECT_EQ(session->Wait(14), LowLatencyWaitStatus::Ready);
     drawAndPresent(14);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, true, 4167}));
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 4167}));
+    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
+    EXPECT_EQ(session->Wait(15), LowLatencyWaitStatus::Ready);
     drawAndPresent(15);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 0}));
     EXPECT_EQ(_first.Creates, 1u);
-    EXPECT_EQ(_first.Sleeps, 2u);
+    EXPECT_EQ(_first.Sleeps, 5u);
     EXPECT_EQ(_first.PacingWaits, 0u);
 
     // Switching back to Disabled retires and rebuilds a normal swap chain.
@@ -1154,11 +1160,91 @@ TEST_F(SurfacePresenterTest, ReflexOffSwitchesWithoutRebuildingAndKeepsTelemetry
     EXPECT_EQ(_first.TimingCalls, timingCallsBefore);
 }
 
+TEST_F(SurfacePresenterTest, MarkersRequireSimulationStartOnTheCurrentTarget) {
+    using Marker = gpu::LatencyMarker;
+    _first.Reflex = true;
+    auto presenter = Attach();
+    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
+    const auto draw = [&](uint64_t id) {
+        session->SetMarker(id, Marker::SimulationStart);
+        _frame = presenter->AcquireFrame(_request).Frame;
+        ASSERT_TRUE(_frame.HasImage());
+        session->SetMarker(id, Marker::TriggerFlash);
+        session->SetMarker(id, Marker::RenderSubmitStart);
+        ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        session->SetMarker(id, Marker::RenderSubmitEnd);
+        ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+        EXPECT_EQ(_first.LastPresentId, id);
+    };
+    draw(1);
+    EXPECT_EQ(_first.MarkerCalls, 0u);
+    _first.FailAcquireOnce = true;
+    draw(session->BeginFrame());
+    EXPECT_TRUE(_first.UsedOldChain);
+    EXPECT_EQ(_first.MarkerCalls, 1u);
+    EXPECT_EQ(_first.LastMarker, Marker::SimulationStart);
+    presenter->NotifyHidden();
+    draw(session->BeginFrame());
+    EXPECT_EQ(_first.MarkerCalls, 1u);
+    draw(session->BeginFrame());
+    EXPECT_EQ(_first.MarkerCalls, 7u);
+    EXPECT_EQ(_first.LastMarker, Marker::PresentEnd);
+}
+
+TEST_F(SurfacePresenterTest, PresentMarkersWrapOnlyNativePresentsAndIgnoreDuplicates) {
+    using Marker = gpu::LatencyMarker;
+    _first.Reflex = true;
+    auto presenter = Attach();
+    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
+    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    const auto id = session->BeginFrame();
+    session->SetMarker(id, Marker::TriggerFlash);
+    session->SetMarker(id, Marker::InputSample);
+    EXPECT_EQ(_first.MarkerCalls, 0u);
+    session->SetMarker(id, Marker::SimulationStart);
+    session->SetMarker(id, Marker::SimulationStart);
+    session->SetMarker(id - 1, Marker::SimulationStart);
+    session->SetMarker(id - 1, Marker::TriggerFlash);
+    session->SetMarker(id + 1, Marker::InputSample);
+    session->SetMarker(id, Marker::PresentEnd);
+    EXPECT_EQ(_first.MarkerCalls, 1u);
+    _frame = presenter->AcquireFrame(_request).Frame;
+    ASSERT_TRUE(_frame.HasImage());
+    EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Skipped);
+    EXPECT_EQ(_first.MarkerCalls, 1u);
+
+    _frame = presenter->AcquireFrame(_request).Frame;
+    ASSERT_TRUE(_frame.HasImage());
+    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+    _first.OnMarker = [&] {
+        EXPECT_EQ(_first.FencesCreated, 1u);
+        EXPECT_EQ(_first.LastMarkerFrameId, id);
+        EXPECT_EQ(_first.LastMarker, _first.Presents ? Marker::PresentEnd : Marker::PresentStart);
+    };
+    EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    _first.OnMarker = {};
+    EXPECT_EQ(_first.MarkerCalls, 3u);
+    session->SetMarker(id, Marker::PresentStart);
+    session->SetMarker(id, Marker::PresentEnd);
+    EXPECT_EQ(_first.MarkerCalls, 3u);
+
+    const auto next = session->BeginFrame();
+    session->SetMarker(next, Marker::SimulationStart);
+    _frame = presenter->AcquireFrame(_request).Frame;
+    ASSERT_TRUE(_frame.HasImage());
+    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+    session->SetMarker(next, Marker::PresentStart);
+    EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    session->SetMarker(next, Marker::PresentEnd);
+    EXPECT_EQ(_first.MarkerCalls, 6u);
+}
+
 TEST_F(SurfacePresenterTest, SwapChainReplacementDrainsInputMarkersBeforeRetiringTheChain) {
     _first.Reflex = true;
     auto presenter = Attach();
     auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
     ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    session->SetMarker(1, gpu::LatencyMarker::SimulationStart);
     std::binary_semaphore entered{0};
     _first.OnMarker = [&] {
         entered.release();
@@ -1174,7 +1260,8 @@ TEST_F(SurfacePresenterTest, SwapChainReplacementDrainsInputMarkersBeforeRetirin
     ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
     input.join();
     _first.OnMarker = {};
-    EXPECT_EQ(_first.MarkerCalls, 1u);
+    session->SetMarker(1, gpu::LatencyMarker::TriggerFlash);
+    EXPECT_EQ(_first.MarkerCalls, 2u);
     EXPECT_EQ(_first.ChainsDestroyed, 1u);
     EXPECT_TRUE(session->IsActive());
 }
@@ -1255,7 +1342,7 @@ TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownC
     EXPECT_EQ(pacer.Wait({.LatencyPacing = SurfaceLatencyPacing::Disabled}), SurfacePacingStatus::Skipped);
 }
 
-TEST_F(SurfacePresenterTest, ReflexOffFallsBackToDisabledWithoutRetryingOrPacing) {
+TEST_F(SurfacePresenterTest, ReflexOffFallbackPreservesWindowPacingWithoutRetrying) {
     for (bool hasExtension : {false, true}) {
         TestSurface surface;
         surface.Reflex = hasExtension;
@@ -1275,7 +1362,7 @@ TEST_F(SurfacePresenterTest, ReflexOffFallsBackToDisabledWithoutRetryingOrPacing
         auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, &surface}).Unwrap();
         auto session = presenter->GetOrCreateLowLatencySession().Unwrap();
         ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-        SurfaceFrameRequest request{.Width = 160, .Height = 120, .Vsync = true};
+        SurfaceFrameRequest request{.Width = 160, .Height = 120, .Vsync = !hasExtension, .LatencyPacing = hasExtension ? SurfaceLatencyPacing::Enabled : SurfaceLatencyPacing::Auto};
         const uint32_t expectedCreates = hasExtension ? 2u : 1u;
         for (uint64_t i = 1; i <= 3; ++i) {
             EXPECT_EQ(session->BeginFrame(), i);
@@ -1286,9 +1373,9 @@ TEST_F(SurfacePresenterTest, ReflexOffFallsBackToDisabledWithoutRetryingOrPacing
             ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
             EXPECT_EQ(session->GetState(), LowLatencySessionState::Fallback);
             EXPECT_EQ(surface.Creates, expectedCreates);
-            EXPECT_EQ(surface.PacingWaits, 0u);
+            EXPECT_EQ(surface.PacingWaits, i >= 3 ? 1u : 0u);
             EXPECT_EQ(surface.Sleeps, 0u);
-            EXPECT_EQ(surface.LastPresentId, 0u);
+            EXPECT_EQ(surface.LastPresentId, i);
         }
         presenter->Shutdown();
     }
@@ -1714,8 +1801,9 @@ TEST_P(SurfacePresenterGpuTest, SingleWindowLowLatencyResizeAndTelemetry) {
         if (i == 11) ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost}));
         request.ForceRecreate = i == 5;
         const auto id = session->BeginFrame();
+        const bool active = session->IsActive();
         const auto wait = session->Wait(id, 2000);
-        ASSERT_TRUE(wait == LowLatencyWaitStatus::Ready || wait == LowLatencyWaitStatus::Skipped);
+        ASSERT_EQ(wait, active ? LowLatencyWaitStatus::Ready : LowLatencyWaitStatus::Skipped);
         session->SetMarker(id, gpu::LatencyMarker::SimulationStart);
         session->SetMarker(id, gpu::LatencyMarker::InputSample);
         session->SetMarker(id, gpu::LatencyMarker::SimulationEnd);
@@ -1726,10 +1814,8 @@ TEST_P(SurfacePresenterGpuTest, SingleWindowLowLatencyResizeAndTelemetry) {
         session->SetMarker(id, gpu::LatencyMarker::RenderSubmitStart);
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         session->SetMarker(id, gpu::LatencyMarker::RenderSubmitEnd);
-        EXPECT_EQ(pipe.SubmittedLatencyId, GetParam() == gpu::GpuBackend::Vulkan && i != 6 ? std::optional{id} : std::nullopt);
-        session->SetMarker(id, gpu::LatencyMarker::PresentStart);
+        EXPECT_FALSE(pipe.SubmittedLatencyId);
         const auto result = presenter->Present(std::move(frame));
-        session->SetMarker(id, gpu::LatencyMarker::PresentEnd);
         if (result == SurfacePresentStatus::Skipped && gpu::test::IsInactiveTestDesktop()) GTEST_SKIP() << "Inactive desktop";
         EXPECT_EQ(result, SurfacePresentStatus::Presented);
         records = std::max(records, session->QueryTimings(timings));

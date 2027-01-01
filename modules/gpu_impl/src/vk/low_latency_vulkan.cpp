@@ -3,11 +3,31 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <limits>
+#include <optional>
+#include <span>
+#include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
+#include <radray/gpu_impl/backend/vulkan_helper.h>  // IWYU pragma: keep
+#include <radray/gpu_impl/backend/vulkan_impl.h>
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
+#include <radray/inline_vector.h>
 #include <radray/logger.h>
+#include <radray/types.h>
+#include <volk.h>
+#include <vulkan/vulkan_core.h>
 
 namespace radray::gpu::vulkan {
+
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::SimulationStart) == VK_LATENCY_MARKER_SIMULATION_START_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::SimulationEnd) == VK_LATENCY_MARKER_SIMULATION_END_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::RenderSubmitStart) == VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::RenderSubmitEnd) == VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::PresentStart) == VK_LATENCY_MARKER_PRESENT_START_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::PresentEnd) == VK_LATENCY_MARKER_PRESENT_END_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::InputSample) == VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+static_assert(static_cast<VkLatencyMarkerNV>(LatencyMarker::TriggerFlash) == VK_LATENCY_MARKER_TRIGGER_FLASH_NV);
 
 LowLatencyVulkan::LowLatencyVulkan(DeviceVulkan* device) noexcept : LowLatencyDriver(*device), _device(device) {}
 
@@ -81,10 +101,18 @@ void LowLatencyVulkan::MarkNative(uint64_t handle, uint64_t frameId, LatencyMark
 }
 
 size_t LowLatencyVulkan::ReadTimings(uint64_t handle, std::span<LatencyTimingSample> out) noexcept {
-    array<VkLatencyTimingsFrameReportNV, 64> reports{};
-    for (auto& report : reports) report.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
-    VkGetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV, nullptr, static_cast<uint32_t>(reports.size()), reports.data()};
-    _device->Ftb.vkGetLatencyTimingsNV(_device->Device, std::bit_cast<VkSwapchainKHR>(handle), &info);
+    const auto chain = std::bit_cast<VkSwapchainKHR>(handle);
+    VkGetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV, nullptr, 0, nullptr};
+    _device->Ftb.vkGetLatencyTimingsNV(_device->Device, chain, &info);
+    if (!info.timingCount) return 0;
+
+    // The driver writes oldest first. Read the full history before taking the newest samples.
+    InlineVector<VkLatencyTimingsFrameReportNV, 64> reports;
+    reports.reserve(info.timingCount);
+    for (uint32_t i = 0; i < info.timingCount; ++i)
+        reports.emplace_back().sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
+    info.pTimings = reports.data();
+    _device->Ftb.vkGetLatencyTimingsNV(_device->Device, chain, &info);
     const auto available = std::min<size_t>(info.timingCount, reports.size());
     const auto count = std::min(out.size(), available);
     for (size_t i = 0; i < count; ++i) {

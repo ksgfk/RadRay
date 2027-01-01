@@ -3203,7 +3203,7 @@ Nullable<shared_ptr<DeviceVulkan>> InitializeDeviceVulkan(
         if (deviceR->IsDeviceLost()) return nullptr;
         for (const auto& group : deviceR->Queues)
             for (const auto& other : group)
-                if (other->Queue == handle) queue->Mutex = other->Mutex;
+                if (other->Queue == handle) queue->Shared = other->Shared;
         deviceR->Queues[static_cast<size_t>(q.Type)].emplace_back(std::move(queue));
     }
     deviceR->SupportedFeatures = supportedFeatures;
@@ -3346,7 +3346,7 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
 
 bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept {
     RADRAY_PROFILE_SCOPE_N("QueueVulkan::Submit");
-    if (Device->IsDeviceLost()) return false;
+    if (Device->IsDeviceLost() || vulkan.LatencyFrameId == 0) return false;
     InlineVector<VkCommandBuffer, 8> cmdBufs;
     cmdBufs.reserve(desc.CmdBuffers.size());
     for (auto i : desc.CmdBuffers) {
@@ -3403,8 +3403,6 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.pNext = useTimelineSubmit ? &timelineInfo : nullptr;
-    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, vulkan.LatencyFrameId.value_or(0)};
-    if (latency.presentID && Device->LowLatency && Device->LowLatencyRevision >= 3) submitInfo.pNext = &latency;
     submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
     submitInfo.pWaitSemaphores = waitSemaphores.empty() ? nullptr : waitSemaphores.data();
     submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
@@ -3413,18 +3411,23 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
     submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size());
     submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
-    std::lock_guard lock{*Mutex};
+    std::lock_guard lock{Shared->Mutex};
     if (Device->IsDeviceLost()) return false;
+    // Omitting the structure inherits the last explicit ID. Clear it once on the next untagged submit.
+    const bool supportsAttribution = Device->LowLatency && Device->LowLatencyRevision >= 3;
+    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, vulkan.LatencyFrameId.value_or(0)};
+    if (supportsAttribution && (latency.presentID || Shared->HasExplicitLatencyId)) submitInfo.pNext = &latency;
     if (auto vr = Device->Ftb.vkQueueSubmit(Queue, 1, &submitInfo, submitFence);
         vr != VK_SUCCESS) {
         if (Device->MarkDeviceLost(vr, "vkQueueSubmit")) return false;
         RADRAY_ABORT("vkQueueSubmit failed: {}", vr);
     }
+    Shared->HasExplicitLatencyId = supportsAttribution && latency.presentID;
     return true;
 }
 
 void QueueVulkan::Wait() noexcept {
-    std::lock_guard lock{*Mutex};
+    std::lock_guard lock{Shared->Mutex};
     if (Device->IsDeviceLost()) return;
     if (auto vr = Device->Ftb.vkQueueWaitIdle(Queue);
         vr != VK_SUCCESS) {
@@ -5099,8 +5102,8 @@ VkResult DeviceVulkan::WaitDeviceIdleSerialized() noexcept {
     vector<std::unique_lock<std::mutex>> locks;
     for (const auto& type : Queues)
         for (const auto& queue : type)
-            if (std::ranges::none_of(locks, [&](const auto& lock) { return lock.mutex() == queue->Mutex.get(); }))
-                locks.emplace_back(*queue->Mutex);
+            if (std::ranges::none_of(locks, [&](const auto& lock) { return lock.mutex() == &queue->Shared->Mutex; }))
+                locks.emplace_back(queue->Shared->Mutex);
     return Ftb.vkDeviceWaitIdle(Device);
 }
 
@@ -5161,7 +5164,7 @@ void DeviceVulkan::EnsureLostDeviceDrained() noexcept {
 
 VkResult DeviceVulkan::WaitPresentationIdle(QueueVulkan& queue) noexcept {
     // Other queues may still need to submit timeline signals that unblock presentation.
-    std::lock_guard lock{*queue.Mutex};
+    std::lock_guard lock{queue.Shared->Mutex};
     if (IsDeviceLost()) return VK_ERROR_DEVICE_LOST;
     return Ftb.vkQueueWaitIdle(queue.Queue);
 }

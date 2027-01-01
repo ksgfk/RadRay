@@ -3,36 +3,61 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
-#include <mutex>
+#include <cstddef>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <variant>
 #include <radray/enum_flags.h>
 #include <radray/logger.h>
 #include <radray/profiler.h>
+#include <radray/gpu/low_latency.h>
 #include <radray/gpu/swap_chain.h>
+#include <radray/gpu/types.h>
 #include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu_impl/rhi_validation.h>
+#include <radray/nullable.h>
 #include <radray/platform.h>
 #include <radray/ring_buffer.h>
-#include <radray/scope_guard.h>
+#include <radray/types.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/frame_slot.h>
 #include <radray/runtime/gpu_device.h>
 #include <radray/runtime/low_latency_session.h>
+#include <radray/runtime/rdg.h>
 
+#ifdef RADRAY_PLATFORM_WINDOWS
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <basetsd.h>
+#include <combaseapi.h>
+#include <dxgi.h>
+#include <dxgi1_6.h>
+#include <dxgicommon.h>
+#include <intsafe.h>
+#include <minwindef.h>
+#include <windef.h>
+#include <winerror.h>
+#include <wingdi.h>
+#include <winnt.h>
+#include <winuser.h>
+#include <wrl/client.h>
+#include <string_view>
+#endif
 #ifdef RADRAY_ENABLE_D3D12
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
+#include <dxgi1_2.h>
+#include <handleapi.h>
+#include <processthreadsapi.h>
+#include <synchapi.h>
+#include <winbase.h>
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
-#endif
-#ifdef RADRAY_PLATFORM_WINDOWS
-#include <radray/win32_headers.h>
-#include <dxgi1_6.h>
-#include <wrl/client.h>
-#include <string_view>
+#include <radray/gpu_impl/backend/vulkan_impl.h>
+#include <volk.h>
+#include <vulkan/vulkan_core.h>
 #endif
 
 namespace radray {
@@ -76,6 +101,15 @@ bool ShouldPace(const Request& request) noexcept {
     if (request.LatencyPacing == SurfaceLatencyPacing::Disabled) return false;
     if (request.LatencyPacing == SurfaceLatencyPacing::Enabled) return true;
     return request.Vsync;
+}
+
+template <class Fn>
+gpu::SwapChainPresentResult PresentWithMarkers(Nullable<LowLatencySession*> session, uint64_t latencyId, Fn&& present) noexcept {
+    if (!session || !latencyId) return present();
+    session->SetMarker(latencyId, gpu::LatencyMarker::PresentStart);
+    const auto result = present();
+    session->SetMarker(latencyId, gpu::LatencyMarker::PresentEnd);
+    return result;
 }
 
 bool ValidateRequest(const SurfaceFrameRequest& request, bool vulkan) noexcept {
@@ -315,7 +349,7 @@ struct VulkanChainState {
     Code Update(const gpu::SwapChainDescriptor& requested, bool usePresentWait, bool deferExtent) noexcept;
     VkResult AcquirePresentFence(VkFence& fence) noexcept;
     bool CreateReleaseSemaphores(gpu::Device& device) noexcept;
-    gpu::SwapChainPresentResult Present(uint32_t index, uint64_t latencyId) noexcept;
+    gpu::SwapChainPresentResult Present(uint32_t index, uint64_t latencyId, Nullable<LowLatencySession*> session) noexcept;
     bool NeedsSuccessorProof() const noexcept;
     void Drain() noexcept;
 };
@@ -424,7 +458,7 @@ bool VulkanChainState::CreateReleaseSemaphores(gpu::Device& device) noexcept {
     return true;
 }
 
-gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t latencyId) noexcept {
+gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t latencyId, Nullable<LowLatencySession*> session) noexcept {
     auto& device = *Native->Device;
     uint64_t presentId{};
     if (Native->Config.LowLatency) {
@@ -442,7 +476,9 @@ gpu::SwapChainPresentResult VulkanChainState::Present(uint32_t index, uint64_t l
             return {.Status = gpu::vulkan::GetPresentStatus(vr), .NativeStatusCode = vr};
         }
     }
-    const auto result = Native->PresentNative(ReleaseSemaphores[index].Native, presentId, fence);
+    const auto result = PresentWithMarkers(session, latencyId, [&] {
+        return Native->PresentNative(ReleaseSemaphores[index].Native, presentId, fence);
+    });
     const bool success = result.Status == Code::Ok || result.Status == Code::Suboptimal;
     // OUT_OF_DATE 与 SURFACE_LOST 仍入队等待信号量和呈现围栏。只有成功提交的 ID 可用于节流。
     if (success || result.Status == Code::OutOfDate || result.Status == Code::SurfaceLost) {
@@ -569,20 +605,44 @@ struct SurfacePacer::SharedState {
     }
 
     Code Wait(uint32_t latency, const std::optional<Clock::time_point>& deadline) noexcept {
-        std::unique_lock lock(Mutex);
-        if (Closed) return Code::NotReady;
-        const auto generation = GenerationId;
-        const auto ready = [&] { return generation != GenerationId || (!Waiting && !InFrame); };
-        if (!ready() && (!deadline || !Changed.wait_until(lock, *deadline, ready))) return Code::NotReady;
-        if (Closed || generation != GenerationId) return Code::NotReady;
+        uint64_t generation;
 #ifdef RADRAY_ENABLE_D3D12
-        if (Event && !TokenHeld) {
-            const auto lease = Event;
-            Waiting = true;
-            lock.unlock();
+        shared_ptr<Win32EventLease> lease;
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+        Nullable<gpu::vulkan::SwapChainVulkan*> chain{nullptr};
+        uint64_t id{};
+#else
+        // DXGI applies the latency limit to the swap chain when it is configured.
+        (void)latency;
+#endif
+        {
+            std::unique_lock lock(Mutex);
+            if (Closed) return Code::NotReady;
+            generation = GenerationId;
+            const auto ready = [&] { return generation != GenerationId || (!Waiting && !InFrame); };
+            if (!ready() && (!deadline || !Changed.wait_until(lock, *deadline, ready))) return Code::NotReady;
+            if (Closed || generation != GenerationId) return Code::NotReady;
+#ifdef RADRAY_ENABLE_D3D12
+            if (Event && !TokenHeld) {
+                lease = Event;
+                Waiting = true;
+            }
+#endif
+#ifdef RADRAY_ENABLE_VULKAN
+            if (Chain && SuccessfulIds.Size() >= latency) {
+                // Detach waits for ActiveVkWaiter before retiring this chain.
+                chain = Chain;
+                id = SuccessfulIds[SuccessfulIds.Size() - latency];
+                Waiting = ActiveVkWaiter = true;
+            }
+#endif
+        }
+#ifdef RADRAY_ENABLE_D3D12
+        if (lease) {
             const auto ms = deadline ? std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now()).count() : 0;
             const auto result = WaitForSingleObjectEx(lease->Event, static_cast<DWORD>(std::clamp<int64_t>(ms, 0, INFINITE - 1)), FALSE);
-            lock.lock();
+            std::lock_guard lock(Mutex);
             if (generation != GenerationId) return Code::NotReady;
             Waiting = false;
             TokenHeld = result == WAIT_OBJECT_0;
@@ -592,18 +652,14 @@ struct SurfacePacer::SharedState {
         }
 #endif
 #ifdef RADRAY_ENABLE_VULKAN
-        if (Chain && SuccessfulIds.Size() >= latency) {
-            const auto id = SuccessfulIds[SuccessfulIds.Size() - latency];
-            auto& device = *Chain->Device;
-            const auto native = Chain->Chain;
-            const bool wait2 = Chain->Config.Wait2;
-            Waiting = ActiveVkWaiter = true;
-            lock.unlock();
+        if (chain) {
+            auto& device = *chain->Device;
+            const auto native = chain->Chain;
             VkPresentWait2InfoKHR wait{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, id, RemainingTimeoutNs(deadline)};
-            const auto vr = wait2 ? device.Ftb.vkWaitForPresent2KHR(device.Device, native, &wait)
-                                  : device.Ftb.vkWaitForPresentKHR(device.Device, native, id, wait.timeout);
+            const auto vr = chain->Config.Wait2 ? device.Ftb.vkWaitForPresent2KHR(device.Device, native, &wait)
+                                                : device.Ftb.vkWaitForPresentKHR(device.Device, native, id, wait.timeout);
             device.MarkDeviceLost(vr, "WaitForPresent");
-            lock.lock();
+            std::lock_guard lock(Mutex);
             ActiveVkWaiter = Waiting = false;
             Changed.notify_all();
             if (generation != GenerationId) return Code::NotReady;
@@ -611,9 +667,6 @@ struct SurfacePacer::SharedState {
                 while (!SuccessfulIds.Empty() && SuccessfulIds.Front() <= id) SuccessfulIds.PopFront();
             return gpu::vulkan::GetPresentStatus(vr);
         }
-#else
-        // DXGI applies the latency limit to the swap chain when it is configured.
-        (void)latency;
 #endif
         return Code::Ok;
     }
@@ -785,10 +838,9 @@ public:
         }
         if (!Session->Deactivate(LowLatencySessionState::Fallback)) return Code::Error;
         if (Device.GetDevice().IsDeviceLost()) return Code::DeviceLost;
-        if (mode.Enabled) {
-            desired.LatencyPacing = SurfaceLatencyPacing::Enabled;
-            desired.MaxFrameLatency = 1;
-        }
+        if (!mode.Enabled) return ConfigureChain(request, force);
+        desired.LatencyPacing = SurfaceLatencyPacing::Enabled;
+        desired.MaxFrameLatency = 1;
         return ConfigureChain(desired, force);
     }
 
@@ -1129,7 +1181,7 @@ gpu::SwapChainPresentResult SurfacePresenter::State::Present() noexcept {
 #ifdef RADRAY_ENABLE_VULKAN
     if (auto* vk = std::get_if<VulkanChainState>(&Active.Native)) {
         const auto previous = vk->LastId;
-        const auto result = vk->Present(ImageIndex, Import.LatencyFrameId.value_or(0));
+        const auto result = vk->Present(ImageIndex, Import.LatencyFrameId.value_or(0), Session);
         if (vk->UsePresentWait && previous != vk->LastId && (result.Status == Code::Ok || result.Status == Code::Suboptimal)) {
             std::lock_guard lock(Pacing->Mutex);
             Pacing->SuccessfulIds.PushBack(vk->LastId);
@@ -1141,7 +1193,10 @@ gpu::SwapChainPresentResult SurfacePresenter::State::Present() noexcept {
 #ifdef RADRAY_ENABLE_D3D12
     if (auto* dx = std::get_if<D3D12ChainState>(&Active.Native)) {
         // 取帧时已经等待准入。DO_NOT_WAIT 会在队列繁忙时拒绝已渲染的帧。
-        const auto result = dx->FinishPresent(Active.Chain->Present({.D3D12 = gpu::D3D12PresentOptions{.AllowTearing = !Applied.Vsync && Applied.AllowTearing}}));
+        const gpu::SwapChainPresentDescriptor desc{.D3D12 = gpu::D3D12PresentOptions{.AllowTearing = !Applied.Vsync && Applied.AllowTearing}};
+        const auto result = dx->FinishPresent(PresentWithMarkers(Session, Import.LatencyFrameId.value_or(0), [&] {
+            return Active.Chain->Present(desc);
+        }));
         if (ConsumesAdmission(result)) {
             std::lock_guard lock(Pacing->Mutex);
             Pacing->TokenHeld = false;

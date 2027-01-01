@@ -84,7 +84,7 @@ TEST(VulkanBorrow, ResourcesQueuesAndShutdownLeaveHostAlive) {
             EXPECT_FALSE(CreateDevice(desc));
             const auto& native = *static_cast<DeviceVulkan*>(detail::UnwrapValidationObject(device.Get()).Get());
             EXPECT_FALSE(native.EnabledFeatures.Core.samplerAnisotropy);
-            EXPECT_EQ(native.Queues[0][0]->Mutex, native.Queues[2][0]->Mutex);
+            EXPECT_EQ(native.Queues[0][0]->Shared, native.Queues[2][0]->Shared);
             EXPECT_TRUE(device->CreateBuffer({.Size = 256, .Memory = MemoryType::HostUpload, .Usage = BufferUse::MapWrite | BufferUse::CopySource}));
             EXPECT_TRUE(device->CreateTexture({.Dim = TextureDimension::Dim2D, .Width = 4, .Height = 4, .DepthOrArraySize = 1, .MipLevels = 1,
                                                .SampleCount = 1, .Format = TextureFormat::RGBA8_UNORM, .Usage = TextureUse::Resource}));

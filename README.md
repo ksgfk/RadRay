@@ -26,6 +26,10 @@ ctest --preset win-x64-debug
 
 Windows 会优先加载可执行文件旁的 `dxcompiler.dll` 和 `dxil.dll`。如果以前在输出目录部署过这两个文件，升级时应使用同一发布包中的两个 DLL 一起替换。
 
+## 集成测试
+
+Windows 单窗口宿主可参考 [NVIDIA Reflex 下游验收指南](docs/reflex-downstream-testing.md)，分别验证 D3D12 和 Vulkan 的模式切换、限帧、时间戳归属与 PCL Stats。
+
 ## License
 
 见 [LICENSE](LICENSE)。

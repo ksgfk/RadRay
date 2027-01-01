@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/runtime/frame_scheduler.h>
 #include <radray/runtime/low_latency_session.h>
 #include <radray/runtime/surface_presenter.h>
+#include <radray/types.h>
 #include "test_fakes.h"
 
 namespace radray {
@@ -19,11 +22,20 @@ TEST_F(LowLatencySessionTest, PresenterOwnsOneSessionEvenWithoutHardwareSupport)
     auto session = _presenter->GetOrCreateLowLatencySession().Unwrap();
     EXPECT_FALSE(session->IsSupported());
     EXPECT_FALSE(session->IsActive());
+    EXPECT_EQ(session->BeginFrame(), 1u);
+    EXPECT_EQ(session->BeginFrame(), 2u);
     EXPECT_EQ(session, _presenter->GetOrCreateLowLatencySession().Get());
     _presenter->Shutdown();
     EXPECT_EQ(session->BeginFrame(), 0u);
     EXPECT_FALSE(session->Configure({LowLatencyMode::Reflex}));
     EXPECT_FALSE(_presenter->GetOrCreateLowLatencySession());
+}
+
+TEST_F(LowLatencySessionTest, ReflexIntervalIsIndependentOfLowLatencyAndBoost) {
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::Disabled, 8334}.GetSleepMode()), gpu::LatencySleepMode{});
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::ReflexOff, 8334}.GetSleepMode()), (gpu::LatencySleepMode{false, false, 8334}));
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::Reflex, 8334}.GetSleepMode()), (gpu::LatencySleepMode{true, false, 8334}));
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::ReflexBoost, 8334}.GetSleepMode()), (gpu::LatencySleepMode{true, true, 8334}));
 }
 
 TEST_F(LowLatencySessionTest, LogicalFramesAndSuspensionPreserveConfiguration) {

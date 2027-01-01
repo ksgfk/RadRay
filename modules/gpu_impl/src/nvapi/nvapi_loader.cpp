@@ -1,6 +1,13 @@
 #include "nvapi_loader.h"
 
+#include <bit>
+#include <radray/nullable.h>
+#include <radray/types.h>
+#include <radray/win32_headers.h>  // IWYU pragma: keep
+#include <libloaderapi.h>
+#include <minwindef.h>
 #include <nvapi.h>
+#include <nvapi_lite_common.h>
 
 namespace radray::gpu::nvapi {
 NvapiLoader::NvapiLoader(HMODULE module, QueryInterface query, Unload unload) noexcept

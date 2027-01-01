@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstddef>
+#include <optional>
+#include <span>
 #include <radray/gpu/low_latency.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/types.h>
 
 namespace radray::gpu::vulkan {
