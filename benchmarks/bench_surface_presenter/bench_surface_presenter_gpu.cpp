@@ -90,7 +90,7 @@ struct RunConfig {
     bool Vsync{false};
     bool Validation{false};
     bool InjectSuboptimal{false};
-    bool UseWaitForPacing{false};
+    bool UsePacerWait{false};
     uint32_t Warmup{120};
     uint32_t Samples{600};
 };
@@ -126,15 +126,13 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
     pipePtr->Setup = [&](RDGBuilder& graph, FrameSlot&) {
         graph.AddClearColor(frame.ImportToGraph(graph), {0.1f, 0.2f, 0.3f, 1.0f});
     };
+    const auto pacer = presenter->GetPacer();
     SurfaceFrameRequest req{
         .Width = 256,
         .Height = 256,
         .BackBufferCount = 3,
-        .MaxFrameLatency = 2,
-        .WaitTimeoutMs = 1000,
-        .Vsync = cfg.Vsync,
         .AllowTearing = !cfg.Vsync,
-        .LatencyPacing = cfg.Pacing,
+        .Pacing = {.WaitTimeoutMs = 1000, .Vsync = cfg.Vsync, .LatencyPacing = cfg.Pacing},
     };
 
 #ifdef RADRAY_ENABLE_VULKAN
@@ -152,7 +150,7 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
     // 首帧建链
     for (uint32_t i = 0; i < cfg.Warmup; ++i) {
         PumpMessages();
-        if (cfg.UseWaitForPacing) (void)presenter->WaitForPacing(req);
+        if (cfg.UsePacerWait) (void)pacer.Wait(req.Pacing);
         (void)sched->BeginFrame();
         auto r = presenter->AcquireFrame(req);
         if (r.Status != SurfaceAcquireStatus::Acquired) {
@@ -190,7 +188,7 @@ void RunGpuBenchmark(benchmark::State& state, const RunConfig& cfg, bool& failed
         for (uint32_t i = 0; i < cfg.Samples; ++i) {
             PumpMessages();
             const auto t0 = Clock::now();
-            if (cfg.UseWaitForPacing) (void)presenter->WaitForPacing(req);
+            if (cfg.UsePacerWait) (void)pacer.Wait(req.Pacing);
             const auto tPace = Clock::now();
             (void)sched->BeginFrame();
             const auto tBeg = Clock::now();
@@ -271,7 +269,7 @@ int main(int argc, char** argv) {
         else if (arg == "--sp_suboptimal")
             cfg.InjectSuboptimal = true;
         else if (arg == "--sp_wait_pacing")
-            cfg.UseWaitForPacing = true;
+            cfg.UsePacerWait = true;
         else if (arg.starts_with("--sp_samples=") || arg.starts_with("--sp_warmup=")) {
             const auto value = arg.substr(arg.find('=') + 1);
             auto& target = arg.starts_with("--sp_samples=") ? cfg.Samples : cfg.Warmup;

@@ -6,7 +6,6 @@
 #include <radray/inline_vector.h>
 #include <radray/intrusive_ptr.h>
 #include <radray/nullable.h>
-#include <radray/gpu/low_latency.h>
 #include "external_resource.h"
 #include "swap_chain.h"
 #include <radray/gpu/swap_chain.h>
@@ -1957,7 +1956,6 @@ private:
     bool SubmitValidated(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan,
                          Nullable<VulkanExtension*> extension) noexcept {
         if (!Ready("Submit") || Context->NativeDevice->IsDeviceLost()) return false;
-        if (vulkan.LatencyFrameId == 0) return Context->Reject("Submit", "invalid latency frame ID");
         const auto validWait = [&](PipelineStages stages) {
             if (!AreWaitStagesSupported(GetQueueType(), stages))
                 return Context->Reject("Submit", "wait stages must be nonempty and supported by the queue");
@@ -2269,10 +2267,6 @@ public:
                     _context->Reject("CreateSwapChain", "old swap chain is retired or belongs to another surface");
                     return {.Status = SwapChainResultCode::InvalidArgument};
                 }
-                if (_context->VulkanDevice->IsLatencyTarget(chain->Chain)) {
-                    _context->Reject("CreateSwapChain", "unbind the old latency target before replacement");
-                    return {.Status = SwapChainResultCode::InvalidArgument};
-                }
             }
 #endif
             converted.Vulkan->OldSwapChain = old->Real();
@@ -2412,66 +2406,6 @@ private:
     ExternalResourceExtension* _native;
 };
 
-class LowLatencyExtensionValidation final : public LowLatencyExtension {
-public:
-    LowLatencyExtensionValidation(shared_ptr<ValidationContext> context, LowLatencyExtension* native) noexcept;
-    bool Bind(SwapChain* chain) noexcept override;
-    bool Bind(NativeLatencySwapChain chain) noexcept override;
-    bool IsBound() const noexcept override;
-    bool Unbind() noexcept override;
-    bool SetSleepMode(const LatencySleepMode& mode) noexcept override;
-    LatencySleepResult Sleep(uint64_t frameId, std::optional<uint64_t> timeoutNs) noexcept override;
-    void SetMarker(uint64_t frameId, LatencyMarker marker) noexcept override;
-    size_t GetTimings(std::span<LatencyTimingSample> out) noexcept override;
-
-private:
-    bool Ready() const noexcept;
-    shared_ptr<ValidationContext> _context;
-    LowLatencyExtension* _native;
-};
-
-LowLatencyExtensionValidation::LowLatencyExtensionValidation(shared_ptr<ValidationContext> context, LowLatencyExtension* native) noexcept
-    : _context(std::move(context)), _native(native) {}
-bool LowLatencyExtensionValidation::Bind(SwapChain* chain) noexcept {
-    if (_context->NativeDevice->IsDeviceLost()) return false;
-    auto native = Lookup(*_context, chain, "LowLatency.Bind");
-    return native && (_native->Bind(native.Get()) || _context->Reject("LowLatency.Bind", "invalid target or target already bound"));
-}
-bool LowLatencyExtensionValidation::Bind(NativeLatencySwapChain chain) noexcept {
-    if (_context->NativeDevice->IsDeviceLost()) return false;
-    if (chain.Owner != _context->PublicDevice.Get()) return _context->Reject("LowLatency.Bind", "foreign device");
-    chain.Owner = _context->NativeDevice.get();
-    return _native->Bind(chain) || _context->Reject("LowLatency.Bind", "invalid native target or target already bound");
-}
-bool LowLatencyExtensionValidation::IsBound() const noexcept { return _native->IsBound(); }
-bool LowLatencyExtensionValidation::Ready() const noexcept {
-    return IsBound() || _context->Reject("LowLatency", "no bound target");
-}
-bool LowLatencyExtensionValidation::Unbind() noexcept { return Ready() && _native->Unbind(); }
-bool LowLatencyExtensionValidation::SetSleepMode(const LatencySleepMode& mode) noexcept {
-    return Ready() && _native->SetSleepMode(mode);
-}
-LatencySleepResult LowLatencyExtensionValidation::Sleep(uint64_t frameId, std::optional<uint64_t> timeoutNs) noexcept {
-    if (_context->NativeDevice->IsDeviceLost()) return {SwapChainResultCode::DeviceLost};
-    if (!Ready()) return {SwapChainResultCode::InvalidArgument};
-    if (!frameId) {
-        _context->Reject("Sleep", "invalid latency frame ID");
-        return {SwapChainResultCode::InvalidArgument};
-    }
-    return _native->Sleep(frameId, timeoutNs);
-}
-void LowLatencyExtensionValidation::SetMarker(uint64_t frameId, LatencyMarker marker) noexcept {
-    if (!Ready()) return;
-    if (!frameId || !EnumContains(marker)) {
-        _context->Reject("SetMarker", "invalid latency frame ID or marker");
-        return;
-    }
-    _native->SetMarker(frameId, marker);
-}
-size_t LowLatencyExtensionValidation::GetTimings(std::span<LatencyTimingSample> out) noexcept {
-    return Ready() && !out.empty() ? _native->GetTimings(out) : 0;
-}
-
 class DeviceValidation final : public Device {
 public:
     void Report(std::string_view operation, std::string_view reason) const noexcept { _context->Reject(operation, reason); }
@@ -2495,7 +2429,6 @@ public:
             _context->Reject("Destroy", "device still has live owned objects");
             return;
         }
-        _lowLatency.reset();
         _swapChainExtension.reset();
         _vulkanExtension.reset();
         _tiledPassExtension.reset();
@@ -2514,7 +2447,6 @@ public:
         if (!Ready("QueryExtension") || IsDeviceLost()) return nullptr;
         if (name == ExternalResourceExtension::ExtensionName())
             return GetWrappedExtension<ExternalResourceExtension>(_externalResourceExtension);
-        if (name == LowLatencyExtension::ExtensionName()) return GetWrappedExtension<LowLatencyExtension>(_lowLatency);
         if (name == SwapChainExtension::ExtensionName())
             return GetWrappedExtension<SwapChainExtension>(_swapChainExtension);
         if (name == VulkanExtension::ExtensionName()) return GetWrappedExtension<VulkanExtension>(_vulkanExtension);
@@ -2985,7 +2917,6 @@ private:
     GpuDeviceCapabilities _capabilities;
     std::mutex _cacheMutex;
     unique_ptr<ExternalResourceValidation> _externalResourceExtension;
-    unique_ptr<LowLatencyExtensionValidation> _lowLatency;
     unique_ptr<SwapChainExtensionValidation> _swapChainExtension;
     unique_ptr<VulkanExtensionValidation> _vulkanExtension;
     unique_ptr<TiledPassExtensionValidation> _tiledPassExtension;

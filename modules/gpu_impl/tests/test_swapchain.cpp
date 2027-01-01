@@ -4,7 +4,7 @@
 #include <radray/gpu/types.h>
 #include <radray/types.h>
 
-#include <radray/gpu/low_latency.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/vulkan_extension.h>
 #include <radray/gpu_impl/factory.h>
@@ -200,36 +200,21 @@ TEST_P(SwapChainBackBufferTest, ValidationRejectsRawQueuesAndForeignOptionsBefor
     EXPECT_EQ(TakeRhiValidationErrors(), 3u);
 }
 
-TEST_P(SwapChainBackBufferTest, ValidatesBufferCountAndLatencyArguments) {
+TEST_P(SwapChainBackBufferTest, ValidatesBufferCountAndCreatesLatencyChainWhenSupported) {
     auto request = _request;
     request.BackBufferCount = GetParam() == GpuBackend::D3D12 ? 1u : 0u;
     auto ext = GetDevice().GetExtension<SwapChainExtension>();
     ASSERT_TRUE(ext);
     EXPECT_EQ(ext->CreateSwapChain(request).Status, SwapChainResultCode::InvalidArgument);
     EXPECT_EQ(TakeRhiValidationErrors(), 1u);
-    if (const auto latency = GetDevice().GetExtension<LowLatencyExtension>()) {
+    if (GetDevice().GetCapability(capabilities::LowLatency)) {
         request = _request;
         if (GetParam() == GpuBackend::Vulkan) request.Vulkan = VulkanSwapChainDescriptor{.EnableLowLatency = true};
         auto created = ext->CreateSwapChain(request);
         if (created.Status == SwapChainResultCode::Unsupported) GTEST_SKIP() << "Surface lacks latency support";
         ASSERT_TRUE(created.Value);
-        auto* chain = created.Value.Get();
-        auto* raw = static_cast<SwapChain*>(detail::UnwrapValidationObject(chain).Get());
-        auto& device = GetDevice();
-        auto* native = static_cast<Device*>(detail::UnwrapValidationObject(&device).Get());
-        ASSERT_NE(native, &device);
-        EXPECT_FALSE(latency->Bind(raw));
-        EXPECT_EQ(latency->Sleep(1).Status, SwapChainResultCode::InvalidArgument);
-        EXPECT_FALSE(latency->Bind(NativeLatencySwapChain{native}));
-        ASSERT_TRUE(latency->Bind(chain));
-        EXPECT_TRUE(latency->IsBound());
-        EXPECT_EQ(latency->Sleep(0).Status, SwapChainResultCode::InvalidArgument);
-        latency->SetMarker(0, LatencyMarker::SimulationStart);
-        latency->SetMarker(1, static_cast<LatencyMarker>(255));
-        EXPECT_EQ(latency->GetTimings({}), 0u);
-        EXPECT_EQ(TakeRhiValidationErrors(), 6u);
-        EXPECT_TRUE(latency->Unbind());
-        EXPECT_FALSE(latency->IsBound());
+        EXPECT_TRUE(created.Value->IsValid());
+        EXPECT_EQ(TakeRhiValidationErrors(), 0u);
     }
 }
 

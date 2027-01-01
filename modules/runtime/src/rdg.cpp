@@ -1993,7 +1993,6 @@ const FrameSlot& RDGBuilder::GetFrameSlot() const noexcept { return _slot; }
 
 RDGTextureHandle RDGBuilder::ImportBackBuffer(const RDGBackBufferImportDescriptor& desc) {
     RequireOpen(_data);
-    if (desc.LatencyFrameId == 0) RADRAY_ABORT("RDG: invalid latency frame ID");
     if (!desc.Target || static_cast<bool>(desc.VulkanAcquireSemaphore) != static_cast<bool>(desc.VulkanReleaseSemaphore) ||
         (desc.AcquiredFrameId && *desc.AcquiredFrameId != _slot.GetFrameId())) {
         Fail(_data, "incomplete back buffer import");

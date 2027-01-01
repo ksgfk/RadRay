@@ -209,8 +209,8 @@ SwapChainCreateResult SwapChainExtensionVulkan::CreateSwapChain(const SwapChainD
     VkResult vr = VK_SUCCESS;
     if (desc.Vulkan && desc.Vulkan->OldSwapChain) {
         auto* old = dynamic_cast<SwapChainVulkan*>(desc.Vulkan->OldSwapChain.Get());
-        if (!old || old->Device != _device || !old->IsValid() || old->IsRetired() || old->Desc.Surface != desc.Surface ||
-            _device->IsLatencyTarget(old->Chain)) return {.Status = SwapChainResultCode::InvalidArgument};
+        if (!old || old->Device != _device || !old->IsValid() || old->IsRetired() || old->Desc.Surface != desc.Surface)
+            return {.Status = SwapChainResultCode::InvalidArgument};
         surface = old->_surface;
     } else {
         vr = MakeSurface(*_device, desc.Surface, surface);

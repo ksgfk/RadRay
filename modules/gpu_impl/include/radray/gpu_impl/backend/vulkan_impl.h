@@ -23,6 +23,7 @@
 #include <radray/gpu_impl/backend/vulkan_render_pass.h>
 #include <radray/gpu_impl/sampler_cache.h>
 #include <radray/gpu/bootstrap.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/vulkan_extension.h>
@@ -447,7 +448,9 @@ public:
     }
 
     void DestroyImpl() noexcept;
-    bool IsLatencyTarget(VkSwapchainKHR chain) noexcept;
+    SwapChainResultCode LatencySleep(VkSwapchainKHR chain, uint64_t frameId, std::optional<uint64_t> timeoutNs = std::nullopt) noexcept;
+    bool DrainLatencySleep() noexcept;
+    void ResetLatencyFrameHistory() noexcept;
 
     InstanceVulkanImpl* Instance;
     VkPhysicalDevice PhysicalDevice;
@@ -492,6 +495,7 @@ private:
     TiledPassExtensionVulkan _tiledPassExtension{*this};
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceVulkan> _externalResourceExtension;
+    friend class SwapChainVulkan;
     unique_ptr<LowLatencyVulkan> _lowLatency;
     unique_ptr<SwapChainExtensionVulkan> _swapChainExtension;
 };
@@ -528,7 +532,6 @@ public:
     // Borrowed queues of different types may refer to the same VkQueue.
     struct SharedState {
         std::mutex Mutex;
-        bool HasExplicitLatencyId{};
     };
     DeviceVulkan* Device;
     shared_ptr<SharedState> Shared{make_shared<SharedState>()};

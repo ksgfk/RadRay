@@ -57,6 +57,8 @@ bool HdrMetadataDescriptor::IsValid() const noexcept {
            std::isfinite(MaxFrameAverageLightLevel) && MaxFrameAverageLightLevel >= 0;
 }
 
+std::string_view format_as(LatencyMarker value) noexcept { return EnumNameOr(value); }
+
 std::string_view format_as(NativeSurfaceType value) noexcept {
     return EnumNameOr(value);
 }

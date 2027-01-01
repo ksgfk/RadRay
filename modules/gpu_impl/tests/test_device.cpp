@@ -21,7 +21,6 @@
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/vulkan_extension.h>
-#include <radray/gpu/low_latency.h>
 #include <radray/gpu_impl/rhi_validation.h>
 
 #if defined(RADRAY_ENABLE_D3D12)
@@ -150,6 +149,20 @@ TEST_P(DeviceTest, ValidationDisablesBindingRetentionWithoutChangingNativeCapabi
     EXPECT_FALSE(capabilities.CanRetainParameterBindings);
     EXPECT_EQ(capabilities.Detail.GpuName, native->GetCapabilities().Detail.GpuName);
     EXPECT_EQ(device.GetCapability(capabilities::MaxColorAttachments), native->GetCapability(capabilities::MaxColorAttachments));
+    EXPECT_EQ(device.GetCapability(capabilities::LowLatency), native->GetCapability(capabilities::LowLatency));
+#ifdef RADRAY_ENABLE_D3D12
+    if (auto* dx = dynamic_cast<d3d12::DeviceD3D12*>(native)) {
+        EXPECT_EQ(dx->HasLowLatency(), device.GetCapability(capabilities::LowLatency));
+        if (dx->HasLowLatency()) {
+            EXPECT_EQ(capabilities.Detail.VendorId, 0x10deu);
+            EXPECT_EQ(dx->LatencySleep(0), SwapChainResultCode::NotReady);
+        } else {
+            EXPECT_FALSE(dx->SetLatencySleepMode({}));
+            EXPECT_EQ(dx->LatencySleep(0), SwapChainResultCode::Unsupported);
+            EXPECT_EQ(dx->GetLatencyTimings({}), 0u);
+        }
+    }
+#endif
     EXPECT_EQ(device.GetCapability(capabilities::SupportsNativeTiledPass), native->GetCapability(capabilities::SupportsNativeTiledPass));
     const bool retain = GetParam() == GpuBackend::D3D12;
     ASSERT_EQ(native->GetCapabilities().CanRetainParameterBindings, retain);
@@ -523,7 +536,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
         struct Extensions {
             Nullable<ExternalResourceExtension*> External;
             Nullable<SwapChainExtension*> SwapChain;
-            Nullable<LowLatencyExtension*> Latency;
+            bool Latency{};
             Nullable<VulkanExtension*> Vulkan;
             Nullable<TiledPassExtension*> Tiled;
         };
@@ -535,7 +548,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
                 start.arrive_and_wait();
                 results[i].External = device->GetExtension<ExternalResourceExtension>();
                 start.arrive_and_wait();
-                results[i].Latency = device->GetExtension<LowLatencyExtension>();
+                results[i].Latency = device->GetCapability(capabilities::LowLatency);
                 results[i].SwapChain = device->GetExtension<SwapChainExtension>();
                 results[i].Vulkan = device->GetExtension<VulkanExtension>();
                 results[i].Tiled = device->GetExtension<TiledPassExtension>();
@@ -552,7 +565,7 @@ TEST_P(DeviceTest, ConcurrentExtensionQueriesReturnTheSameInstance) {
         EXPECT_TRUE(external);
 #endif
         for (const auto& result : results) {
-            EXPECT_EQ(result.Latency.Get(), device->QueryExtension(LowLatencyExtension::ExtensionName()).Get());
+            EXPECT_EQ(result.Latency, device->GetCapability(capabilities::LowLatency));
             EXPECT_EQ(result.External.Get(), external.Get());
             EXPECT_EQ(result.SwapChain.Get(), swapChain.Get());
             EXPECT_EQ(result.Vulkan.Get(), vulkan.Get());
@@ -575,7 +588,7 @@ TEST_P(DeviceTest, DifferentDevicesOwnDistinctExtensions) {
                 EXPECT_EQ(TakeRhiValidationErrors(), 1u);
             }
         }
-        for (const auto name : {ExternalResourceExtension::ExtensionName(), SwapChainExtension::ExtensionName(), LowLatencyExtension::ExtensionName(), VulkanExtension::ExtensionName(), TiledPassExtension::ExtensionName()}) {
+        for (const auto name : {ExternalResourceExtension::ExtensionName(), SwapChainExtension::ExtensionName(), VulkanExtension::ExtensionName(), TiledPassExtension::ExtensionName()}) {
             const auto firstExtension = first->QueryExtension(name);
             const auto secondExtension = second->QueryExtension(name);
             ASSERT_EQ(firstExtension.HasValue(), secondExtension.HasValue());
@@ -592,7 +605,6 @@ TEST_P(DeviceTest, BorrowedExtensionsDoNotPreventDeviceDestruction) {
     EXPECT_EQ(device.GetExtension<VulkanExtension>().HasValue(), GetParam() == GpuBackend::Vulkan);
     (void)device.GetExtension<ExternalResourceExtension>();
     (void)device.GetExtension<SwapChainExtension>();
-    (void)device.GetExtension<LowLatencyExtension>();
     device.Destroy();
     EXPECT_FALSE(device.IsValid());
     EXPECT_FALSE(device.GetExtension<TiledPassExtension>());

@@ -12,14 +12,13 @@
 #include <semaphore>
 #include <span>
 #include <string>
-#include <radray/gpu/low_latency.h>
+#include <radray/gpu/capabilities.h>
 #include <radray/gpu/swap_chain.h>
 #include <radray/gpu/types.h>
 #include <radray/logger.h>
 #include <radray/gpu/vulkan_extension.h>
 #include <utility>
 #include <radray/runtime/surface_presenter.h>
-#include <radray/runtime/low_latency_session.h>
 #include <radray/gpu_impl/rhi_validation.h>
 #ifdef RADRAY_ENABLE_VULKAN
 #include <radray/gpu_impl/backend/swap_chain_vulkan.h>
@@ -69,14 +68,60 @@ public:
     }
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
         const auto submit = plan.BuildVulkan();
-        SubmittedLatencyId = submit.LatencyFrameId;
         Signals.assign(submit.SignalSemaphores.begin(), submit.SignalSemaphores.end());
         return RenderGraphFramePipeline::SubmitFrame(slot, plan);
     }
     vector<gpu::VulkanBinarySemaphore*> Signals;
-    std::optional<uint64_t> SubmittedLatencyId;
     std::function<void(RDGBuilder&, FrameSlot&)> Setup;
 };
+
+TEST(SurfacePacerTest, CopiesShareFrameNumbersAndCloseWithPresenter) {
+    test::FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<test::CallbackPipeline>(), 2).Unwrap();
+    auto presenter = SurfacePresenter::Create(gpu.Context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, &gpu}).Unwrap();
+    auto a = presenter->GetPacer();
+    const auto b = a;
+    EXPECT_FALSE(a.IsLowLatencySupported());
+    EXPECT_EQ(a.NextFrameId(), 1u);
+    EXPECT_EQ(b.NextFrameId(), 2u);
+    EXPECT_EQ(a.GetLowLatencyState(), LowLatencySessionState::Disabled);
+    EXPECT_EQ(a.Wait({.MaxFrameLatency = 0}), SurfacePacingStatus::Unsupported);
+    EXPECT_EQ(a.Wait({.LowLatency = {static_cast<LowLatencyMode>(100)}}, 1), SurfacePacingStatus::Unsupported);
+    const SurfacePacingConfig pacing{.LowLatency = {LowLatencyMode::Reflex}};
+    EXPECT_EQ(a.Wait(pacing), SurfacePacingStatus::Unsupported);
+    EXPECT_EQ(a.Wait(pacing, 2), SurfacePacingStatus::Skipped);
+    EXPECT_EQ(b.GetLowLatencyState(), LowLatencySessionState::PendingSwapChain);
+    EXPECT_EQ(a.Wait(pacing, 1), SurfacePacingStatus::Unsupported);
+    presenter->NotifyHidden();
+    EXPECT_EQ(b.GetLowLatencyState(), LowLatencySessionState::Suspended);
+    EXPECT_EQ(b.Wait(pacing, 2), SurfacePacingStatus::Skipped);
+    presenter.reset();
+    EXPECT_EQ(b.NextFrameId(), 0u);
+    EXPECT_EQ(a.Wait(), SurfacePacingStatus::Skipped);
+    EXPECT_EQ(a.GetLowLatencyState(), LowLatencySessionState::Disabled);
+    EXPECT_FALSE(b.QueryTiming(2));
+}
+
+TEST(SurfacePacerTest, ReflexIntervalIsIndependentOfLowLatencyAndBoost) {
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::Disabled, 8334}.GetSleepMode()), gpu::LatencySleepMode{});
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::ReflexOff, 8334}.GetSleepMode()), (gpu::LatencySleepMode{false, false, 8334}));
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::Reflex, 8334}.GetSleepMode()), (gpu::LatencySleepMode{true, false, 8334}));
+    EXPECT_EQ((LowLatencyConfig{LowLatencyMode::ReflexBoost, 8334}.GetSleepMode()), (gpu::LatencySleepMode{true, true, 8334}));
+}
+
+TEST(SurfacePacerTest, DeviceLostIsTerminal) {
+    test::FakeGpu gpu;
+    auto scheduler = FrameScheduler::Create(gpu.Context, make_unique<test::CallbackPipeline>(), 2).Unwrap();
+    auto presenter = SurfacePresenter::Create(gpu.Context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, &gpu}).Unwrap();
+    const auto pacer = presenter->GetPacer();
+    gpu.Device->Lost = true;
+    EXPECT_EQ(pacer.Wait(), SurfacePacingStatus::DeviceLost);
+    gpu.Device->Lost = false;
+    EXPECT_EQ(pacer.Wait(), SurfacePacingStatus::DeviceLost);
+    EXPECT_EQ(presenter->AcquireFrame({.Width = 1, .Height = 1}).Status, SurfaceAcquireStatus::DeviceLost);
+    presenter->Shutdown();
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::DeviceLost);
+}
 
 #ifdef RADRAY_ENABLE_VULKAN
 namespace vk = gpu::vulkan;
@@ -91,9 +136,9 @@ struct TestSurface {
     bool SupportsPresentWait{true};
     std::optional<gpu::LatencySleepMode> RejectedSleepMode;
     uint32_t Sleeps{}, SleepModeCalls{}, MarkerCalls{}, TimingCalls{};
-    gpu::SwapChainResultCode SleepStatus{gpu::SwapChainResultCode::Ok};
-    uint64_t PendingSleepId{};
-    bool Bound{};
+    VkResult SleepStatus{VK_SUCCESS};
+    uint64_t SleepValue{};
+    std::function<void()> OnSleep;
     gpu::LatencySleepMode SleepMode{};
     uint64_t LastMarkerFrameId{};
     gpu::LatencyMarker LastMarker{};
@@ -117,6 +162,55 @@ public:
         : Probe(surface), Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(&surface)),
           Queue(&Native, reinterpret_cast<VkQueue>(&surface), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
         auto& api = Native.Ftb;
+        Native.EnabledFeatures.Vulkan12.timelineSemaphore = VK_TRUE;
+        api.vkDeviceWaitIdle = +[](VkDevice) { return VK_SUCCESS; };
+        api.vkCreateSemaphore = +[](VkDevice d, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* out) {
+            *out = reinterpret_cast<VkSemaphore>(d);
+            return VK_SUCCESS;
+        };
+        api.vkSetLatencySleepModeNV = +[](VkDevice device, VkSwapchainKHR, const VkLatencySleepModeInfoNV* info) {
+            auto& trace = *reinterpret_cast<TestSurface*>(device);
+            ++trace.SleepModeCalls;
+            const gpu::LatencySleepMode mode{info->lowLatencyMode != 0, info->lowLatencyBoost != 0, info->minimumIntervalUs};
+            if (trace.RejectedSleepMode == mode) return VK_ERROR_FEATURE_NOT_PRESENT;
+            trace.SleepMode = mode;
+            return VK_SUCCESS;
+        };
+        api.vkLatencySleepNV = +[](VkDevice device, VkSwapchainKHR, const VkLatencySleepInfoNV* info) {
+            auto& trace = *reinterpret_cast<TestSurface*>(device);
+            EXPECT_GT(info->value, trace.SleepValue);
+            trace.SleepValue = info->value;
+            ++trace.Sleeps;
+            if (trace.OnSleep) trace.OnSleep();
+            return VK_SUCCESS;
+        };
+        api.vkWaitSemaphores = +[](VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t) {
+            auto& trace = *reinterpret_cast<TestSurface*>(device);
+            EXPECT_EQ(*info->pValues, trace.SleepValue);
+            return trace.SleepStatus;
+        };
+        api.vkSetLatencyMarkerNV = +[](VkDevice device, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV* info) {
+            auto& trace = *reinterpret_cast<TestSurface*>(device);
+            ++trace.MarkerCalls;
+            trace.LastMarkerFrameId = info->presentID;
+            trace.LastMarker = static_cast<gpu::LatencyMarker>(info->marker);
+            if (trace.OnMarker) trace.OnMarker();
+        };
+        api.vkGetLatencyTimingsNV = +[](VkDevice device, VkSwapchainKHR, VkGetLatencyMarkerInfoNV* info) {
+            auto& trace = *reinterpret_cast<TestSurface*>(device);
+            if (!info->pTimings) {
+                ++trace.TimingCalls;
+                if (trace.OnGetTimings) trace.OnGetTimings();
+                info->timingCount = static_cast<uint32_t>(trace.TimingSamples.size());
+                return;
+            }
+            for (uint32_t i = 0; i < info->timingCount; ++i) {
+                const auto& sample = trace.TimingSamples[i];
+                info->pTimings[i].presentID = sample.FrameId;
+                info->pTimings[i].inputSampleTimeUs = sample.InputSampleTimeUs;
+                info->pTimings[i].gpuRenderEndTimeUs = sample.GpuRenderEndTimeUs;
+            }
+        };
         api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
         api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
         api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
@@ -194,12 +288,12 @@ public:
     gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
         ++Probe.Creates;
         Probe.UsedOldChain = requested.Vulkan && requested.Vulkan->OldSwapChain;
-        if (Probe.UsedOldChain && requested.Vulkan->EnableLowLatency) EXPECT_FALSE(Probe.Bound);
         const bool reflex = requested.Vulkan && requested.Vulkan->EnableLowLatency;
         if (reflex && Probe.RejectLowLatencyChain) return {.Status = gpu::SwapChainResultCode::Unsupported};
         auto desc = requested;
         desc.PresentQueue = &Queue;
         Native.PresentId = true;
+        Native.LowLatency = Probe.Reflex;
         Native.PresentWait = Probe.SupportsPresentWait;
         Native.SwapChainMaintenance = !Probe.NeedsProof;
         auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
@@ -235,63 +329,16 @@ public:
     uint64_t Value{};
 };
 
-class TestLatency final : public gpu::LowLatencyDriver {
-public:
-    TestLatency(gpu::Device& device, TestSurface& surface) noexcept;
-
-private:
-    std::optional<uint64_t> Resolve(gpu::SwapChain* chain) const noexcept override;
-    bool ApplyMode(uint64_t, const gpu::LatencySleepMode& mode) noexcept override;
-    gpu::LatencySleepResult SleepNative(uint64_t, uint64_t frameId, std::optional<uint64_t>) noexcept override;
-    void MarkNative(uint64_t, uint64_t, gpu::LatencyMarker) noexcept override;
-    size_t ReadTimings(uint64_t, std::span<gpu::LatencyTimingSample>) noexcept override;
-    bool Drain() noexcept override;
-    TestSurface& _surface;
-};
-
-TestLatency::TestLatency(gpu::Device& device, TestSurface& surface) noexcept : LowLatencyDriver(device), _surface(surface) {}
-std::optional<uint64_t> TestLatency::Resolve(gpu::SwapChain* chain) const noexcept {
-    if (!static_cast<vk::SwapChainVulkan*>(chain)->Config.LowLatency) return std::nullopt;
-    _surface.Bound = true;
-    return 1;
-}
-bool TestLatency::Drain() noexcept {
-    _surface.Bound = false;
-    _surface.PendingSleepId = 0;
-    return true;
-}
-bool TestLatency::ApplyMode(uint64_t, const gpu::LatencySleepMode& mode) noexcept {
-    ++_surface.SleepModeCalls;
-    if (_surface.RejectedSleepMode == mode) return false;
-    _surface.SleepMode = mode;
-    return true;
-}
-gpu::LatencySleepResult TestLatency::SleepNative(uint64_t, uint64_t frameId, std::optional<uint64_t>) noexcept {
-    if (_surface.PendingSleepId != frameId) ++_surface.Sleeps;
-    _surface.PendingSleepId = _surface.SleepStatus == gpu::SwapChainResultCode::NotReady ? frameId : 0;
-    return {_surface.SleepStatus, _surface.PendingSleepId};
-}
-void TestLatency::MarkNative(uint64_t, uint64_t frameId, gpu::LatencyMarker marker) noexcept {
-    ++_surface.MarkerCalls;
-    _surface.LastMarkerFrameId = frameId;
-    _surface.LastMarker = marker;
-    if (_surface.OnMarker) _surface.OnMarker();
-}
-size_t TestLatency::ReadTimings(uint64_t, std::span<gpu::LatencyTimingSample> out) noexcept {
-    ++_surface.TimingCalls;
-    if (_surface.OnGetTimings) _surface.OnGetTimings();
-    const auto count = std::min(out.size(), _surface.TimingSamples.size());
-    std::ranges::copy(std::span{_surface.TimingSamples}.last(count), out.begin());
-    return count;
-}
-
 class SurfaceDevice final : public test::FakeDevice, public test::FakeVulkanExtensionBase {
 public:
-    explicit SurfaceDevice(TestSurface& surface) : _extension(surface), _latency(*this, surface) {}
+    explicit SurfaceDevice(TestSurface& surface) : _extension(surface) {}
+    gpu::CapabilityValue QueryCapability(std::string_view name) const noexcept override {
+        if (name == gpu::capabilities::LowLatency.Name) return gpu::CapabilityValue::From(_extension.Probe.Reflex);
+        return FakeDevice::QueryCapability(name);
+    }
     Nullable<unique_ptr<gpu::Fence>> CreateFence() noexcept override { return make_unique<TestFence>(); }
     gpu::GpuBackend GetBackend() noexcept override { return gpu::GpuBackend::Vulkan; }
     Nullable<gpu::DeviceExtension*> QueryExtension(std::string_view name) noexcept override {
-        if (_extension.Probe.Reflex && name == gpu::LowLatencyExtension::ExtensionName()) return &_latency;
         if (IsDeviceLost()) return nullptr;
         if (name == gpu::VulkanExtension::ExtensionName()) return this;
         if (name == gpu::SwapChainExtension::ExtensionName()) return &_extension;
@@ -322,7 +369,6 @@ public:
 
 private:
     TestExtension _extension;
-    TestLatency _latency;
 };
 
 class SurfacePresenterTest : public testing::Test {
@@ -345,12 +391,6 @@ protected:
         const gpu::NativeSurfaceHandle surface{type, type == gpu::NativeSurfaceType::Wayland ? &_first : nullptr, &_first};
         return SurfacePresenter::Create(_context, *_scheduler, surface).Unwrap();
     }
-    LowLatencySession* StartSession(SurfacePresenter& presenter, LowLatencyConfig config) {
-        auto session = presenter.GetOrCreateLowLatencySession().Unwrap();
-        EXPECT_TRUE(session->Configure(config));
-        EXPECT_EQ(session->BeginFrame(), 1u);
-        return session;
-    }
     TestSurface _first;
     shared_ptr<SurfaceDevice> _device{make_shared<SurfaceDevice>(_first)};
     DeviceContext _context{_device, &_device->Queue};
@@ -362,7 +402,7 @@ protected:
 
 TEST_F(SurfacePresenterTest, AcquiringAndSkippingPreserveTheSchedulersSlot) {
     auto presenter = Attach();
-    _request.WaitTimeoutMs = 0;
+    _request.Pacing.WaitTimeoutMs = 0;
     _first.AcquireStatus = VK_NOT_READY;
     EXPECT_EQ(presenter->AcquireFrame(_request).Status, SurfaceAcquireStatus::Skipped);
     EXPECT_EQ(_first.AcquireTimeoutNs, 0u);
@@ -383,7 +423,7 @@ TEST_F(SurfacePresenterTest, AcquiringAndSkippingPreserveTheSchedulersSlot) {
 
 TEST_F(SurfacePresenterTest, ZeroBudgetDoesNotWaitForAnInFlightSlotOrReuseItsSemaphore) {
     auto presenter = Attach();
-    _request.WaitTimeoutMs = 0;
+    _request.Pacing.WaitTimeoutMs = 0;
     gpu::FenceSignalDescriptor pending{};
     const auto inspect = _device->Queue.InspectSubmit;
     _device->Queue.InspectSubmit = [&](const gpu::CommandQueueSubmitDescriptor& desc) {
@@ -596,8 +636,8 @@ TEST_F(SurfacePresenterTest, SurfaceLossRecreatesSurfaceWithoutPassingOldChain) 
 }
 
 TEST_F(SurfacePresenterTest, NonVsyncSkipsPresentIdsAndWaits) {
-    _request.Vsync = false;
-    _request.MaxFrameLatency = 1;
+    _request.Pacing.Vsync = false;
+    _request.Pacing.MaxFrameLatency = 1;
     auto presenter = Attach();
     for (unsigned i = 0; i < 3; ++i) {
         _frame = presenter->AcquireFrame(_request).Frame;
@@ -613,13 +653,13 @@ TEST_F(SurfacePresenterTest, NativeAcquisitionUsesTheBudgetRemainingAfterPacing)
     auto presenter = Attach();
     // An immediate fake wait can finish within one steady_clock tick.
     _first.PacingDelay = std::chrono::milliseconds{1};
-    _request.MaxFrameLatency = 1;
+    _request.Pacing.MaxFrameLatency = 1;
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
     for (const auto budget : {uint64_t{2000}, std::numeric_limits<uint64_t>::max()}) {
         ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
         ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-        _request.WaitTimeoutMs = budget;
+        _request.Pacing.WaitTimeoutMs = budget;
         const auto waits = _first.PacingWaits;
         _frame = presenter->AcquireFrame(_request).Frame;
         ASSERT_TRUE(_frame.HasImage());
@@ -689,7 +729,7 @@ INSTANTIATE_TEST_SUITE_P(Interfaces, VulkanPresentIdTest, testing::Bool(),
                          [](const auto& parameter) { return parameter.param ? "Validated" : "Raw"; });
 
 TEST_F(SurfacePresenterTest, SuboptimalWaitDeliversAnImage) {
-    _request.MaxFrameLatency = 1;
+    _request.Pacing.MaxFrameLatency = 1;
     auto presenter = Attach();
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
@@ -753,11 +793,11 @@ TEST_F(SurfacePresenterTest, SharedSubmissionFenceDeduplicatesMultiWindowAndSlot
     second->Shutdown();
 }
 
-TEST_F(SurfacePresenterTest, WaitForPacingBeforeAcquireConsumesAdmissionWithoutDoubleWait) {
-    _request.MaxFrameLatency = 1;
-    _request.Vsync = true;
+TEST_F(SurfacePresenterTest, PacerWaitBeforeAcquireConsumesAdmissionWithoutDoubleWait) {
+    _request.Pacing.MaxFrameLatency = 1;
+    _request.Pacing.Vsync = true;
     auto presenter = Attach();
-    EXPECT_EQ(presenter->WaitForPacing(_request), SurfacePacingStatus::Ready);
+    EXPECT_EQ(presenter->GetPacer().Wait(_request.Pacing), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.PacingWaits, 0u);
     EXPECT_TRUE(_first.Acquires.empty());
 
@@ -767,7 +807,7 @@ TEST_F(SurfacePresenterTest, WaitForPacingBeforeAcquireConsumesAdmissionWithoutD
     ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
     EXPECT_EQ(_first.Acquires.size(), 1u);
 
-    EXPECT_EQ(presenter->WaitForPacing(_request), SurfacePacingStatus::Ready);
+    EXPECT_EQ(presenter->GetPacer().Wait(_request.Pacing), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.PacingWaits, 1u);
     EXPECT_EQ(_first.Acquires.size(), 1u);
 
@@ -780,8 +820,8 @@ TEST_F(SurfacePresenterTest, WaitForPacingBeforeAcquireConsumesAdmissionWithoutD
 }
 
 TEST_F(SurfacePresenterTest, SharedPacerSurvivesReplacementAndShutdown) {
-    _request.MaxFrameLatency = 1;
-    _request.Vsync = true;
+    _request.Pacing.MaxFrameLatency = 1;
+    _request.Pacing.Vsync = true;
     auto presenter = Attach();
     const auto pacer = presenter->GetPacer();
     _frame = presenter->AcquireFrame(_request).Frame;
@@ -804,101 +844,179 @@ TEST_F(SurfacePresenterTest, SharedPacerSurvivesReplacementAndShutdown) {
     EXPECT_EQ(pacer.Wait({}), SurfacePacingStatus::Skipped);
 }
 
-TEST_F(SurfacePresenterTest, SingleWindowSessionSurvivesHideAndRecreationUntilShutdown) {
+TEST_F(SurfacePresenterTest, SingleWindowPacerSurvivesHideAndRecreationUntilShutdown) {
     _first.Reflex = true;
     auto presenter = Attach();
-    _frame = presenter->AcquireFrame(_request).Frame;
-    ASSERT_TRUE(_frame.HasImage());
-    EXPECT_FALSE(presenter->GetOrCreateLowLatencySession());
-    presenter->AbortFrame(std::move(_frame));
-    auto session = presenter->GetOrCreateLowLatencySession().Unwrap();
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
+    const auto pacer = presenter->GetPacer();
+    EXPECT_TRUE(pacer.IsLowLatencySupported());
+    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
     EXPECT_EQ(presenter->AcquireFrame(_request).Status, SurfaceAcquireStatus::Unsupported);
-    EXPECT_FALSE(_first.Bound);
-    EXPECT_EQ(session->BeginFrame(), 1u);
-    _frame = presenter->AcquireFrame(_request).Frame;
+    const auto id = pacer.NextFrameId();
+    EXPECT_EQ(pacer.Wait(_request.Pacing, id), SurfacePacingStatus::Skipped);
+    _frame = presenter->AcquireFrame(_request, id).Frame;
     ASSERT_TRUE(_frame.HasImage());
-    EXPECT_EQ(presenter->GetOrCreateLowLatencySession().Get(), session);
-    EXPECT_FALSE(session->Configure({}));
-    EXPECT_TRUE(_first.Bound);
     EXPECT_TRUE(_first.SleepMode.Boost);
     presenter->NotifyHidden();
     EXPECT_FALSE(_frame.HasImage());
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Suspended);
-    EXPECT_EQ(session->Wait(1), LowLatencyWaitStatus::Skipped);
-    EXPECT_FALSE(_first.SleepMode.Boost);
-    EXPECT_FALSE(_first.Bound);
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_TRUE(session->IsActive());
-    EXPECT_EQ(session->BeginFrame(), 2u);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Suspended);
+    EXPECT_EQ(pacer.Wait(_request.Pacing, id), SurfacePacingStatus::Skipped);
+    EXPECT_EQ(_first.SleepMode, gpu::LatencySleepMode{});
+    ASSERT_TRUE(presenter->AcquireFrame(_request, id).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     _request.ForceRecreate = true;
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    ASSERT_TRUE(presenter->AcquireFrame(_request, pacer.NextFrameId()).Frame.HasImage());
     EXPECT_TRUE(_first.UsedOldChain);
-    EXPECT_TRUE(_first.Bound);
-    EXPECT_EQ(session->GetRequestedConfig().MinimumIntervalUs, 8334u);
-    EXPECT_EQ(session->GetCurrentFrameId(), 2u);
+    EXPECT_EQ(_first.SleepMode.MinimumIntervalUs, 8334u);
     presenter->Shutdown();
-    EXPECT_FALSE(_first.Bound);
-    EXPECT_FALSE(_first.SleepMode.Enabled);
-    EXPECT_FALSE(presenter->GetOrCreateLowLatencySession());
-    EXPECT_FALSE(session->Configure({LowLatencyMode::Reflex}));
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Disabled);
+    EXPECT_EQ(_first.SleepMode, gpu::LatencySleepMode{});
+    EXPECT_FALSE(presenter->GetPacer());
+    EXPECT_EQ(pacer.NextFrameId(), 0u);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Disabled);
 }
 
 TEST_F(SurfacePresenterTest, LatencyIdIsCapturedAtAcquireIndependentlyOfTheScheduler) {
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency.Mode = LowLatencyMode::ReflexOff;
     const auto before = _scheduler->GetNextFrameId();
-    for (int i = 0; i < 5; ++i) session->BeginFrame();
+    for (int i = 0; i < 5; ++i) pacer.NextFrameId();
     EXPECT_EQ(_scheduler->GetNextFrameId(), before);
-    _frame = presenter->AcquireFrame(_request).Frame;
-    ASSERT_TRUE(_frame.HasImage());
-    EXPECT_EQ(session->BeginFrame(), 7u);
-    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    EXPECT_FALSE(_pipe->SubmittedLatencyId);
-    EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-    EXPECT_EQ(_first.LastPresentId, 6u);
-    _frame = presenter->AcquireFrame(_request).Frame;
-    ASSERT_TRUE(_frame.HasImage());
-    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    EXPECT_FALSE(_pipe->SubmittedLatencyId);
-    EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-    EXPECT_EQ(_first.LastPresentId, 7u);
+    auto current = pacer.NextFrameId();
+    for (uint64_t expected : {6u, 7u}) {
+        _frame = presenter->AcquireFrame(_request, current).Frame;
+        ASSERT_TRUE(_frame.HasImage());
+        current = pacer.NextFrameId();
+        ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+        EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+        EXPECT_EQ(_first.LastPresentId, expected);
+    }
 }
 
-TEST_F(SurfacePresenterTest, SessionRetriesTimeoutAndDoesNotSleepTwiceAcrossRecreation) {
+TEST_F(SurfacePresenterTest, PacerRetriesTimeoutAndDoesNotSleepTwiceAcrossRecreation) {
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    _first.SleepStatus = gpu::SwapChainResultCode::NotReady;
-    EXPECT_EQ(session->Wait(session->BeginFrame(), 0), LowLatencyWaitStatus::TimedOut);
-    EXPECT_EQ(session->Wait(2), LowLatencyWaitStatus::TimedOut);
-    EXPECT_TRUE(session->IsActive());
-    _first.SleepStatus = gpu::SwapChainResultCode::Ok;
-    EXPECT_EQ(session->Wait(2), LowLatencyWaitStatus::Ready);
+    const auto pacer = presenter->GetPacer();
+    auto& config = _request.Pacing;
+    config.LowLatency.Mode = LowLatencyMode::Reflex;
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    _first.SleepStatus = VK_TIMEOUT;
+    config.WaitTimeoutMs = 0;
+    EXPECT_EQ(pacer.Wait(config, 2), SurfacePacingStatus::TimedOut);
+    config.WaitTimeoutMs = 100;
+    EXPECT_EQ(pacer.Wait(config, 2), SurfacePacingStatus::TimedOut);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
+    _first.SleepStatus = VK_SUCCESS;
+    EXPECT_EQ(pacer.Wait(config, 2), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.Sleeps, 1u);
     _request.ForceRecreate = true;
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_EQ(session->Wait(2), LowLatencyWaitStatus::Ready);
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
+    EXPECT_EQ(pacer.Wait(config, 2), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.Sleeps, 1u);
-    _first.SleepStatus = gpu::SwapChainResultCode::DeviceLost;
-    EXPECT_EQ(session->Wait(session->BeginFrame()), LowLatencyWaitStatus::DeviceLost);
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::DeviceLost);
-    EXPECT_FALSE(session->IsActive());
-    EXPECT_EQ(presenter->AcquireFrame(_request).Status, SurfaceAcquireStatus::DeviceLost);
+    _first.SleepStatus = VK_ERROR_DEVICE_LOST;
+    EXPECT_EQ(pacer.Wait(config, 3), SurfacePacingStatus::DeviceLost);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::DeviceLost);
+    EXPECT_EQ(presenter->AcquireFrame(_request, 3).Status, SurfaceAcquireStatus::DeviceLost);
 }
 
-TEST_F(SurfacePresenterTest, WindowPacingHonorsVsyncAndExplicitPolicyWithoutActivatingReflex) {
+TEST_F(SurfacePresenterTest, DrainingAnOlderSignalAcrossReplacementDoesNotCompleteTheNewFrame) {
     _first.Reflex = true;
-    _request.MaxFrameLatency = 1;
+    _request.Pacing.LowLatency.Mode = LowLatencyMode::Reflex;
+    auto presenter = Attach();
+    auto pacer = presenter->GetPacer();
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    _first.SleepStatus = VK_TIMEOUT;
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 2), SurfacePacingStatus::TimedOut);
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 3), SurfacePacingStatus::TimedOut);
+    _request.ForceRecreate = true;
+    EXPECT_EQ(presenter->AcquireFrame(_request, 3).Status, SurfaceAcquireStatus::Skipped);
+    EXPECT_EQ(_first.ChainsDestroyed, 0u);
+    _first.SleepStatus = VK_SUCCESS;
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 3).Frame.HasImage());
+    EXPECT_EQ(_first.Sleeps, 1u);
+    ASSERT_EQ(pacer.Wait(_request.Pacing, 3), SurfacePacingStatus::Ready);
+    EXPECT_EQ(_first.Sleeps, 2u);
+    presenter->Shutdown();
+    presenter = Attach();
+    pacer = presenter->GetPacer();
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    ASSERT_EQ(pacer.Wait(_request.Pacing, 3), SurfacePacingStatus::Ready);
+    EXPECT_EQ(_first.Sleeps, 3u);
+}
+
+TEST_F(SurfacePresenterTest, NextWaitCannotChangeModeOrMarkersDuringFrame) {
+    _first.Reflex = true;
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
+    auto presenter = Attach();
+    const auto pacer = presenter->GetPacer();
+    _frame = presenter->AcquireFrame(_request, 1).Frame;
+    ASSERT_TRUE(_frame.HasImage());
+    pacer.SetMarker(1, gpu::LatencyMarker::SimulationStart);
+    std::jthread next([pacer] {
+        EXPECT_EQ(pacer.Wait({.WaitTimeoutMs = 0}), SurfacePacingStatus::TimedOut);
+    });
+    next.join();
+    EXPECT_EQ(pacer.GetEffectiveLowLatencyMode(), LowLatencyMode::ReflexBoost);
+    EXPECT_TRUE(_first.SleepMode.Boost);
+    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
+    ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    EXPECT_EQ(_first.LastMarker, gpu::LatencyMarker::PresentEnd);
+    EXPECT_EQ(pacer.Wait(), SurfacePacingStatus::Ready);
+    EXPECT_EQ(_first.SleepMode, gpu::LatencySleepMode{});
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Disabled);
+}
+
+TEST_F(SurfacePresenterTest, NativeSleepAllowsTelemetryButExcludesAcquireAndOtherWaiters) {
+    _first.Reflex = true;
+    _request.Pacing.LowLatency.Mode = LowLatencyMode::Reflex;
+    auto presenter = Attach();
+    const auto pacer = presenter->GetPacer();
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    std::binary_semaphore entered{0}, release{0};
+    _first.OnSleep = [&] {
+        entered.release();
+        EXPECT_TRUE(release.try_acquire_for(std::chrono::seconds{5}));
+    };
+    std::jthread sleeper([pacer, config = _request.Pacing] { EXPECT_EQ(pacer.Wait(config, 2), SurfacePacingStatus::Ready); });
+    ASSERT_TRUE(entered.try_acquire_for(std::chrono::seconds{5}));
+    pacer.SetMarker(2, gpu::LatencyMarker::SimulationStart);
+    EXPECT_EQ(_first.MarkerCalls, 1u);
+    _request.Pacing.WaitTimeoutMs = 0;
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 2), SurfacePacingStatus::TimedOut);
+    EXPECT_EQ(presenter->AcquireFrame(_request, 2).Status, SurfaceAcquireStatus::Skipped);
+    release.release();
+    sleeper.join();
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
+    EXPECT_EQ(_first.Sleeps, 1u);
+}
+
+TEST_F(SurfacePresenterTest, ExternalWaitErrorReplacesOnlyItsOwnGeneration) {
+    _request.Pacing.MaxFrameLatency = 1;
     auto presenter = Attach();
     const auto pacer = presenter->GetPacer();
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    EXPECT_FALSE(_pipe->SubmittedLatencyId);
+    ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    _first.WaitStatus = VK_ERROR_SURFACE_LOST_KHR;
+    EXPECT_EQ(pacer.Wait(_request.Pacing), SurfacePacingStatus::Skipped);
+    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    EXPECT_FALSE(_first.UsedOldChain);
+    EXPECT_EQ(_first.Creates, 2u);
+    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    EXPECT_EQ(_first.Creates, 2u);
+    EXPECT_EQ(_first.PacingWaits, 1u);
+}
+
+TEST_F(SurfacePresenterTest, WindowPacingHonorsVsyncAndExplicitPolicyWithoutActivatingReflex) {
+    _first.Reflex = true;
+    _request.Pacing.MaxFrameLatency = 1;
+    auto presenter = Attach();
+    const auto pacer = presenter->GetPacer();
+    _frame = presenter->AcquireFrame(_request).Frame;
+    ASSERT_TRUE(_frame.HasImage());
+    ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
     ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
 
     EXPECT_EQ(pacer.Wait({.MaxFrameLatency = 1, .Vsync = false}), SurfacePacingStatus::Ready);
@@ -906,7 +1024,6 @@ TEST_F(SurfacePresenterTest, WindowPacingHonorsVsyncAndExplicitPolicyWithoutActi
     EXPECT_EQ(_first.PacingWaits, 0u);
     EXPECT_EQ(pacer.Wait({.MaxFrameLatency = 1, .Vsync = false, .LatencyPacing = SurfaceLatencyPacing::Enabled}), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.PacingWaits, 1u);
-    EXPECT_FALSE(_first.Bound);
     EXPECT_EQ(_first.SleepModeCalls, 0u);
     EXPECT_EQ(_first.Sleeps, 0u);
 }
@@ -914,9 +1031,11 @@ TEST_F(SurfacePresenterTest, WindowPacingHonorsVsyncAndExplicitPolicyWithoutActi
 TEST_F(SurfacePresenterTest, ReflexRejectsDuplicateIdsAndReleasesTheUnpresentedImage) {
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::Reflex};
+    auto id = pacer.NextFrameId();
     const auto run = [&] {
-        _frame = presenter->AcquireFrame(_request).Frame;
+        _frame = presenter->AcquireFrame(_request, id).Frame;
         EXPECT_TRUE(_frame.HasImage());
         EXPECT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
         return presenter->Present(std::move(_frame));
@@ -927,7 +1046,7 @@ TEST_F(SurfacePresenterTest, ReflexRejectsDuplicateIdsAndReleasesTheUnpresentedI
     EXPECT_EQ(run(), SurfacePresentStatus::Skipped);
     EXPECT_EQ(_first.Presents, presents);
     EXPECT_EQ(_first.Releases, releases + 1);
-    const auto id = session->BeginFrame();
+    id = pacer.NextFrameId();
     EXPECT_EQ(run(), SurfacePresentStatus::Presented);
     EXPECT_EQ(_first.LastPresentId, id);
 }
@@ -935,57 +1054,60 @@ TEST_F(SurfacePresenterTest, ReflexRejectsDuplicateIdsAndReleasesTheUnpresentedI
 TEST_F(SurfacePresenterTest, ReflexUsesFrameIdAndUpdatesModeWithoutReplacingChain) {
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::PendingSwapChain);
-    EXPECT_EQ(session->Wait(1), LowLatencyWaitStatus::Skipped);
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::Reflex};
+    auto current = pacer.NextFrameId();
+    EXPECT_EQ(pacer.Wait(_request.Pacing, current), SurfacePacingStatus::Skipped);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::PendingSwapChain);
     for (int i = 0; i < 2; ++i) {
-        const auto current = session->GetCurrentFrameId();
-        _frame = presenter->AcquireFrame(_request).Frame;
+        _frame = presenter->AcquireFrame(_request, current).Frame;
         ASSERT_TRUE(_frame.HasImage());
-        ASSERT_TRUE(session->IsActive());
+        ASSERT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
         EXPECT_EQ(_first.Sleeps, static_cast<uint32_t>(i));
         ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
         ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-        EXPECT_FALSE(_pipe->SubmittedLatencyId);
         EXPECT_EQ(_first.LastPresentId, current);
         EXPECT_EQ(_first.Creates, 1u);
-        const auto next = session->BeginFrame();
-        ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
-        EXPECT_EQ(session->Wait(next), LowLatencyWaitStatus::Ready);
-        EXPECT_EQ(session->Wait(next), LowLatencyWaitStatus::Ready);
+        current = pacer.NextFrameId();
+        _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
+        EXPECT_EQ(pacer.Wait(_request.Pacing, current), SurfacePacingStatus::Ready);
+        EXPECT_EQ(pacer.Wait(_request.Pacing, current), SurfacePacingStatus::Ready);
         EXPECT_TRUE(_first.SleepMode.Boost);
         EXPECT_EQ(_first.SleepMode.MinimumIntervalUs, 8334u);
     }
-    ASSERT_TRUE(session->Configure({}));
-    _frame = presenter->AcquireFrame(_request).Frame;
+    _request.Pacing.LowLatency = {};
+    _frame = presenter->AcquireFrame(_request, 0).Frame;
     EXPECT_TRUE(_frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_FALSE(_first.SleepMode.Enabled);
     EXPECT_EQ(_first.Creates, 2u);
 }
 
 TEST_F(SurfacePresenterTest, MissingExtensionFallsBackWithoutDoubleWaitingOrInventingAdmission) {
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
-    EXPECT_FALSE(session->IsSupported());
-    _request.Vsync = false;
-    _frame = presenter->AcquireFrame(_request).Frame;
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::Reflex};
+    EXPECT_FALSE(pacer.IsLowLatencySupported());
+    _request.Pacing.Vsync = false;
+    _frame = presenter->AcquireFrame(_request, 1).Frame;
     ASSERT_TRUE(_frame.HasImage());
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Fallback);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Fallback);
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
     ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
+    auto poll = _request.Pacing;
+    poll.WaitTimeoutMs = 0;
     _first.WaitStatus = VK_TIMEOUT;
-    EXPECT_EQ(session->Wait(session->BeginFrame(), 0), LowLatencyWaitStatus::TimedOut);
+    EXPECT_EQ(pacer.Wait(poll, 2), SurfacePacingStatus::TimedOut);
     EXPECT_EQ(_first.PacingTimeoutNs, 0u);
     _first.WaitStatus = VK_SUCCESS;
-    EXPECT_EQ(session->Wait(2), LowLatencyWaitStatus::Ready);
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 2), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.PacingWaits, 2u);
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
     EXPECT_EQ(_first.PacingWaits, 2u);
     _first.SupportsPresentWait = false;
     _request.ForceRecreate = true;
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_EQ(session->Wait(session->BeginFrame()), LowLatencyWaitStatus::Skipped);
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 3), SurfacePacingStatus::Skipped);
     EXPECT_EQ(_first.PacingWaits, 2u);
     EXPECT_EQ(_first.SleepModeCalls, 0u);
 }
@@ -993,22 +1115,22 @@ TEST_F(SurfacePresenterTest, MissingExtensionFallsBackWithoutDoubleWaitingOrInve
 TEST_F(SurfacePresenterTest, UnsupportedReflexModeFallsBackToOneFrame) {
     _first.Reflex = true;
     _first.RejectLowLatencyChain = true;
-    _request.Vsync = false;
+    _request.Pacing.Vsync = false;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexBoost});
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost};
     for (int i = 0; i < 3; ++i) {
         if (i) {
-            EXPECT_EQ(session->Wait(session->BeginFrame()), LowLatencyWaitStatus::Ready);
+            EXPECT_EQ(pacer.Wait(_request.Pacing, i + 1), SurfacePacingStatus::Ready);
             EXPECT_EQ(_first.PacingWaits, static_cast<uint32_t>(i));
-            EXPECT_TRUE(session->Configure({LowLatencyMode::Reflex, i == 2 ? 8334u : 0u}));
+            _request.Pacing.LowLatency = {LowLatencyMode::Reflex, i == 2 ? 8334u : 0u};
         }
-        _frame = presenter->AcquireFrame(_request).Frame;
+        _frame = presenter->AcquireFrame(_request, i + 1).Frame;
         ASSERT_TRUE(_frame.HasImage());
         ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
         ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
     }
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Fallback);
-    EXPECT_FALSE(_pipe->SubmittedLatencyId);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Fallback);
     EXPECT_EQ(_first.Creates, 2u);
     EXPECT_EQ(_first.SleepModeCalls, 0u);
     EXPECT_EQ(_first.PacingWaits, 2u);
@@ -1018,30 +1140,32 @@ TEST_F(SurfacePresenterTest, RejectedBoostDoesNotDisableReflexOffOrOtherInterval
     _first.Reflex = true;
     _first.RejectedSleepMode = gpu::LatencySleepMode{true, true, 8334};
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    ASSERT_TRUE(session->IsActive());
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    ASSERT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 2), SurfacePacingStatus::Skipped);
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     const auto creates = _first.Creates;
     const auto calls = _first.SleepModeCalls;
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 3).Frame.HasImage());
     EXPECT_EQ(_first.Creates, creates);
     EXPECT_EQ(_first.SleepModeCalls, calls);
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_TRUE(session->IsActive());
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 4).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.SleepMode, gpu::LatencySleepMode{});
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 4167}));
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_TRUE(session->IsActive());
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 5).Frame.HasImage());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 4167};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 6).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, true, 4167}));
 }
 
@@ -1049,19 +1173,20 @@ TEST_F(SurfacePresenterTest, RejectedReflexOffRetriesOnlyWhenTheIntervalChanges)
     _first.Reflex = true;
     _first.RejectedSleepMode = gpu::LatencySleepMode{};
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.SleepModeCalls, 1u);
 
     _first.RejectedSleepMode.reset();
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 2).Frame.HasImage());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.SleepModeCalls, 1u);
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 8334}));
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    EXPECT_TRUE(session->IsActive());
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff, 8334};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 3).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.SleepModeCalls, 2u);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
 }
@@ -1074,89 +1199,87 @@ TEST_F(SurfacePresenterTest, ReflexOffSwitchesWithoutRebuildingAndKeepsTelemetry
         {.FrameId = 12, .InputSampleTimeUs = 500, .GpuRenderEndTimeUs = 600},
     };
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff, 8334});
-    while (session->GetCurrentFrameId() < 10) session->BeginFrame();
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff, 8334};
     const auto drawAndPresent = [&](uint64_t frameId) {
-        EXPECT_EQ(session->GetCurrentFrameId(), frameId);
-        _frame = presenter->AcquireFrame(_request).Frame;
+        _frame = presenter->AcquireFrame(_request, frameId).Frame;
         EXPECT_TRUE(_frame.HasImage());
-        // Capture belongs to acquire, even when the host has already advanced.
-        session->BeginFrame();
         EXPECT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-        EXPECT_FALSE(_pipe->SubmittedLatencyId);
         EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
         EXPECT_EQ(_first.LastPresentId, frameId);
     };
 
     // The first frame activates the chain after the input wait.
-    EXPECT_EQ(session->Wait(10), LowLatencyWaitStatus::Skipped);
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 10), SurfacePacingStatus::Skipped);
     drawAndPresent(10);
     EXPECT_EQ(_first.Creates, 1u);
-    EXPECT_TRUE(session->IsActive());
-    EXPECT_EQ(session->GetEffectiveMode(), LowLatencyMode::ReflexOff);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
+    EXPECT_EQ(pacer.GetEffectiveLowLatencyMode(), LowLatencyMode::ReflexOff);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
     EXPECT_EQ(_first.SleepModeCalls, 1u);
     EXPECT_EQ(_first.Sleeps, 0u);
     EXPECT_EQ(_first.PacingWaits, 0u);
     EXPECT_EQ(_first.MarkerCalls, 0u);
     array<gpu::LatencyTimingSample, 4> samples{};
-    EXPECT_EQ(session->QueryTimings(samples), 3u);
+    EXPECT_EQ(pacer.QueryTimings(samples), 3u);
     EXPECT_EQ(samples[0].FrameId, 10u);
     EXPECT_EQ(samples[2].GpuRenderEndTimeUs, 600u);
 
     // ReflexOff -> Reflex: same chain, low latency enabled.
-    ASSERT_TRUE(session->Configure({LowLatencyMode::Reflex}));
-    EXPECT_EQ(session->Wait(11), LowLatencyWaitStatus::Ready);
+    _request.Pacing.LowLatency = {LowLatencyMode::Reflex};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 11), SurfacePacingStatus::Ready);
+    _request.Pacing.WaitTimeoutMs = 500;
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, false, 0}));
     EXPECT_EQ(_first.Sleeps, 1u);
     drawAndPresent(11);
     EXPECT_EQ(_first.Creates, 1u);
 
     // Reflex -> ReflexBoost: same chain, boost and interval updated.
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
-    EXPECT_EQ(session->Wait(12), LowLatencyWaitStatus::Ready);
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 12), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, true, 8334}));
     EXPECT_EQ(_first.Sleeps, 2u);
     drawAndPresent(12);
     EXPECT_EQ(_first.Creates, 1u);
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff, 8334}));
-    EXPECT_EQ(session->Wait(13), LowLatencyWaitStatus::Ready);
-    EXPECT_EQ(session->Wait(13), LowLatencyWaitStatus::Ready);
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff, 8334};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 13), SurfacePacingStatus::Ready);
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 13), SurfacePacingStatus::Ready);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 8334}));
     EXPECT_EQ(_first.Sleeps, 3u);
     EXPECT_EQ(_first.PacingWaits, 0u);
-    session->SetMarker(13, gpu::LatencyMarker::SimulationStart);
-    session->SetMarker(13, gpu::LatencyMarker::InputSample);
+    pacer.SetMarker(13, gpu::LatencyMarker::SimulationStart);
+    pacer.SetMarker(13, gpu::LatencyMarker::InputSample);
     drawAndPresent(13);
     EXPECT_EQ(_first.Creates, 1u);
-    EXPECT_TRUE(session->IsActive());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.MarkerCalls, 4u);
     EXPECT_EQ(_first.LastMarkerFrameId, 13u);
     EXPECT_EQ(_first.LastMarker, gpu::LatencyMarker::PresentEnd);
-    EXPECT_EQ(session->QueryTimings(samples), 3u);
+    EXPECT_EQ(pacer.QueryTimings(samples), 3u);
 
     // A zero interval still calls Sleep, allowing driver overrides.
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 4167}));
-    EXPECT_EQ(session->Wait(14), LowLatencyWaitStatus::Ready);
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 4167};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 14), SurfacePacingStatus::Ready);
     drawAndPresent(14);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{true, true, 4167}));
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-    EXPECT_EQ(session->Wait(15), LowLatencyWaitStatus::Ready);
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    EXPECT_EQ(pacer.Wait(_request.Pacing, 15), SurfacePacingStatus::Ready);
     drawAndPresent(15);
     EXPECT_EQ(_first.SleepMode, (gpu::LatencySleepMode{false, false, 0}));
     EXPECT_EQ(_first.Creates, 1u);
+    EXPECT_EQ(_first.SleepModeCalls, 6u);
     EXPECT_EQ(_first.Sleeps, 5u);
     EXPECT_EQ(_first.PacingWaits, 0u);
 
     // Switching back to Disabled retires and rebuilds a normal swap chain.
-    ASSERT_TRUE(session->Configure({}));
+    _request.Pacing.LowLatency = {};
     _frame = presenter->AcquireFrame(_request).Frame;
     ASSERT_TRUE(_frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     EXPECT_EQ(_first.Creates, 2u);
     const auto timingCallsBefore = _first.TimingCalls;
-    EXPECT_EQ(session->QueryTimings(samples), 0u);
+    EXPECT_EQ(pacer.QueryTimings(samples), 0u);
     EXPECT_EQ(_first.TimingCalls, timingCallsBefore);
 }
 
@@ -1164,29 +1287,30 @@ TEST_F(SurfacePresenterTest, MarkersRequireSimulationStartOnTheCurrentTarget) {
     using Marker = gpu::LatencyMarker;
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::Reflex});
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::Reflex};
     const auto draw = [&](uint64_t id) {
-        session->SetMarker(id, Marker::SimulationStart);
-        _frame = presenter->AcquireFrame(_request).Frame;
+        pacer.SetMarker(id, Marker::SimulationStart);
+        _frame = presenter->AcquireFrame(_request, id).Frame;
         ASSERT_TRUE(_frame.HasImage());
-        session->SetMarker(id, Marker::TriggerFlash);
-        session->SetMarker(id, Marker::RenderSubmitStart);
+        pacer.SetMarker(id, Marker::TriggerFlash);
+        pacer.SetMarker(id, Marker::RenderSubmitStart);
         ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-        session->SetMarker(id, Marker::RenderSubmitEnd);
+        pacer.SetMarker(id, Marker::RenderSubmitEnd);
         ASSERT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
         EXPECT_EQ(_first.LastPresentId, id);
     };
-    draw(1);
+    draw(pacer.NextFrameId());
     EXPECT_EQ(_first.MarkerCalls, 0u);
     _first.FailAcquireOnce = true;
-    draw(session->BeginFrame());
+    draw(pacer.NextFrameId());
     EXPECT_TRUE(_first.UsedOldChain);
     EXPECT_EQ(_first.MarkerCalls, 1u);
     EXPECT_EQ(_first.LastMarker, Marker::SimulationStart);
     presenter->NotifyHidden();
-    draw(session->BeginFrame());
+    draw(pacer.NextFrameId());
     EXPECT_EQ(_first.MarkerCalls, 1u);
-    draw(session->BeginFrame());
+    draw(pacer.NextFrameId());
     EXPECT_EQ(_first.MarkerCalls, 7u);
     EXPECT_EQ(_first.LastMarker, Marker::PresentEnd);
 }
@@ -1195,25 +1319,26 @@ TEST_F(SurfacePresenterTest, PresentMarkersWrapOnlyNativePresentsAndIgnoreDuplic
     using Marker = gpu::LatencyMarker;
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    const auto id = session->BeginFrame();
-    session->SetMarker(id, Marker::TriggerFlash);
-    session->SetMarker(id, Marker::InputSample);
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, pacer.NextFrameId()).Frame.HasImage());
+    const auto id = pacer.NextFrameId();
+    pacer.SetMarker(id, Marker::TriggerFlash);
+    pacer.SetMarker(id, Marker::InputSample);
     EXPECT_EQ(_first.MarkerCalls, 0u);
-    session->SetMarker(id, Marker::SimulationStart);
-    session->SetMarker(id, Marker::SimulationStart);
-    session->SetMarker(id - 1, Marker::SimulationStart);
-    session->SetMarker(id - 1, Marker::TriggerFlash);
-    session->SetMarker(id + 1, Marker::InputSample);
-    session->SetMarker(id, Marker::PresentEnd);
+    pacer.SetMarker(id, Marker::SimulationStart);
+    pacer.SetMarker(id, Marker::SimulationStart);
+    pacer.SetMarker(id - 1, Marker::SimulationStart);
+    pacer.SetMarker(id - 1, Marker::TriggerFlash);
+    pacer.SetMarker(id + 1, Marker::InputSample);
+    pacer.SetMarker(id, Marker::PresentEnd);
     EXPECT_EQ(_first.MarkerCalls, 1u);
-    _frame = presenter->AcquireFrame(_request).Frame;
+    _frame = presenter->AcquireFrame(_request, id).Frame;
     ASSERT_TRUE(_frame.HasImage());
     EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Skipped);
     EXPECT_EQ(_first.MarkerCalls, 1u);
 
-    _frame = presenter->AcquireFrame(_request).Frame;
+    _frame = presenter->AcquireFrame(_request, id).Frame;
     ASSERT_TRUE(_frame.HasImage());
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
     _first.OnMarker = [&] {
@@ -1224,49 +1349,49 @@ TEST_F(SurfacePresenterTest, PresentMarkersWrapOnlyNativePresentsAndIgnoreDuplic
     EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
     _first.OnMarker = {};
     EXPECT_EQ(_first.MarkerCalls, 3u);
-    session->SetMarker(id, Marker::PresentStart);
-    session->SetMarker(id, Marker::PresentEnd);
+    pacer.SetMarker(id, Marker::PresentStart);
+    pacer.SetMarker(id, Marker::PresentEnd);
     EXPECT_EQ(_first.MarkerCalls, 3u);
 
-    const auto next = session->BeginFrame();
-    session->SetMarker(next, Marker::SimulationStart);
-    _frame = presenter->AcquireFrame(_request).Frame;
+    const auto next = pacer.NextFrameId();
+    pacer.SetMarker(next, Marker::SimulationStart);
+    _frame = presenter->AcquireFrame(_request, next).Frame;
     ASSERT_TRUE(_frame.HasImage());
     ASSERT_EQ(_scheduler->RunFrame(), FrameRunResult::Submitted);
-    session->SetMarker(next, Marker::PresentStart);
+    pacer.SetMarker(next, Marker::PresentStart);
     EXPECT_EQ(presenter->Present(std::move(_frame)), SurfacePresentStatus::Presented);
-    session->SetMarker(next, Marker::PresentEnd);
+    pacer.SetMarker(next, Marker::PresentEnd);
     EXPECT_EQ(_first.MarkerCalls, 6u);
 }
 
 TEST_F(SurfacePresenterTest, SwapChainReplacementDrainsInputMarkersBeforeRetiringTheChain) {
     _first.Reflex = true;
     auto presenter = Attach();
-    auto session = StartSession(*presenter, {LowLatencyMode::ReflexOff});
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
-    session->SetMarker(1, gpu::LatencyMarker::SimulationStart);
+    const auto pacer = presenter->GetPacer();
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    pacer.SetMarker(1, gpu::LatencyMarker::SimulationStart);
     std::binary_semaphore entered{0};
     _first.OnMarker = [&] {
         entered.release();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (session->IsActive() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        EXPECT_EQ(session->GetState(), LowLatencySessionState::PendingSwapChain);
+        while ((pacer.GetLowLatencyState() == LowLatencySessionState::Active) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::PendingSwapChain);
         EXPECT_EQ(_first.ChainsDestroyed, 0u);
-        EXPECT_TRUE(_first.Bound);
     };
-    std::jthread input([&] { session->SetMarker(1, gpu::LatencyMarker::InputSample); });
+    std::jthread input([&] { pacer.SetMarker(1, gpu::LatencyMarker::InputSample); });
     ASSERT_TRUE(entered.try_acquire_for(std::chrono::seconds{5}));
     _request.ForceRecreate = true;
-    ASSERT_TRUE(presenter->AcquireFrame(_request).Frame.HasImage());
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
     input.join();
     _first.OnMarker = {};
-    session->SetMarker(1, gpu::LatencyMarker::TriggerFlash);
+    pacer.SetMarker(1, gpu::LatencyMarker::TriggerFlash);
     EXPECT_EQ(_first.MarkerCalls, 2u);
     EXPECT_EQ(_first.ChainsDestroyed, 1u);
-    EXPECT_TRUE(session->IsActive());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
 }
 
-TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownConcurrency) {
+TEST_F(SurfacePresenterTest, PacerQueryTimingsHandlesBoundsNoChainAndShutdownConcurrency) {
     array<gpu::LatencyTimingSample, 4> samples{};
 
     _first.Reflex = true;
@@ -1276,34 +1401,33 @@ TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownC
         {.FrameId = 2, .InputSampleTimeUs = 20},
         {.FrameId = 3, .InputSampleTimeUs = 30},
     };
-    _request.LatencyPacing = SurfaceLatencyPacing::Disabled;
+    _request.Pacing.LatencyPacing = SurfaceLatencyPacing::Disabled;
     auto presenter = Attach();
     const auto pacer = presenter->GetPacer();
-    auto session = StartSession(*presenter, {});
-    EXPECT_EQ(session->QueryTimings(samples), 0u);
-    EXPECT_EQ(session->QueryTimings({}), 0u);
-    _frame = presenter->AcquireFrame(_request).Frame;
+    EXPECT_EQ(pacer.QueryTimings(samples), 0u);
+    EXPECT_EQ(pacer.QueryTimings({}), 0u);
+    _frame = presenter->AcquireFrame(_request, 0).Frame;
     ASSERT_TRUE(_frame.HasImage());
     presenter->AbortFrame(std::move(_frame));
-    EXPECT_EQ(session->QueryTimings(samples), 0u);
+    EXPECT_EQ(pacer.QueryTimings(samples), 0u);
     EXPECT_EQ(_first.TimingCalls, 0u);
 
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-    _frame = presenter->AcquireFrame(_request).Frame;
+    _request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+    _frame = presenter->AcquireFrame(_request, 1).Frame;
     ASSERT_TRUE(_frame.HasImage());
     presenter->AbortFrame(std::move(_frame));
-    EXPECT_EQ(session->QueryTimings({}), 0u);
+    EXPECT_EQ(pacer.QueryTimings({}), 0u);
     EXPECT_EQ(_first.TimingCalls, 0u);
 
     array<gpu::LatencyTimingSample, 2> partial{};
-    EXPECT_EQ(session->QueryTimings(partial), 2u);
+    EXPECT_EQ(pacer.QueryTimings(partial), 2u);
     EXPECT_EQ(partial[0].FrameId, 2u);
     EXPECT_EQ(partial[1].FrameId, 3u);
-    EXPECT_FALSE(session->QueryTiming(0));
-    const auto latest = session->QueryTiming(3);
+    EXPECT_FALSE(pacer.QueryTiming(0));
+    const auto latest = pacer.QueryTiming(3);
     ASSERT_TRUE(latest);
     EXPECT_EQ(latest->InputSampleTimeUs, 30u);
-    EXPECT_FALSE(session->QueryTiming(99));
+    EXPECT_FALSE(pacer.QueryTiming(99));
 
     std::binary_semaphore entered{0}, release{0};
     _first.OnGetTimings = [&] {
@@ -1313,7 +1437,7 @@ TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownC
     size_t concurrentCount = 0;
     std::atomic<bool> shutdownFinished = false;
     {
-        std::jthread reader([&] { concurrentCount = session->QueryTimings(samples); });
+        std::jthread reader([&] { concurrentCount = pacer.QueryTimings(samples); });
         std::jthread stopper;
         // 包括断言失败路径，先放行查询，再由 jthread 析构等待两个线程退出。
         auto unblock = MakeScopeGuard([&]() noexcept { release.release(); });
@@ -1324,9 +1448,9 @@ TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownC
         });
         // Detach 先撤下遥测链，再等待已进入驱动的查询结束。
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (session->IsActive() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        ASSERT_FALSE(session->IsActive());
-        session->SetMarker(1, gpu::LatencyMarker::InputSample);
+        while ((pacer.GetLowLatencyState() == LowLatencySessionState::Active) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        ASSERT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
+        pacer.SetMarker(1, gpu::LatencyMarker::InputSample);
         EXPECT_EQ(_first.MarkerCalls, 0u);
         EXPECT_FALSE(shutdownFinished.load());
     }
@@ -1336,10 +1460,38 @@ TEST_F(SurfacePresenterTest, SessionQueryTimingsHandlesBoundsNoChainAndShutdownC
     EXPECT_EQ(samples[3].FrameId, 3u);
     EXPECT_TRUE(shutdownFinished.load());
     const auto callsAfterShutdown = _first.TimingCalls;
-    EXPECT_EQ(session->QueryTimings(samples), 0u);
+    EXPECT_EQ(pacer.QueryTimings(samples), 0u);
     EXPECT_EQ(_first.TimingCalls, callsAfterShutdown);
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Disabled);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Disabled);
     EXPECT_EQ(pacer.Wait({.LatencyPacing = SurfaceLatencyPacing::Disabled}), SurfacePacingStatus::Skipped);
+}
+
+TEST_F(SurfacePresenterTest, ConcurrentTimingReadersShareTheEntireNativeQuerySafely) {
+    _first.Reflex = true;
+    _first.TimingSamples.resize(130);
+    for (size_t i = 0; i < 130; ++i) _first.TimingSamples[i].FrameId = i + 1;
+    _request.Pacing.LowLatency.Mode = LowLatencyMode::ReflexOff;
+    auto presenter = Attach();
+    const auto pacer = presenter->GetPacer();
+    ASSERT_TRUE(presenter->AcquireFrame(_request, 1).Frame.HasImage());
+    std::atomic_uint32_t readers{};
+    _first.OnGetTimings = [&] {
+        EXPECT_EQ(++readers, 1u);
+        std::this_thread::yield();
+        --readers;
+    };
+    const auto query = [pacer] {
+        array<gpu::LatencyTimingSample, 120> samples{};
+        for (int i = 0; i < 50; ++i) {
+            ASSERT_EQ(pacer.QueryTimings(samples), samples.size());
+            EXPECT_EQ(samples.front().FrameId, 11u);
+            EXPECT_EQ(samples.back().FrameId, 130u);
+        }
+    };
+    std::jthread reader(query);
+    query();
+    reader.join();
+    EXPECT_EQ(_first.TimingCalls, 100u);
 }
 
 TEST_F(SurfacePresenterTest, ReflexOffFallbackPreservesWindowPacingWithoutRetrying) {
@@ -1360,18 +1512,20 @@ TEST_F(SurfacePresenterTest, ReflexOffFallbackPreservesWindowPacingWithoutRetryi
         };
         auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 3).Unwrap();
         auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, &surface}).Unwrap();
-        auto session = presenter->GetOrCreateLowLatencySession().Unwrap();
-        ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-        SurfaceFrameRequest request{.Width = 160, .Height = 120, .Vsync = !hasExtension, .LatencyPacing = hasExtension ? SurfaceLatencyPacing::Enabled : SurfaceLatencyPacing::Auto};
+        const auto pacer = presenter->GetPacer();
+        SurfaceFrameRequest request{.Width = 160, .Height = 120};
+        request.Pacing.Vsync = !hasExtension;
+        request.Pacing.LatencyPacing = hasExtension ? SurfaceLatencyPacing::Enabled : SurfaceLatencyPacing::Auto;
+        request.Pacing.LowLatency.Mode = LowLatencyMode::ReflexOff;
         const uint32_t expectedCreates = hasExtension ? 2u : 1u;
         for (uint64_t i = 1; i <= 3; ++i) {
-            EXPECT_EQ(session->BeginFrame(), i);
-            EXPECT_EQ(session->Wait(i), LowLatencyWaitStatus::Skipped);
-            frame = presenter->AcquireFrame(request).Frame;
+            EXPECT_EQ(pacer.NextFrameId(), i);
+            EXPECT_EQ(pacer.Wait(request.Pacing, i), i == 1 ? SurfacePacingStatus::Skipped : SurfacePacingStatus::Ready);
+            frame = presenter->AcquireFrame(request, i).Frame;
             ASSERT_TRUE(frame.HasImage());
             ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
             ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
-            EXPECT_EQ(session->GetState(), LowLatencySessionState::Fallback);
+            EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Fallback);
             EXPECT_EQ(surface.Creates, expectedCreates);
             EXPECT_EQ(surface.PacingWaits, i >= 3 ? 1u : 0u);
             EXPECT_EQ(surface.Sleeps, 0u);
@@ -1382,9 +1536,9 @@ TEST_F(SurfacePresenterTest, ReflexOffFallbackPreservesWindowPacingWithoutRetryi
 }
 
 TEST_F(SurfacePresenterTest, LatencyPacingModeControlsVulkanPresentWait) {
-    _request.MaxFrameLatency = 1;
-    _request.Vsync = false;
-    _request.LatencyPacing = SurfaceLatencyPacing::Enabled;
+    _request.Pacing.MaxFrameLatency = 1;
+    _request.Pacing.Vsync = false;
+    _request.Pacing.LatencyPacing = SurfaceLatencyPacing::Enabled;
     auto presenter = Attach();
     for (int i = 0; i < 3; ++i) {
         _frame = presenter->AcquireFrame(_request).Frame;
@@ -1395,8 +1549,8 @@ TEST_F(SurfacePresenterTest, LatencyPacingModeControlsVulkanPresentWait) {
     }
     EXPECT_EQ(_first.PacingWaits, 2u);
 
-    _request.Vsync = true;
-    _request.LatencyPacing = SurfaceLatencyPacing::Disabled;
+    _request.Pacing.Vsync = true;
+    _request.Pacing.LatencyPacing = SurfaceLatencyPacing::Disabled;
     _request.ForceRecreate = true;
     const uint32_t waitsBefore = _first.PacingWaits;
     for (int i = 0; i < 3; ++i) {
@@ -1411,7 +1565,7 @@ TEST_F(SurfacePresenterTest, LatencyPacingModeControlsVulkanPresentWait) {
 }
 
 TEST_F(SurfacePresenterTest, PendingFencesBurstReusesAndTrimsExcessFences) {
-    _request.Vsync = false;
+    _request.Pacing.Vsync = false;
     auto presenter = Attach();
     auto draw = [&] {
         _frame = presenter->AcquireFrame(_request).Frame;
@@ -1462,7 +1616,6 @@ public:
         _fences[slot.GetIndex()]->Wait(_values[slot.GetIndex()]);
     }
     bool SubmitFrame(FrameSlot& slot, RDGSubmitPlan& plan) noexcept override {
-        SubmittedLatencyId = plan.BuildVulkan().LatencyFrameId;
         auto& value = _values[slot.GetIndex()];
         plan.AddSignalFence(_fences[slot.GetIndex()].get(), value + 1);
         if (BeforeGraph) {
@@ -1490,7 +1643,7 @@ TEST_P(SurfacePresenterGpuTest, StandaloneDrawRetiresCachedViewsBeforePresenterS
     DeviceContext context{device.shared_from_this(), &gpu::test::DirectQueue(device)};
     auto scheduler = FrameScheduler::Create(context, make_unique<FencedSurfacePipeline>(context, 2), 2).Unwrap();
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-    auto frame = presenter->AcquireFrame({.Width = 128, .Height = 96, .WaitTimeoutMs = 2000}).Frame;
+    auto frame = presenter->AcquireFrame({.Width = 128, .Height = 96, .Pacing = {.WaitTimeoutMs = 2000}}).Frame;
     ASSERT_TRUE(frame.HasImage());
     auto& slot = scheduler->BeginFrame();
     RDGTransientResourcePool pool{device};
@@ -1522,7 +1675,7 @@ TEST_P(SurfacePresenterGpuTest, LiveExternalViewRejectsReplacementAndRetryRecove
     DeviceContext context{device.shared_from_this(), &gpu::test::DirectQueue(device)};
     auto scheduler = FrameScheduler::Create(context, make_unique<FencedSurfacePipeline>(context, 2), 2).Unwrap();
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .WaitTimeoutMs = 2000};
+    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .Pacing = {.WaitTimeoutMs = 2000}};
     auto frame = presenter->AcquireFrame(request).Frame;
     ASSERT_TRUE(frame.HasImage());
     auto* texture = frame.GetTexture().Get();
@@ -1552,15 +1705,15 @@ TEST_F(DxgiPresenterWindowTest, AbortedFramesKeepAdmissionAcrossHdrChangesAndRes
     DeviceContext context{device->shared_from_this(), &gpu::test::DirectQueue(*device.Get())};
     auto scheduler = FrameScheduler::Create(context, make_unique<FencedSurfacePipeline>(context, 2), 2).Unwrap();
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .WaitTimeoutMs = 2000};
+    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .Pacing = {.WaitTimeoutMs = 2000}};
     request.HdrMetadata = gpu::HdrMetadataDescriptor{.MaxMasteringLuminance = 1000};
     ASSERT_TRUE(presenter->AcquireFrame(request).Frame.HasImage());
-    request.WaitTimeoutMs = 0;
-    request.MaxFrameLatency = 1;
+    request.Pacing.WaitTimeoutMs = 0;
+    request.Pacing.MaxFrameLatency = 1;
     request.HdrMetadata->MaxContentLightLevel = 650;
     ASSERT_TRUE(presenter->AcquireFrame(request).Frame.HasImage());
     request.HdrMetadata.reset();
-    request.Vsync = false;
+    request.Pacing.Vsync = false;
     request.Width = 192;
     ASSERT_EQ(presenter->AcquireFrame(request).Frame.GetWidth(), 192u);
     auto hdr = request;
@@ -1579,7 +1732,7 @@ TEST_F(DxgiPresenterWindowTest, AbortedFramesKeepAdmissionAcrossHdrChangesAndRes
     EXPECT_EQ(recovered.Frame.GetFormat(), gpu::TextureFormat::RGBA8_UNORM);
 }
 
-TEST_F(DxgiPresenterWindowTest, LatencyPacingToggleAndWaitForPacingStayValidationClean) {
+TEST_F(DxgiPresenterWindowTest, LatencyPacingToggleAndPacerWaitStayValidationClean) {
     auto device = OpenDevice(gpu::GpuBackend::D3D12);
     if (!device) return;
     TestWindow window;
@@ -1593,39 +1746,39 @@ TEST_F(DxgiPresenterWindowTest, LatencyPacingToggleAndWaitForPacingStayValidatio
     pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) {
         graph.AddClearColor(frame.ImportToGraph(graph), {0.1f, 0.2f, 0.3f, 1.0f});
     };
-    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .WaitTimeoutMs = 2000, .Vsync = false, .AllowTearing = true};
-    request.LatencyPacing = SurfaceLatencyPacing::Enabled;
-    EXPECT_EQ(presenter->WaitForPacing(request), SurfacePacingStatus::Ready);
+    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .AllowTearing = true, .Pacing = {.WaitTimeoutMs = 2000, .Vsync = false}};
+    request.Pacing.LatencyPacing = SurfaceLatencyPacing::Enabled;
+    EXPECT_EQ(presenter->GetPacer().Wait(request.Pacing), SurfacePacingStatus::Ready);
     frame = presenter->AcquireFrame(request).Frame;
     ASSERT_TRUE(frame.HasImage());
     ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
     const auto firstPresent = presenter->Present(std::move(frame));
     if (firstPresent == SurfacePresentStatus::Presented) {
-        EXPECT_EQ(presenter->WaitForPacing(request), SurfacePacingStatus::Ready);
-        request.WaitTimeoutMs = 0;
+        EXPECT_EQ(presenter->GetPacer().Wait(request.Pacing), SurfacePacingStatus::Ready);
+        request.Pacing.WaitTimeoutMs = 0;
         frame = presenter->AcquireFrame(request).Frame;
         ASSERT_TRUE(frame.HasImage());
         presenter->AbortFrame(std::move(frame));
     }
-    request.WaitTimeoutMs = 2000;
-    request.LatencyPacing = SurfaceLatencyPacing::Auto;
+    request.Pacing.WaitTimeoutMs = 2000;
+    request.Pacing.LatencyPacing = SurfaceLatencyPacing::Auto;
     request.AllowTearing = false;
-    request.WaitTimeoutMs = 0;
+    request.Pacing.WaitTimeoutMs = 0;
     request.ResizeSettleFrames = 0;
     request.Width = 144;
     frame = presenter->AcquireFrame(request).Frame;
     ASSERT_TRUE(frame.HasImage());
     EXPECT_EQ(frame.GetWidth(), 144u);
     presenter->AbortFrame(std::move(frame));
-    request.WaitTimeoutMs = 2000;
-    request.LatencyPacing = SurfaceLatencyPacing::Disabled;
+    request.Pacing.WaitTimeoutMs = 2000;
+    request.Pacing.LatencyPacing = SurfaceLatencyPacing::Disabled;
     request.Width = 160;
     frame = presenter->AcquireFrame(request).Frame;
     if (frame.HasImage()) {
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         (void)presenter->Present(std::move(frame));
     }
-    request.LatencyPacing = SurfaceLatencyPacing::Enabled;
+    request.Pacing.LatencyPacing = SurfaceLatencyPacing::Enabled;
     request.Width = 192;
     frame = presenter->AcquireFrame(request).Frame;
     if (frame.HasImage()) {
@@ -1657,7 +1810,7 @@ TEST_F(VulkanPresenterWindowTest, HdrUpdatesAndClearsRespectExtensionSupportAcro
     pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) { graph.AddClearColor(frame.ImportToGraph(graph), {0, 0, 0, 1}); };
     for (bool enabled : {false, true}) {
         auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-        SurfaceFrameRequest request{.Width = 160, .Height = 120, .WaitTimeoutMs = 2000};
+        SurfaceFrameRequest request{.Width = 160, .Height = 120, .Pacing = {.WaitTimeoutMs = 2000}};
         auto draw = [&] {
             frame = presenter->AcquireFrame(request).Frame;
             ASSERT_TRUE(frame.HasImage());
@@ -1733,7 +1886,7 @@ TEST_F(VulkanPresenterWindowTest, PersistentSuboptimalResolvesOnceUntilConfigura
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
     SurfaceFrame frame;
     pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) { graph.AddClearColor(frame.ImportToGraph(graph), {0, 0, 0, 1}); };
-    SurfaceFrameRequest request{.Width = 160, .Height = 120, .WaitTimeoutMs = 2000, .Vsync = false, .AllowTearing = true};
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .AllowTearing = true, .Pacing = {.WaitTimeoutMs = 2000, .Vsync = false}};
     auto draw = [&] {
         frame = presenter->AcquireFrame(request).Frame;
         ASSERT_TRUE(frame.HasImage());
@@ -1778,14 +1931,14 @@ TEST_P(SurfacePresenterGpuTest, SingleWindowLowLatencyResizeAndTelemetry) {
     auto& pipe = *pipeline;
     auto scheduler = FrameScheduler::Create(context, std::move(pipeline), 2).Unwrap();
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-    auto session = presenter->GetOrCreateLowLatencySession().Unwrap();
-    if (!session->IsSupported()) GTEST_SKIP() << "Hardware latency extension unavailable";
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost, 8334}));
+    const auto pacer = presenter->GetPacer();
+    if (!pacer.IsLowLatencySupported()) GTEST_SKIP() << "Hardware latency extension unavailable";
     SurfaceFrame frame;
     pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) {
         graph.AddClearColor(frame.ImportToGraph(graph), {0.25f, 0.5f, 0.75f, 1.0f});
     };
-    SurfaceFrameRequest request{.Width = 160, .Height = 120, .ResizeSettleFrames = 1, .WaitTimeoutMs = 2000};
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .ResizeSettleFrames = 1, .Pacing = {.WaitTimeoutMs = 2000}};
+    request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost, 8334};
     array<gpu::LatencyTimingSample, 64> timings{};
     size_t records{};
     for (int i = 0; i < 12; ++i) {
@@ -1794,36 +1947,41 @@ TEST_P(SurfacePresenterGpuTest, SingleWindowLowLatencyResizeAndTelemetry) {
             request.Width = 240;
             request.Height = 180;
         }
-        if (i == 6) ASSERT_TRUE(session->Configure({}));
-        if (i == 7) ASSERT_TRUE(session->Configure({LowLatencyMode::Reflex}));
+        if (i == 6) request.Pacing.LowLatency = {};
+        if (i == 7) request.Pacing.LowLatency = {LowLatencyMode::Reflex};
         if (i == 8) presenter->NotifyHidden();
-        if (i == 10) ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexOff}));
-        if (i == 11) ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost}));
+        if (i == 10) request.Pacing.LowLatency = {LowLatencyMode::ReflexOff};
+        if (i == 11) request.Pacing.LowLatency = {LowLatencyMode::ReflexBoost};
         request.ForceRecreate = i == 5;
-        const auto id = session->BeginFrame();
-        const bool active = session->IsActive();
-        const auto wait = session->Wait(id, 2000);
-        ASSERT_EQ(wait, active ? LowLatencyWaitStatus::Ready : LowLatencyWaitStatus::Skipped);
-        session->SetMarker(id, gpu::LatencyMarker::SimulationStart);
-        session->SetMarker(id, gpu::LatencyMarker::InputSample);
-        session->SetMarker(id, gpu::LatencyMarker::SimulationEnd);
-        frame = presenter->AcquireFrame(request).Frame;
+        const auto id = pacer.NextFrameId();
+        const bool active = pacer.GetLowLatencyState() == LowLatencySessionState::Active;
+        if (i == 1 && GetParam() == gpu::GpuBackend::D3D12) {
+            auto poll = request.Pacing;
+            poll.WaitTimeoutMs = 0;
+            EXPECT_EQ(pacer.Wait(poll, id), SurfacePacingStatus::TimedOut);
+        }
+        const auto wait = pacer.Wait(request.Pacing, id);
+        ASSERT_EQ(wait, active ? SurfacePacingStatus::Ready : SurfacePacingStatus::Skipped);
+        pacer.SetMarker(id, gpu::LatencyMarker::SimulationStart);
+        pacer.SetMarker(id, gpu::LatencyMarker::InputSample);
+        pacer.SetMarker(id, gpu::LatencyMarker::SimulationEnd);
+        frame = presenter->AcquireFrame(request, id).Frame;
         ASSERT_TRUE(frame.HasImage());
-        if (session->GetState() == LowLatencySessionState::Fallback) GTEST_SKIP() << "Surface or mode not supported";
-        ASSERT_EQ(session->IsActive(), i != 6);
-        session->SetMarker(id, gpu::LatencyMarker::RenderSubmitStart);
+        if (pacer.GetLowLatencyState() == LowLatencySessionState::Fallback) GTEST_SKIP() << "Surface or mode not supported";
+        ASSERT_EQ(pacer.GetLowLatencyState(), i == 6 ? LowLatencySessionState::Disabled : LowLatencySessionState::Active);
+        EXPECT_EQ(pacer.GetEffectiveLowLatencyMode(), request.Pacing.LowLatency.Mode);
+        pacer.SetMarker(id, gpu::LatencyMarker::RenderSubmitStart);
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
-        session->SetMarker(id, gpu::LatencyMarker::RenderSubmitEnd);
-        EXPECT_FALSE(pipe.SubmittedLatencyId);
+        pacer.SetMarker(id, gpu::LatencyMarker::RenderSubmitEnd);
         const auto result = presenter->Present(std::move(frame));
         if (result == SurfacePresentStatus::Skipped && gpu::test::IsInactiveTestDesktop()) GTEST_SKIP() << "Inactive desktop";
         EXPECT_EQ(result, SurfacePresentStatus::Presented);
-        records = std::max(records, session->QueryTimings(timings));
+        records = std::max(records, pacer.QueryTimings(timings));
     }
     EXPECT_GT(records, 0u);
     presenter->Shutdown();
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Disabled);
-    EXPECT_EQ(session->GetEffectiveMode(), LowLatencyMode::Disabled);
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Disabled);
+    EXPECT_EQ(pacer.GetEffectiveLowLatencyMode(), LowLatencyMode::Disabled);
     EXPECT_FALSE(device.IsDeviceLost());
 }
 
@@ -1838,25 +1996,24 @@ TEST_F(VulkanPresenterWindowTest, RejectedLatencyModeFallsBackAndForcedRecreatio
     DeviceContext context{device->shared_from_this(), &gpu::test::DirectQueue(*device.Get())};
     auto scheduler = FrameScheduler::Create(context, make_unique<FencedSurfacePipeline>(context, 2), 2).Unwrap();
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, window.Handle}).Unwrap();
-    auto session = presenter->GetOrCreateLowLatencySession().Unwrap();
-    if (!session->IsSupported()) GTEST_SKIP() << "VK_NV_low_latency2 unavailable";
-    ASSERT_TRUE(session->Configure({LowLatencyMode::ReflexBoost}));
-    SurfaceFrameRequest request{.Width = 160, .Height = 120, .WaitTimeoutMs = 2000};
+    const auto pacer = presenter->GetPacer();
+    if (!pacer.IsLowLatencySupported()) GTEST_SKIP() << "VK_NV_low_latency2 unavailable";
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .Pacing = {.WaitTimeoutMs = 2000}};
+    request.Pacing.LowLatency.Mode = LowLatencyMode::ReflexBoost;
     const auto original = native->Ftb.vkSetLatencySleepModeNV;
     auto restore = MakeScopeGuard([&] { native->Ftb.vkSetLatencySleepModeNV = original; });
     native->Ftb.vkSetLatencySleepModeNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV* mode) {
         EXPECT_TRUE(mode->lowLatencyBoost);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     };
-    session->BeginFrame();
-    ASSERT_TRUE(presenter->AcquireFrame(request).Frame.HasImage());
-    EXPECT_EQ(session->GetState(), LowLatencySessionState::Fallback);
+    ASSERT_TRUE(presenter->AcquireFrame(request, pacer.NextFrameId()).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Fallback);
     native->Ftb.vkSetLatencySleepModeNV = original;
-    ASSERT_TRUE(presenter->AcquireFrame(request).Frame.HasImage());
-    EXPECT_FALSE(session->IsActive());
+    ASSERT_TRUE(presenter->AcquireFrame(request, pacer.NextFrameId()).Frame.HasImage());
+    EXPECT_NE(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
     request.ForceRecreate = true;
-    ASSERT_TRUE(presenter->AcquireFrame(request).Frame.HasImage());
-    EXPECT_TRUE(session->IsActive());
+    ASSERT_TRUE(presenter->AcquireFrame(request, pacer.NextFrameId()).Frame.HasImage());
+    EXPECT_EQ(pacer.GetLowLatencyState(), LowLatencySessionState::Active);
 }
 #endif
 
@@ -1881,7 +2038,7 @@ TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames)
         for (auto* frame : {&fa, &fb})
             if (frame->HasImage()) graph.AddClearColor(frame->ImportToGraph(graph), {0.25f, 0.5f, 0.75f, 1.0f});
     };
-    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .WaitTimeoutMs = 1000};
+    SurfaceFrameRequest request{.Width = 128, .Height = 96, .ResizeSettleFrames = 1, .Pacing = {.WaitTimeoutMs = 1000}};
     ASSERT_EQ(a->AcquireFrame(request).Status, SurfaceAcquireStatus::Acquired);  // 临时令牌在提交图前自动取消
     for (int width : {160, 192, 224}) {
         ASSERT_TRUE(SetWindowPos(first.Handle, nullptr, 0, 0, width, 140, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
@@ -1889,14 +2046,13 @@ TEST_P(SurfacePresenterGpuTest, TwoNativeWindowsRenderAndOneClosesBetweenFrames)
         ASSERT_TRUE(GetClientRect(first.Handle, &rect));
         request.Width = static_cast<uint32_t>(rect.right);
         request.Height = static_cast<uint32_t>(rect.bottom);
-        request.Vsync = width != 192;
+        request.Pacing.Vsync = width != 192;
         request.AllowTearing = true;
         fa = a->AcquireFrame(request).Frame;
         fb = b->AcquireFrame(request).Frame;
         ASSERT_TRUE(fa.HasImage() && fb.HasImage());
         EXPECT_EQ(fa.GetWidth(), request.Width);
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
-        EXPECT_FALSE(pipe.SubmittedLatencyId);
         const auto statusA = a->Present(std::move(fa));
         const auto statusB = b->Present(std::move(fb));
         if (GetParam() == gpu::GpuBackend::D3D12 && gpu::test::IsInactiveTestDesktop() &&
@@ -1958,12 +2114,12 @@ TEST_P(LinuxSurfacePresenterTest, CancelThenPresentAcrossGenerations) {
     auto presenter = SurfacePresenter::Create(context, *scheduler, {GetParam(), handle.Display, handle.Handle}).Unwrap();
     SurfaceFrame frame;
     pipe.Setup = [&](RDGBuilder& graph, FrameSlot&) { graph.AddClearColor(frame.ImportToGraph(graph), {0, 0.5f, 1, 1}); };
-    SurfaceFrameRequest request{.Width = 160, .Height = 120, .WaitTimeoutMs = 2000};
+    SurfaceFrameRequest request{.Width = 160, .Height = 120, .Pacing = {.WaitTimeoutMs = 2000}};
     ASSERT_EQ(presenter->AcquireFrame(request).Status, SurfaceAcquireStatus::Acquired);
     for (bool replace : {false, true, false}) {
         pump->DispatchEvents();
         request.ForceRecreate = replace;
-        request.Vsync = !replace;
+        request.Pacing.Vsync = !replace;
         frame = presenter->AcquireFrame(request).Frame;
         ASSERT_TRUE(frame.HasImage());
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);

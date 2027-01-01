@@ -5,6 +5,7 @@
 #include <radray/gpu/types.h>
 #include <radray/gpu/vulkan_extension.h>
 #include <gtest/gtest.h>
+#include <radray/gpu/capabilities.h>
 
 #include <radray/platform.h>
 
@@ -632,6 +633,22 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
             : Native(&Instance, VK_NULL_HANDLE, reinterpret_cast<VkDevice>(this)),
               Queue(&Native, reinterpret_cast<VkQueue>(this), {}, gpu::QueueType::Direct, VK_QUEUE_GRAPHICS_BIT, {1, 1, 1}, 0) {
             auto& api = Native.Ftb;
+            Native.PresentId = Native.LowLatency = true;
+            Native.EnabledFeatures.Vulkan12.timelineSemaphore = VK_TRUE;
+            api.vkCreateSemaphore = +[](VkDevice d, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* out) {
+                *out = reinterpret_cast<VkSemaphore>(d);
+                return VK_SUCCESS;
+            };
+            api.vkWaitSemaphores = +[](VkDevice, const VkSemaphoreWaitInfo*, uint64_t) { return VK_SUCCESS; };
+            api.vkSetLatencySleepModeNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV*) { return VK_SUCCESS; };
+            api.vkLatencySleepNV = +[](VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV*) { return VK_SUCCESS; };
+            api.vkSetLatencyMarkerNV = +[](VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV*) {};
+            api.vkGetLatencyTimingsNV = +[](VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV* info) {
+                if (!info->pTimings)
+                    info->timingCount = 130;
+                else
+                    for (uint32_t i = 0; i < info->timingCount; ++i) info->pTimings[i].presentID = i + 1;
+            };
             api.vkDestroyDevice = +[](VkDevice, const VkAllocationCallbacks*) {};
             api.vkDestroySemaphore = +[](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
             api.vkQueueWaitIdle = +[](VkQueue) { return VK_SUCCESS; };
@@ -671,6 +688,7 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
             Native.PresentWait = true;
             Native.SwapChainMaintenance = true;
             auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
+            chain->Config.LowLatency = desc.Vulkan && desc.Vulkan->EnableLowLatency;
             chain->Chain = reinterpret_cast<VkSwapchainKHR>(new FakeImages{desc.BackBufferCount});
             EXPECT_EQ(chain->CreateImages(VK_FORMAT_R8G8B8A8_UNORM, gpu::TextureFormat::RGBA8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), VK_SUCCESS);
             return {.Status = gpu::SwapChainResultCode::Ok, .Value = std::move(chain)};
@@ -751,15 +769,21 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
     auto presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, device.get()}).Unwrap();
     SurfaceFrame frame;
     pipePtr->ActiveFrame = &frame;
-    SurfaceFrameRequest request{.Width = 160, .Height = 120, .BackBufferCount = 3, .MaxFrameLatency = 2, .Vsync = true};
+    SurfaceFrameRequest request{.Width = 160, .Height = 120};
+    auto pacer = presenter->GetPacer();
 
     const auto runCycle = [&] {
-        ASSERT_EQ(presenter->WaitForPacing(request), SurfacePacingStatus::Ready);
-        auto acquired = presenter->AcquireFrame(request);
+        const auto id = pacer.NextFrameId();
+        ASSERT_EQ(pacer.Wait(request.Pacing, id), SurfacePacingStatus::Ready);
+        pacer.SetMarker(id, gpu::LatencyMarker::SimulationStart);
+        auto acquired = presenter->AcquireFrame(request, id);
         ASSERT_EQ(acquired.Status, SurfaceAcquireStatus::Acquired);
         frame = std::move(acquired.Frame);
         ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
         ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
+        if (pacer.GetLowLatencyState() == LowLatencySessionState::Active) {
+            ASSERT_TRUE(pacer.QueryTiming(130));
+        }
     };
 
     // 预热 3 个槽的线性 arena、scratch pool、命令缓冲与 PendingFences / SuccessfulIds 环形缓冲。
@@ -771,6 +795,24 @@ TEST(RuntimeAllocationsTest, SurfacePresenterSteadyStateZeroGlobalAllocations) {
     EXPECT_EQ(steady.Allocations, 0u);
     EXPECT_EQ(steady.Deallocations, 0u);
     presenter->Shutdown();
+    for (bool supported : {true, false}) {
+        device->CapabilitiesTable.Set(gpu::capabilities::LowLatency, supported);
+        presenter = SurfacePresenter::Create(context, *scheduler, {gpu::NativeSurfaceType::Win32, nullptr, device.get()}).Unwrap();
+        pacer = presenter->GetPacer();
+        request.Pacing.LowLatency.Mode = LowLatencyMode::Reflex;
+        frame = presenter->AcquireFrame(request, pacer.NextFrameId()).Frame;
+        ASSERT_TRUE(frame.HasImage());
+        ASSERT_EQ(scheduler->RunFrame(), FrameRunResult::Submitted);
+        ASSERT_EQ(presenter->Present(std::move(frame)), SurfacePresentStatus::Presented);
+        ASSERT_EQ(pacer.GetLowLatencyState(), supported ? LowLatencySessionState::Active : LowLatencySessionState::Fallback);
+        for (int i = 0; i < 12; ++i) runCycle();
+        const auto measured = allocation_probe::Measure([&] {
+            for (int i = 0; i < 16; ++i) runCycle();
+        });
+        EXPECT_EQ(measured.Allocations, 0u);
+        EXPECT_EQ(measured.Deallocations, 0u);
+        presenter->Shutdown();
+    }
 }
 #endif
 

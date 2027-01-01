@@ -13,6 +13,8 @@ namespace radray::gpu {
 
 namespace capabilities {
 
+inline constexpr CapabilityKey<bool> LowLatency{"radray.gpu.cap.low_latency", false};
+
 // --- Buffer / Texture / Copy / Host 尺寸与对齐 (14) ---
 inline constexpr CapabilityKey<uint64_t> MaxBufferSize{"radray.gpu.cap.max_buffer_size", 0};
 inline constexpr CapabilityKey<uint64_t> MaxUniformBufferRange{"radray.gpu.cap.max_uniform_buffer_range", 0};

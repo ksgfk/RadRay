@@ -15,6 +15,31 @@ namespace radray::gpu {
 
 class VulkanBinarySemaphore;
 
+enum class LatencyMarker : uint8_t {
+    SimulationStart,
+    SimulationEnd,
+    RenderSubmitStart,
+    RenderSubmitEnd,
+    PresentStart,
+    PresentEnd,
+    InputSample,
+    TriggerFlash
+};
+
+struct LatencySleepMode {
+    bool Enabled{}, Boost{};
+    // Independent of Enabled. Zero leaves the frame rate limit to the host or driver settings.
+    uint32_t MinimumIntervalUs{};
+    friend bool operator==(const LatencySleepMode&, const LatencySleepMode&) noexcept = default;
+};
+
+struct LatencyTimingSample {
+    uint64_t FrameId{}, InputSampleTimeUs{}, SimulationStartTimeUs{}, SimulationEndTimeUs{};
+    uint64_t RenderSubmitStartTimeUs{}, RenderSubmitEndTimeUs{}, PresentStartTimeUs{}, PresentEndTimeUs{};
+    uint64_t DriverStartTimeUs{}, DriverEndTimeUs{}, OsRenderQueueStartTimeUs{}, OsRenderQueueEndTimeUs{};
+    uint64_t GpuRenderStartTimeUs{}, GpuRenderEndTimeUs{};
+};
+
 enum class NativeSurfaceType : int32_t {
     Unknown,
     Win32,   // Display = nullptr,          Handle = HWND
@@ -241,6 +266,7 @@ protected:
     ~SwapChainExtension() noexcept override = default;
 };
 
+std::string_view format_as(LatencyMarker value) noexcept;
 std::string_view format_as(NativeSurfaceType value) noexcept;
 std::string_view format_as(SwapChainFormat value) noexcept;
 std::string_view format_as(SwapChainFlag value) noexcept;

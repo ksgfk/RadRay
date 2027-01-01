@@ -99,6 +99,7 @@ public:
     gpu::SwapChainCreateResult CreateSwapChain(const gpu::SwapChainDescriptor& requested) noexcept override {
         auto desc = requested;
         desc.PresentQueue = &Queue;
+        Native.PresentId = Probe.PresentWait;
         Native.PresentWait = Probe.PresentWait;
         Native.SwapChainMaintenance = Probe.Maintenance1;
         auto chain = make_unique<vk::SwapChainVulkan>(&Native, nullptr, desc);
@@ -219,10 +220,11 @@ void BM_PresenterSteady(benchmark::State& state, bool vsync, bool maint1, bool e
     pipePtr->Setup = [&](RDGBuilder& graph, FrameSlot&) {
         graph.AddClearColor(frame.ImportToGraph(graph), {0, 0, 0, 1});
     };
-    SurfaceFrameRequest req{.Width = 256, .Height = 256, .BackBufferCount = 3, .MaxFrameLatency = 2, .Vsync = vsync};
+    const auto pacer = presenter->GetPacer();
+    SurfaceFrameRequest req{.Width = 256, .Height = 256, .BackBufferCount = 3, .Pacing = {.Vsync = vsync}};
 
     auto stepOnce = [&] {
-        if (explicitPacing) (void)presenter->WaitForPacing(req);
+        if (explicitPacing) (void)pacer.Wait(req.Pacing);
         auto acq = presenter->AcquireFrame(req);
         frame = std::move(acq.Frame);
         (void)sched->RunFrame();
@@ -239,7 +241,7 @@ void BM_PresenterSteady(benchmark::State& state, bool vsync, bool maint1, bool e
     const uint32_t createsBefore = probe.FenceCreates;
     for (auto _ : state) {
         if (explicitPacing) {
-            auto pacing = presenter->WaitForPacing(req);
+            auto pacing = pacer.Wait(req.Pacing);
             benchmark::DoNotOptimize(pacing);
         }
         auto acq = presenter->AcquireFrame(req);
@@ -248,7 +250,10 @@ void BM_PresenterSteady(benchmark::State& state, bool vsync, bool maint1, bool e
         (void)sched->RunFrame();
         state.ResumeTiming();
         auto pres = presenter->Present(std::move(frame));
-        benchmark::DoNotOptimize(pres);
+        if (pres != SurfacePresentStatus::Presented) {
+            state.SkipWithError("Expected a successful native present");
+            break;
+        }
     }
     state.counters["steady_fence_creates"] = static_cast<double>(probe.FenceCreates - createsBefore);
     state.counters["live_fences"] = static_cast<double>(probe.FenceCreates - probe.FenceDestroys);
@@ -277,7 +282,7 @@ void BM_MultiWindowSharedFence(benchmark::State& state, uint32_t windowCount) {
     pipePtr->Setup = [&](RDGBuilder& graph, FrameSlot&) {
         for (auto& f : frames) graph.AddClearColor(f.ImportToGraph(graph), {0, 0, 0, 1});
     };
-    SurfaceFrameRequest req{.Width = 256, .Height = 256, .BackBufferCount = 3, .MaxFrameLatency = 2, .Vsync = false};
+    SurfaceFrameRequest req{.Width = 256, .Height = 256, .BackBufferCount = 3, .Pacing = {.Vsync = false}};
 
     for (int w = 0; w < 32; ++w) {
         for (uint32_t i = 0; i < windowCount; ++i) frames[i] = presenters[i]->AcquireFrame(req).Frame;
@@ -311,8 +316,9 @@ int main(int argc, char** argv) {
                                  [](benchmark::State& st) { radray::BM_PresenterSteady(st, false, true, false, 0); })->UseRealTime();
     benchmark::RegisterBenchmark("SurfacePresenter/Steady/VsyncOn_Maint1",
                                  [](benchmark::State& st) { radray::BM_PresenterSteady(st, true, true, false, 0); })->UseRealTime();
-    benchmark::RegisterBenchmark("SurfacePresenter/Steady/WaitForPacing_VsyncOn",
-                                 [](benchmark::State& st) { radray::BM_PresenterSteady(st, true, true, true, 0); })->UseRealTime();
+    benchmark::RegisterBenchmark("SurfacePresenter/Steady/PacerWait_VsyncOn",
+                                 [](benchmark::State& st) { radray::BM_PresenterSteady(st, true, true, true, 0); })
+        ->UseRealTime();
     benchmark::RegisterBenchmark("SurfacePresenter/Steady/After512FenceBurst",
                                  [](benchmark::State& st) { radray::BM_PresenterSteady(st, false, true, false, 512); })->UseRealTime();
     benchmark::RegisterBenchmark("SurfacePresenter/Steady/MultiWindow4_SharedFence",

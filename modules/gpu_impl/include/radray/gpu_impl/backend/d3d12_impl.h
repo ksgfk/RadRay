@@ -23,6 +23,7 @@
 
 #include <radray/gpu_impl/backend/d3d12_helper.h>
 #include <radray/gpu/bootstrap.h>
+#include <radray/gpu/swap_chain.h>
 #include <radray/gpu/tiled_pass.h>
 #include <radray/gpu/types.h>
 #include <radray/gpu/external_resource.h>
@@ -30,12 +31,9 @@
 #include <directx/d3d12.h>
 #include <directx/d3d12sdklayers.h>
 
-namespace radray::gpu {
-class LowLatencyExtension;
-}
-
 namespace radray::gpu::d3d12 {
 
+class LowLatencyD3D12;
 class DeviceD3D12;
 class ExternalResourceD3D12;
 class SwapChainExtensionD3D12;
@@ -417,6 +415,12 @@ public:
 
     Nullable<unique_ptr<FenceD3D12>> CreateFenceD3D12(uint64_t initValue) noexcept;
 
+    bool HasLowLatency() const noexcept;
+    bool SetLatencySleepMode(const LatencySleepMode& mode) noexcept;
+    SwapChainResultCode LatencySleep(std::optional<uint64_t> timeoutNs = std::nullopt) noexcept;
+    void SetLatencyMarker(uint64_t frameId, LatencyMarker marker) noexcept;
+    size_t GetLatencyTimings(std::span<LatencyTimingSample> out) noexcept;
+
     bool CreateQueues(const array<uint32_t, static_cast<size_t>(QueueType::MAX_COUNT)>& counts) noexcept;
 
     ComPtr<ID3D12Device> Device;
@@ -453,8 +457,8 @@ private:
     TiledPassExtensionD3D12 _tiledPassExtension{*this};
     std::mutex _extensionMutex;
     unique_ptr<ExternalResourceD3D12> _externalResourceExtension;
-    unique_ptr<LowLatencyExtension> _lowLatency;
-    bool _latencyProbed{};
+    friend Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc);
+    unique_ptr<LowLatencyD3D12> _lowLatency;
     unique_ptr<SwapChainExtensionD3D12> _swapChainExtension;
 };
 

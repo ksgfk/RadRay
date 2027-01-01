@@ -11,10 +11,7 @@
 
 #include <radray/logger.h>
 #include "external_resource_d3d12.h"
-#include <radray/gpu/low_latency.h>
-#ifdef RADRAY_ENABLE_NVAPI
 #include "low_latency_d3d12.h"
-#endif
 #include <radray/gpu_impl/backend/swap_chain_d3d12.h>
 #include <radray/profiler.h>
 #include "d3d12_diagnostics.h"
@@ -965,6 +962,9 @@ Nullable<shared_ptr<DeviceD3D12>> CreateDevice(const D3D12DeviceDescriptor& desc
     if (!result->CreateQueues(desc.QueueCounts)) return nullptr;
     if (result->Diagnostics && (!detail::FlushDiagnostics(result->Diagnostics) || !detail::IsDiagnosticHealthy(result->Diagnostics) ||
                                 !detail::IsDiagnosticHealthy(result->DiagnosticChannel))) return nullptr;
+#ifdef RADRAY_ENABLE_NVAPI
+    if (detail.VendorId == 0x10de) result->_lowLatency = LowLatencyD3D12::Create(*result).Release();
+#endif
     RADRAY_INFO_LOG("=============================");
     return result;
 }
@@ -1181,15 +1181,6 @@ Nullable<DeviceExtension*> DeviceD3D12::QueryExtension(std::string_view name) no
     if (name == ExternalResourceExtension::ExtensionName()) {
         if (!_externalResourceExtension) _externalResourceExtension = make_unique<ExternalResourceD3D12>(this);
         return _externalResourceExtension.get();
-    }
-#endif
-#ifdef RADRAY_ENABLE_NVAPI
-    if (name == LowLatencyExtension::ExtensionName() && Capabilities.Detail.VendorId == 0x10de) {
-        if (!_latencyProbed) {
-            _latencyProbed = true;
-            _lowLatency = CreateLowLatencyD3D12(this).Release();
-        }
-        return _lowLatency.get();
     }
 #endif
     if (name == SwapChainExtension::ExtensionName()) {
@@ -4057,6 +4048,7 @@ uint64_t TextureViewD3D12::GetBindingIdentity() const noexcept { return BindingI
 uint64_t SamplerD3D12::GetBindingIdentity() const noexcept { return SamplerId; }
 
 CapabilityValue DeviceD3D12::QueryCapability(std::string_view name) const noexcept {
+    if (name == capabilities::LowLatency.Name) return CapabilityValue::From(HasLowLatency());
     const bool hasFs = SUCCEEDED(Features.GetStatus());
     const uint32_t maxShaderModel = hasFs ? MapShaderModelD3D12(Features.HighestShaderModel()) : 0u;
     const bool waveOps = hasFs && Features.WaveOps() != FALSE;

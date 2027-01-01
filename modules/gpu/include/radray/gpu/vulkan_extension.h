@@ -1,6 +1,5 @@
 #pragma once
 
-#include <optional>
 #include <span>
 #include <string_view>
 
@@ -34,9 +33,6 @@ struct VulkanBinarySemaphoreWaitDescriptor {
 struct VulkanSubmitDescriptor {
     std::span<const VulkanBinarySemaphoreWaitDescriptor> WaitSemaphores{};
     std::span<VulkanBinarySemaphore* const> SignalSemaphores{};
-    // Optional explicit submission attribution (VK_NV_low_latency2 revision 3+).
-    // Supply a nonzero present ID. The first untagged submit clears this queue's ID.
-    std::optional<uint64_t> LatencyFrameId{};
 };
 
 class VulkanExtension : public DeviceExtension {

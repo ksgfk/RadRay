@@ -1126,11 +1126,6 @@ bool DeviceVulkan::IsValid() const noexcept {
     return Device != VK_NULL_HANDLE && Vma != nullptr;
 }
 
-bool DeviceVulkan::IsLatencyTarget(VkSwapchainKHR chain) noexcept {
-    std::lock_guard lock(_extensionMutex);
-    return _lowLatency && _lowLatency->Targets(std::bit_cast<uint64_t>(chain));
-}
-
 void DeviceVulkan::Destroy() noexcept {
     this->DestroyImpl();
 }
@@ -1291,10 +1286,6 @@ Nullable<DeviceExtension*> DeviceVulkan::QueryExtension(std::string_view name) n
         return _externalResourceExtension.get();
     }
 #endif
-    if (name == LowLatencyExtension::ExtensionName() && LowLatency) {
-        if (!_lowLatency) _lowLatency = make_unique<LowLatencyVulkan>(this);
-        return _lowLatency.get();
-    }
     if (name == SwapChainExtension::ExtensionName() && HasSwapChain) {
         if (!_swapChainExtension) _swapChainExtension = make_unique<SwapChainExtensionVulkan>(this);
         return _swapChainExtension.get();
@@ -3346,7 +3337,7 @@ bool QueueVulkan::Submit(const CommandQueueSubmitDescriptor& desc) noexcept {
 
 bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept {
     RADRAY_PROFILE_SCOPE_N("QueueVulkan::Submit");
-    if (Device->IsDeviceLost() || vulkan.LatencyFrameId == 0) return false;
+    if (Device->IsDeviceLost()) return false;
     InlineVector<VkCommandBuffer, 8> cmdBufs;
     cmdBufs.reserve(desc.CmdBuffers.size());
     for (auto i : desc.CmdBuffers) {
@@ -3413,16 +3404,11 @@ bool QueueVulkan::SubmitImpl(const CommandQueueSubmitDescriptor& desc, const Vul
 
     std::lock_guard lock{Shared->Mutex};
     if (Device->IsDeviceLost()) return false;
-    // Omitting the structure inherits the last explicit ID. Clear it once on the next untagged submit.
-    const bool supportsAttribution = Device->LowLatency && Device->LowLatencyRevision >= 3;
-    VkLatencySubmissionPresentIdNV latency{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, submitInfo.pNext, vulkan.LatencyFrameId.value_or(0)};
-    if (supportsAttribution && (latency.presentID || Shared->HasExplicitLatencyId)) submitInfo.pNext = &latency;
     if (auto vr = Device->Ftb.vkQueueSubmit(Queue, 1, &submitInfo, submitFence);
         vr != VK_SUCCESS) {
         if (Device->MarkDeviceLost(vr, "vkQueueSubmit")) return false;
         RADRAY_ABORT("vkQueueSubmit failed: {}", vr);
     }
-    Shared->HasExplicitLatencyId = supportsAttribution && latency.presentID;
     return true;
 }
 
@@ -5195,6 +5181,7 @@ GpuMemoryBudget DeviceVulkan::QueryMemoryBudget() const noexcept {
 }
 
 CapabilityValue DeviceVulkan::QueryCapability(std::string_view name) const noexcept {
+    if (name == capabilities::LowLatency.Name) return CapabilityValue::From(LowLatency);
     const auto& limits = Properties.limits;
     const auto subgroupOps =
         (ExtProperties.Vulkan11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0

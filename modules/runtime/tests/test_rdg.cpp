@@ -228,14 +228,12 @@ public:
 
     bool Submit(CommandQueue* queue, const CommandQueueSubmitDescriptor& desc, const VulkanSubmitDescriptor& vulkan) noexcept override {
         ++Submits;
-        LatencyFrameId = vulkan.LatencyFrameId;
         Waits.assign(vulkan.WaitSemaphores.begin(), vulkan.WaitSemaphores.end());
         Signals.assign(vulkan.SignalSemaphores.begin(), vulkan.SignalSemaphores.end());
         return queue->Submit(desc);
     }
 
     uint32_t Submits{};
-    std::optional<uint64_t> LatencyFrameId;
     vector<VulkanBinarySemaphoreWaitDescriptor> Waits;
     vector<VulkanBinarySemaphore*> Signals;
 
@@ -3239,33 +3237,29 @@ public:
 
 }  // namespace
 
-TEST_F(RDGExecutionTest, VulkanBackBufferLatencyIdDoesNotEnableExplicitSubmissionAttribution) {
+TEST_F(RDGExecutionTest, VulkanBackBufferUsesExtensionOnlyForBinarySemaphores) {
     _device->Backend = GpuBackend::Vulkan;
     auto& extension = _device->Vulkan.emplace(*_device);
     ProbeTexture a{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 91});
+        graph.ImportBackBuffer({.Target = &a});
     };
     _inspectPlan = [](RDGSubmitPlan& plan) {
         EXPECT_FALSE(plan.HasVulkanSemaphores());
         ASSERT_EQ(plan.GetBackBufferImports().size(), 1u);
-        EXPECT_EQ(plan.GetBackBufferImports().front().LatencyFrameId, 91u);
-        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
     };
     RunGraph();
     EXPECT_EQ(extension.Submits, 0u);
 
     FrameSync acquire, release;
     _setup = [&](RDGBuilder& graph) {
-        graph.ImportBackBuffer({.Target = &a, .VulkanAcquireSemaphore = &acquire, .VulkanReleaseSemaphore = &release, .LatencyFrameId = 92});
+        graph.ImportBackBuffer({.Target = &a, .VulkanAcquireSemaphore = &acquire, .VulkanReleaseSemaphore = &release});
     };
     _inspectPlan = [](RDGSubmitPlan& plan) {
         EXPECT_TRUE(plan.HasVulkanSemaphores());
-        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
     };
     RunGraph();
     EXPECT_EQ(extension.Submits, 1u);
-    EXPECT_FALSE(extension.LatencyFrameId);
 
     _setup = [](RDGBuilder& graph) {
         auto color = graph.CreateTexture(ColorDescriptor());
@@ -3274,36 +3268,22 @@ TEST_F(RDGExecutionTest, VulkanBackBufferLatencyIdDoesNotEnableExplicitSubmissio
     };
     _inspectPlan = [](RDGSubmitPlan& plan) {
         EXPECT_TRUE(plan.GetBackBufferImports().empty());
-        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
     };
     RunGraph();
     ASSERT_TRUE(_recorded);
     EXPECT_EQ(extension.Submits, 1u);
 }
 
-TEST_F(RDGExecutionTest, D3D12LatencyIdDoesNotRequireTheVulkanExtension) {
+TEST_F(RDGExecutionTest, D3D12BackBufferDoesNotRequireTheVulkanExtension) {
     ProbeTexture a{ColorDescriptor()};
     _setup = [&](RDGBuilder& graph) {
-        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 91});
+        graph.ImportBackBuffer({.Target = &a});
     };
     _inspectPlan = [](RDGSubmitPlan& plan) {
-        EXPECT_FALSE(plan.BuildVulkan().LatencyFrameId);
+        EXPECT_FALSE(plan.HasVulkanSemaphores());
     };
     RunGraph();
     EXPECT_EQ(_device->VulkanQueries, 0u);
-}
-
-TEST_F(RDGExecutionTest, ZeroLatencyImportIsRejected) {
-    ProbeTexture a{ColorDescriptor()};
-    _setup = [&](RDGBuilder& graph) {
-        graph.ImportBackBuffer({.Target = &a, .LatencyFrameId = 0});
-    };
-    EXPECT_DEATH({
-        SetLogCallback([](LogLevel, std::string_view message, void*) {
-            std::fwrite(message.data(), 1, message.size(), stderr);
-            std::fflush(stderr);
-        }, nullptr);
-        RunGraph(); }, "invalid latency frame ID");
 }
 
 TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent) {
@@ -3332,7 +3312,6 @@ TEST_F(RDGExecutionTest, BackBuffersWaitAtTheirOwnFirstUseAndAlwaysReachPresent)
         EXPECT_EQ(plan.GetBackBufferImports().back(), implicitFrame);
         EXPECT_TRUE(plan.HasVulkanSemaphores());
         const auto vulkan = plan.BuildVulkan();
-        EXPECT_FALSE(vulkan.LatencyFrameId);
         ASSERT_EQ(vulkan.WaitSemaphores.size(), 3u);
         ASSERT_EQ(vulkan.SignalSemaphores.size(), 3u);
         const PipelineStage expected[]{PipelineStage::ColorAttachment, PipelineStage::Copy, PipelineStage::AllCommands};

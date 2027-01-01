@@ -87,6 +87,9 @@ public:
     VkResult Resolve(const SwapChainDescriptor& desc, SwapChainConfigVulkan& config, VkPresentModeKHR& mode, SwapChainImageCountRangeVulkan& counts,
                      Nullable<vector<VkPresentModeKHR>*> compatible) const noexcept;
     void ApplyHdrMetadata(const HdrMetadataDescriptor& metadata) noexcept;
+    bool SetLatencySleepMode(const LatencySleepMode& mode) noexcept;
+    void SetLatencyMarker(uint64_t frameId, LatencyMarker marker) noexcept;
+    size_t GetLatencyTimings(std::span<LatencyTimingSample> out) noexcept;
     VkResult CreateImages(VkFormat format, TextureFormat logicalFormat, VkImageUsageFlags usage) noexcept;
     SwapChainPresentResult PresentNative(Nullable<VulkanBinarySemaphoreVulkan*> waitSemaphore, uint64_t presentId, VkFence fence) noexcept;
     bool HasAcquiredImage() const noexcept;

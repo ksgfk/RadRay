@@ -634,8 +634,6 @@ public:
     Nullable<gpu::VulkanBinarySemaphore*> VulkanAcquireSemaphore{nullptr};
     Nullable<gpu::VulkanBinarySemaphore*> VulkanReleaseSemaphore{nullptr};
     std::optional<uint64_t> AcquiredFrameId{};
-    // Single-window present ID captured at acquire. RDG uses implicit Vulkan submission attribution.
-    std::optional<uint64_t> LatencyFrameId{};
     using ViewResolver = Nullable<gpu::TextureView*> (*)(Nullable<void*>, const gpu::TextureViewDescriptor&) noexcept;
     using SubmissionCallback = void (*)(Nullable<void*>, uint64_t slotIndex) noexcept;
     Nullable<void*> ViewCacheContext{nullptr};
